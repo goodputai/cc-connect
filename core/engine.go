@@ -11028,6 +11028,7 @@ func (e *Engine) stopInteractiveSessionMatching(sessionKey string, notifyQueued 
 	pending := state.pending
 	state.pending = nil
 	agentSession := state.agentSession
+	queueTurn := state.queueTurn
 	state.mu.Unlock()
 
 	// If the agent session supports graceful turn cancellation (e.g. ACP),
@@ -11070,15 +11071,14 @@ func (e *Engine) stopInteractiveSessionMatching(sessionKey string, notifyQueued 
 				closed()
 				return true
 			}
-			if match != nil {
-				state.mu.Lock()
-				matched := match(state)
-				state.mu.Unlock()
-				if !matched {
-					e.interactiveMu.Unlock()
-					closed()
-					return true
-				}
+			// Compare identity only: match has side effects and already ran.
+			state.mu.Lock()
+			sameTurn := state.queueTurn == queueTurn
+			state.mu.Unlock()
+			if !sameTurn {
+				e.interactiveMu.Unlock()
+				closed()
+				return true
 			}
 			// pending was resolved above; messages queued meanwhile follow notifyQueued.
 			pending = nil

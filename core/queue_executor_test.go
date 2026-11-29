@@ -145,3 +145,45 @@ func TestQueueExecutorRejects(t *testing.T) {
 		}
 	}
 }
+
+type failingCancelSession struct {
+	stubAgentSession
+	closed chan struct{}
+}
+
+func (s *failingCancelSession) CancelTurn() error { return errors.New("cancel unsupported") }
+func (s *failingCancelSession) Close() error      { close(s.closed); return nil }
+
+// A queue stop whose CancelTurn fails must still close the agent session.
+// The executor's match callback has side effects (stopStarted, decision), so
+// the fallback must not call it a second time.
+// Negative control: re-run match after re-locking and Close is never called.
+func TestQueueStopFallsBackToCloseWhenCancelFails(t *testing.T) {
+	e := newTestEngine()
+	const key = "test:chat:queue"
+	sess := &failingCancelSession{closed: make(chan struct{})}
+	o := &queueTurnObservation{}
+	e.interactiveStates[key] = &interactiveState{agentSession: sess, queueTurn: o}
+	calls := 0
+	stopDone := make(chan struct{})
+	ok := e.stopInteractiveSessionMatching(key, true, func(state *interactiveState) bool {
+		calls++
+		return calls == 1 && state.queueTurn == o
+	}, func() { close(stopDone) })
+	if !ok || calls != 1 {
+		t.Fatalf("stop = %v, match calls = %d; want true with one match", ok, calls)
+	}
+	select {
+	case <-sess.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("agent session not closed after CancelTurn failed")
+	}
+	select {
+	case <-stopDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stop completion not signalled")
+	}
+	if _, still := e.interactiveStates[key]; still {
+		t.Fatal("interactive state kept after fallback close")
+	}
+}
