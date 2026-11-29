@@ -76,7 +76,11 @@ func (c *queueCenter) targetStalledLocked(src *queueSource, views map[string]que
 }
 
 func queueQuietReason(now, lastEvent time.Time) string {
-	return fmt.Sprintf("执行方 %s 无事件", now.Sub(lastEvent).Round(time.Second))
+	quiet := now.Sub(lastEvent)
+	if quiet < time.Minute {
+		return fmt.Sprintf("执行方 %d 秒无事件", int(quiet.Round(time.Second)/time.Second))
+	}
+	return fmt.Sprintf("执行方 %d 分钟无事件", int(quiet/time.Minute))
 }
 
 func (c *queueCenter) updateStallLocked(it *queueItem, views map[string]queueView, now time.Time) bool {

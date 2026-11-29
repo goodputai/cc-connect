@@ -11060,7 +11060,15 @@ func (e *Engine) stopInteractiveSessionMatching(sessionKey string, notifyQueued 
 		if cancelErr != nil {
 			slog.Warn("agent session CancelTurn failed, falling back to Close",
 				"session_key", sessionKey, "error", cancelErr)
-			// Fall through to normal cleanup below.
+			// Fall through to normal cleanup below. interactiveMu was released
+			// above, so re-acquire it; pending/queued messages are already handled.
+			e.interactiveMu.Lock()
+			if e.interactiveStates[sessionKey] != state {
+				e.interactiveMu.Unlock()
+				return true
+			}
+			pending = nil
+			notifyQueued = false
 			goto normalCleanup
 		}
 

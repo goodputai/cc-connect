@@ -193,6 +193,10 @@ func (x *queueExecutor) accept(req queueTurnRequest) (queueTurnReport, int, erro
 	if !active.TryLock() {
 		return queueTurnReport{}, http.StatusConflict, errors.New("session is busy")
 	}
+	if req.StallAfter > 0 {
+		// The center owns the stall threshold; adopt it for non-queue turns on this executor too.
+		engine.queueStallAfter.Store(int64(req.StallAfter))
+	}
 	start := queueTurnReport{TurnID: "t_" + rand.Text(), Attempt: req.Attempt, StartedAt: time.Now()}
 	entry := &queueExecution{
 		request: req, start: start, engine: engine,

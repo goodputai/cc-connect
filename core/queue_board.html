@@ -159,7 +159,8 @@ function stalledLabel(item) {
   if (!item.stalled) return "";
   const since = Date.parse(item.last_event_at);
   if (!Number.isFinite(since)) return "疑似卡死";
-  return "疑似卡死 · 无事件 " + Math.max(0, Math.floor((Date.now() - since) / 60000)) + " 分钟";
+  const secs = Math.max(0, Math.floor((Date.now() - since) / 1000));
+  return "疑似卡死 · 无事件 " + (secs < 60 ? secs + " 秒" : Math.floor(secs / 60) + " 分钟");
 }
 
 function badges(item) {

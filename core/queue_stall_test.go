@@ -33,7 +33,7 @@ func TestQueueStallWarningAndRecovery(t *testing.T) {
 	e.c.step(ctx)
 	e.c.step(ctx)
 	got := e.c.lookup(id)
-	if !got.Stalled || got.LastEventAt == nil || !strings.Contains(got.LastError, "11m0s") || len(e.completions()) != 1 {
+	if !got.Stalled || got.LastEventAt == nil || !strings.Contains(got.LastError, "11 分钟无事件") || len(e.completions()) != 1 {
 		t.Fatalf("stall warning: %+v, wakes=%d", got, len(e.completions()))
 	}
 
@@ -189,5 +189,73 @@ func TestQueueAutoStopFailureWarnsOnce(t *testing.T) {
 				t.Fatalf("stop failure: %+v, stops=%d, wakes=%d", got, requests, len(e.completions()))
 			}
 		})
+	}
+}
+
+func TestQueueEnqueueIgnoresSnapshotWithOtherTurnOrOldFetch(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		stale func(e *qcEnv)
+	}{
+		{"turn id mismatch", func(e *qcEnv) {
+			e.mu.Lock()
+			key := qcProject + "\x00" + qcKey
+			row := e.rows[key]
+			row.TurnID = "t_previous_turn"
+			e.rows[key] = row
+			e.mu.Unlock()
+		}},
+		{"fetched before turn start", func(e *qcEnv) {
+			orig := e.c.views
+			e.c.views = func() map[string]queueView {
+				views := orig()
+				for k, v := range views {
+					old := v.FetchedAt.Add(-time.Hour)
+					v.FetchedAt = &old
+					views[k] = v
+				}
+				return views
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newQCEnv(t, t.TempDir())
+			e.c.stallAfter = 4 * time.Second
+			e.mustEnqueue("running turn")
+			e.c.step(context.Background())
+			e.activityAt(e.clock)
+			e.advance(10 * time.Second)
+			tc.stale(e)
+			next, status := e.enqueue("next turn")
+			if status != http.StatusCreated || next.Stalled || next.Code != "" {
+				t.Fatalf("stale snapshot judged stalled: HTTP %d, %+v", status, next)
+			}
+		})
+	}
+}
+
+func TestQueueAutoStopFailureFallsBackToLostFinish(t *testing.T) {
+	e := newQCEnv(t, t.TempDir())
+	ctx := context.Background()
+	e.c.stopTurn = func(context.Context, string, queueStopRequest) error {
+		return errors.New("stop endpoint unavailable")
+	}
+	id := e.mustEnqueue("stuck", withWake)
+	e.c.step(ctx)
+	e.activityAt(e.clock)
+	e.advance(31 * time.Minute)
+	e.c.step(ctx)
+	e.c.step(ctx)
+	if got := e.c.lookup(id); !got.StopFailed || got.Status != queueStatusRunning {
+		t.Fatalf("precondition: want running with failed stop, got %+v", got)
+	}
+	// The executor restarts and loses the turn; its finished report never arrives.
+	e.idle(qcProject, qcKey)
+	for i := 0; i < 5 && e.c.lookup(id).Status == queueStatusRunning; i++ {
+		e.advance(time.Minute)
+		e.c.step(ctx)
+	}
+	if got := e.c.lookup(id); got.Status != queueStatusQueued || got.LastError != "lost-finish" {
+		t.Fatalf("item stuck after failed stop: %s/%q", got.Status, got.LastError)
 	}
 }

@@ -717,8 +717,8 @@ func (c *queueCenter) step(ctx context.Context) {
 }
 
 func (c *queueCenter) checkRunningLocked(it *queueItem, view queueView, now time.Time) bool {
-	if it.StopRequestedAt != nil {
-		return false // let the stop receipt win over lost-finish reconciliation
+	if it.StopRequestedAt != nil && !it.StopFailed {
+		return false // a pending stop receipt wins; after a failed stop fall back to lost-finish/timeouts
 	}
 	var reason string
 	if it.StartedAt == nil {
