@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -21,6 +19,8 @@ func TestQueueCommandsShowBoardLabels(t *testing.T) {
 		{"id": "q_blocked", "state": "完成", "result": "阻塞"},
 		{"id": "q_resolved", "state": "完成", "result": "阻塞", "resolved_by": "q_next"},
 		{"id": "q_cancelled", "state": "取消"},
+		{"id": "q_date", "state": "待办", "due": "2026-11-28"},
+		{"id": "q_later", "state": "待办", "due": "2026-11-29 09:30"},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/queue/items", func(w http.ResponseWriter, r *http.Request) {
@@ -35,14 +35,10 @@ func TestQueueCommandsShowBoardLabels(t *testing.T) {
 	})
 	server := httptest.NewServer(mux)
 	defer server.Close()
-	tokenFile := filepath.Join(t.TempDir(), "token")
-	if err := os.WriteFile(tokenFile, []byte("token"), 0600); err != nil {
-		t.Fatal(err)
-	}
 	for _, command := range []string{"list", "bottleneck"} {
 		t.Run(command, func(t *testing.T) {
 			var output bytes.Buffer
-			if err := queueCommand([]string{command, "--board", "A", "--center", server.URL, "--token-file", tokenFile}, &output); err != nil {
+			if err := queueCommand([]string{command, "--board", "A", "--center", server.URL}, &output); err != nil {
 				t.Fatal(err)
 			}
 			for _, want := range []string{"q_pending [待办]", "q_queued [待办/排队]", "q_failed [待办/失败退回]",
@@ -52,6 +48,11 @@ func TestQueueCommandsShowBoardLabels(t *testing.T) {
 					t.Errorf("missing %q in %s", want, output.String())
 				}
 			}
+			if command == "list" && (!strings.HasPrefix(output.String(), "q_date ") ||
+				strings.Index(output.String(), "q_later ") < 0) {
+				t.Errorf("date-only due did not sort before later due: %s", output.String())
+			}
+
 		})
 	}
 }

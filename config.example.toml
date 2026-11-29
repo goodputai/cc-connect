@@ -411,18 +411,14 @@ level = "info" # debug, info, warn, error
 # [queue_center]
 # address = "10.126.126.2:9830"
 # instance = "vps"
-# token_file = "/path/to/center.token"
 # [[queue_center.peers]]
 # name = "henry"
 # url = "http://10.126.126.60:9831"
-# token_file = "/path/to/exec.token"
 #
 # [queue_executor]
 # address = "127.0.0.1:9831"
 # instance = "henry"
-# token_file = "/path/to/exec.token"
 # center_url = "http://127.0.0.1:9830"
-# center_token_file = "/path/to/center.token"
 
 # =============================================================================
 # Hooks (Event Triggers / 事件钩子)

@@ -149,27 +149,23 @@ type QueueConfig struct {
 	MaxDepth *int `toml:"max_depth"` // max queued messages per session; default 5
 }
 
-// QueueCenterConfig enables the authenticated center API when Address is set.
+// QueueCenterConfig enables the private center API when Address is set.
 type QueueCenterConfig struct {
-	Address   string            `toml:"address,omitempty"`
-	Instance  string            `toml:"instance,omitempty"`
-	TokenFile string            `toml:"token_file,omitempty"`
-	Peers     []QueuePeerConfig `toml:"peers,omitempty"`
+	Address  string            `toml:"address,omitempty"`
+	Instance string            `toml:"instance,omitempty"`
+	Peers    []QueuePeerConfig `toml:"peers,omitempty"`
 }
 
 type QueuePeerConfig struct {
-	Name      string `toml:"name"`
-	URL       string `toml:"url"`
-	TokenFile string `toml:"token_file"`
+	Name string `toml:"name"`
+	URL  string `toml:"url"`
 }
 
-// QueueExecutorConfig enables the authenticated executor API when Address is set.
+// QueueExecutorConfig enables the private executor API when Address is set.
 type QueueExecutorConfig struct {
-	Address         string `toml:"address,omitempty"`
-	Instance        string `toml:"instance,omitempty"`
-	TokenFile       string `toml:"token_file,omitempty"`
-	CenterURL       string `toml:"center_url,omitempty"`
-	CenterTokenFile string `toml:"center_token_file,omitempty"`
+	Address   string `toml:"address,omitempty"`
+	Instance  string `toml:"instance,omitempty"`
+	CenterURL string `toml:"center_url,omitempty"`
 }
 
 // WebhookConfig controls the external HTTP webhook endpoint.

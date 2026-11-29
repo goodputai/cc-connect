@@ -97,7 +97,7 @@ type queueItem struct {
 	Tail               string        `json:"tail,omitempty"`
 	ReplyMessageID     string        `json:"reply_message_id,omitempty"`
 	WakeChain          string        `json:"wake_chain,omitempty"`
-	History            []queueEvent  `json:"history"`
+	History            []queueEvent  `json:"history,omitempty"`
 }
 
 // Keep the M2 response key available to existing clients while both keys
@@ -385,6 +385,9 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		return queueEnqueueResponse{}, http.StatusTooManyRequests, errors.New("session queue is full")
 	}
 	c.prepareLocked(it)
+	if err := c.validateWaitsLocked(it.ID, it.WaitsOn); err != nil {
+		return queueEnqueueResponse{}, http.StatusBadRequest, err
+	}
 	changes := []*queueItem{it}
 	if it.Follows != "" {
 		prev := c.items[it.Follows]
@@ -417,47 +420,78 @@ func pruneQueueWakes(times []time.Time, now time.Time) []time.Time {
 	return kept
 }
 
-// Persist the outcome and its completion receipt together. Replaying a
-// report or recovering the center can then neither lose a wake nor duplicate it.
-func (c *queueCenter) finishLocked(it *queueItem, note string, wake bool) error {
-	changes := []*queueItem{it}
-	var cb *queueItem
-	var suppressed string
-	src := it.Source
+type queuePendingWake struct {
+	receipt *queueItem
+	session string
+	notice  string
+}
+
+func (c *queueCenter) prepareWakeLocked(it *queueItem, src *queueSource, suffix string, pending []queuePendingWake) queuePendingWake {
+	if it.Kind == queueKindCompletion || !queueTargetValid(src) {
+		return queuePendingWake{}
+	}
+	key := "cb:" + it.ID + suffix
+	if _, dup := c.keys[key]; dup {
+		return queuePendingWake{}
+	}
+	chain := src.Instance + "\x00" + src.Project + "\x00" + src.SessionKey + "\x00>" + it.lane()
 	now := c.now()
-	if wake && it.Kind != queueKindCompletion && queueTargetValid(src) {
-		key := "cb:" + it.ID
-		if it.Attempt != "" {
-			key += ":" + it.Attempt
+	count := len(pruneQueueWakes(c.wakes[chain], now))
+	for _, wake := range pending {
+		if wake.receipt != nil && wake.receipt.WakeChain == chain {
+			count++
 		}
-		if _, dup := c.keys[key]; !dup {
-			chain := src.Instance + "\x00" + src.Project + "\x00" + src.SessionKey + "\x00>" + it.lane()
-			recent := pruneQueueWakes(c.wakes[chain], now)
-			if len(recent) < queueWakeLimit {
-				cb = &queueItem{IdempotencyKey: key, Kind: queueKindCompletion,
-					Priority: "P2", Prompt: queueCompletionPrompt(it), WakeChain: chain}
-				cb.assign(src)
-				c.prepareLocked(cb)
-				changes = append(changes, cb)
-			} else {
-				it.note(now, it.Status, "wake_suppressed")
-				suppressed = fmt.Sprintf("【队列回执暂停】令 %s 已到 %s，本派令链 1 小时内已叫醒 %d 次。详情：GET /v1/queue/items/%s",
-					it.ID, it.Status, queueWakeLimit, it.ID)
-			}
+	}
+	if count >= queueWakeLimit {
+		it.note(now, it.Status, "wake_suppressed")
+		return queuePendingWake{session: src.SessionKey, notice: fmt.Sprintf(
+			"【队列回执暂停】令 %s 已到 %s，本派令链 1 小时内已叫醒 %d 次。详情：GET /v1/queue/items/%s",
+			it.ID, it.Status, queueWakeLimit, it.ID)}
+	}
+	receipt := &queueItem{IdempotencyKey: key, Kind: queueKindCompletion,
+		Priority: "P2", Prompt: queueCompletionPrompt(it), WakeChain: chain}
+	receipt.assign(src)
+	c.prepareLocked(receipt)
+	return queuePendingWake{receipt: receipt}
+}
+
+// Persist the outcome and its receipts together so replay cannot lose or
+// duplicate a wake.
+func (c *queueCenter) commitWakesLocked(note string, changes []*queueItem, wakes []queuePendingWake) error {
+	seq := c.seq
+	for _, wake := range wakes {
+		if wake.receipt != nil {
+			seq++
+			wake.receipt.Seq = seq
+			changes = append(changes, wake.receipt)
 		}
 	}
 	if err := c.commitLocked(note, changes...); err != nil {
 		return err
 	}
-	if cb != nil {
-		c.wakes[cb.WakeChain] = append(pruneQueueWakes(c.wakes[cb.WakeChain], now), now)
-	}
-	if suppressed != "" {
-		notify, sessionKey := c.notify, src.SessionKey
-		c.spawn(func() { notify(sessionKey, suppressed) })
+	for _, wake := range wakes {
+		if cb := wake.receipt; cb != nil {
+			c.wakes[cb.WakeChain] = append(pruneQueueWakes(c.wakes[cb.WakeChain], cb.CreatedAt), cb.CreatedAt)
+		}
+		if wake.notice != "" {
+			c.spawn(func() { c.notify(wake.session, wake.notice) })
+		}
 	}
 	c.signal()
 	return nil
+}
+
+func (c *queueCenter) finishLocked(it *queueItem, note string) error {
+	var wakes []queuePendingWake
+	if it.Result == queueResultBlocked || (it.Status == queueStatusQueued && it.LastError != "") ||
+		(it.Result == queueResultDelivered && it.WakeSourceOnFinish) {
+		suffix := ""
+		if it.Attempt != "" {
+			suffix = ":" + it.Attempt
+		}
+		wakes = append(wakes, c.prepareWakeLocked(it, it.Source, suffix, nil))
+	}
+	return c.commitWakesLocked(note, []*queueItem{it}, wakes)
 }
 
 func queueCompletionPrompt(it *queueItem) string {
@@ -532,7 +566,7 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 		}
 		next := c.failedItem(it, reason)
 		next.Tail, next.ReplyMessageID = finalReplyTail(body.Tail), body.ReplyMessageID
-		err = c.finishLocked(next, reason, true)
+		err = c.finishLocked(next, reason)
 	default:
 		next, now := it.clone(), c.now()
 		next.Status, next.Result, next.FinishedAt = queueStatusDone, queueResultDelivered, &now
@@ -551,7 +585,7 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 		}
 		next.Evidence = append(next.Evidence, evidence)
 		next.note(now, next.Status, next.Result)
-		err = c.finishLocked(next, "finished", true)
+		err = c.finishLocked(next, "finished")
 	}
 	if err != nil {
 		slog.Error("queue report not persisted", "item_id", itemID, "event", event, "error", err)
@@ -660,7 +694,7 @@ func (c *queueCenter) checkRunningLocked(it *queueItem, view queueView, now time
 }
 
 func (c *queueCenter) persistFailureLocked(it *queueItem, reason string) bool {
-	if err := c.finishLocked(c.failedItem(it, reason), reason, true); err != nil {
+	if err := c.finishLocked(c.failedItem(it, reason), reason); err != nil {
 		slog.Error("queue failure not persisted", "item_id", it.ID, "error", err)
 		return false
 	}

@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,30 +34,21 @@ func (it queueCommandItem) displayStatus() string {
 type queueCommandClient struct {
 	http   *http.Client
 	origin string
-	token  string
 }
 
-func newQueueCommandClient(center, tokenFile string) (*queueCommandClient, error) {
+func newQueueCommandClient(center string) (*queueCommandClient, error) {
 	addr, err := url.Parse(center)
 	if err != nil || addr.Host == "" || addr.User != nil ||
 		(addr.Scheme != "http" && addr.Scheme != "https") ||
 		(addr.Path != "" && addr.Path != "/") || addr.RawQuery != "" || addr.Fragment != "" {
 		return nil, errors.New("set CCQ_CENTER or --center to the queue HTTP(S) origin")
 	}
-	data, err := os.ReadFile(tokenFile)
-	if err != nil {
-		return nil, fmt.Errorf("read queue token file: %w", err)
-	}
-	token := strings.TrimSpace(string(data))
-	if token == "" || strings.ContainsAny(token, " \t\r\n") {
-		return nil, errors.New("queue token file must contain one nonempty token")
-	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	client := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
-	return &queueCommandClient{client, strings.TrimSuffix(addr.String(), "/"), token}, nil
+	return &queueCommandClient{client, strings.TrimSuffix(addr.String(), "/")}, nil
 }
 
 func (c *queueCommandClient) call(method, path string, payload any) (json.RawMessage, error) {
@@ -73,7 +63,6 @@ func (c *queueCommandClient) call(method, path string, payload any) (json.RawMes
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -106,15 +95,9 @@ func queueCommand(args []string, out io.Writer) error {
 		return nil
 	}
 	cmd := args[0]
-	home, _ := os.UserHomeDir()
-	tokenDefault := os.Getenv("CCQ_TOKEN_FILE")
-	if tokenDefault == "" {
-		tokenDefault = filepath.Join(home, ".cc-connect", "queue", "center.token")
-	}
 	f := flag.NewFlagSet("cc-connect queue "+cmd, flag.ContinueOnError)
 	board := f.String("board", "", "board name (A, B or DH)")
 	center := f.String("center", os.Getenv("CCQ_CENTER"), "queue center HTTP(S) origin")
-	tokenFile := f.String("token-file", tokenDefault, "queue bearer token file")
 	var id, title, line, owner, by, due, source, waiting, priority, follows, state, evidence, reason, idem string
 	var instance, project, session, prompt string
 	var open, overdue, jsonOutput bool
@@ -130,12 +113,12 @@ func queueCommand(args []string, out io.Writer) error {
 		f.StringVar(&follows, "follows", "", "completed blocker this item resolves")
 		f.StringVar(&idem, "idempotency-key", "", "reuse this key when retrying an add")
 		f.StringVar(&due, "due", "", "due date (Beijing YYYY-MM-DD HH:MM or RFC3339)")
-		f.StringVar(&waiting, "waiting", "", "dependency ID(s), comma-separated, or waiting reason")
+		f.StringVar(&waiting, "waiting", "", "dependency IDs, comma-separated")
 	case "move":
 		f.StringVar(&id, "id", "", "item ID")
 		f.StringVar(&state, "to", "", "new state (待办, 进行中, 完成 or 取消)")
 		f.StringVar(&evidence, "evidence", "", "completion evidence or cancellation reason")
-		f.StringVar(&waiting, "waiting", "", "dependency ID(s), comma-separated, or waiting reason")
+		f.StringVar(&waiting, "waiting", "", "dependency IDs, comma-separated")
 	case "due":
 		f.StringVar(&id, "id", "", "item ID")
 		f.StringVar(&due, "due", "", "new due date (Beijing YYYY-MM-DD HH:MM or RFC3339)")
@@ -175,7 +158,7 @@ func queueCommand(args []string, out io.Writer) error {
 		}
 		executor = map[string]string{"instance": instance, "project": project, "session_key": session}
 	}
-	client, err := newQueueCommandClient(*center, *tokenFile)
+	client, err := newQueueCommandClient(*center)
 	if err != nil {
 		return err
 	}
@@ -291,13 +274,13 @@ func queueCommand(args []string, out io.Writer) error {
 	return nil
 }
 
-func queueCommandWaits(value string) any {
+func queueCommandWaits(value string) []string {
+	if strings.TrimSpace(value) == "" {
+		return []string{}
+	}
 	ids := strings.Split(value, ",")
 	for i := range ids {
 		ids[i] = strings.TrimSpace(ids[i])
-		if !strings.HasPrefix(ids[i], "q_") {
-			return value
-		}
 	}
 	return ids
 }
@@ -324,10 +307,7 @@ func queueCommandList(out io.Writer, client *queueCommandClient, q url.Values, j
 			if err := json.Unmarshal(record, &item); err != nil {
 				return err
 			}
-			due, err := time.Parse(time.RFC3339, item.Due)
-			if err != nil {
-				due, _ = time.ParseInLocation("2006-01-02 15:04", item.Due, time.FixedZone("+08:00", 8*3600))
-			}
+			due, _ := core.ParseQueueDue(item.Due)
 			all = append(all, row{item, record, due})
 		}
 		if len(records) < 1000 {

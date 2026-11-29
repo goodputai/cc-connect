@@ -279,7 +279,7 @@ async function loadJSON(path, signal) {
 }
 
 async function loadItems(params, signal) {
-  const query = new URLSearchParams({limit: "1000"});
+  const query = new URLSearchParams({limit: "1000", terminal_since: params.get("terminal_since")});
   if (params.has("board")) query.set("board", params.get("board"));
   const items = [];
   for (;;) {
@@ -293,9 +293,11 @@ async function loadItems(params, signal) {
 async function updateBoard(params, signal) {
   const updated = byID("updated");
   try {
+    const recent = new URLSearchParams(params);
+    recent.set("terminal_since", new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString());
     const [items, ranked] = await Promise.all([
-      loadItems(params, signal),
-      loadJSON("/v1/queue/bottleneck?" + params, signal)
+      loadItems(recent, signal),
+      loadJSON("/v1/queue/bottleneck?" + recent, signal)
     ]);
     if (signal.aborted) return;
     renderDashboard(items, ranked, params);

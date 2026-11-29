@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -206,44 +205,6 @@ func TestQueueCenterEnqueueIdempotentAndRejects(t *testing.T) {
 	}
 }
 
-func TestQueueCenterHTTPAuthAndWhitelist(t *testing.T) {
-	e := newQCEnv(t, t.TempDir())
-	mux := http.NewServeMux()
-	e.c.register(mux)
-	srv := httptest.NewServer(queueBearerHandler(mux, "good-token"))
-	defer srv.Close()
-	do := func(method, path, token, body string) int {
-		req, _ := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		}
-		res, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		res.Body.Close()
-		return res.StatusCode
-	}
-	body := `{"idempotency_key":"H1","instance":"vps","project":"proj","session_key":"` + qcKey + `","prompt":"p"}`
-	if got := do("POST", "/v1/queue/items", "wrong", body); got != http.StatusUnauthorized {
-		t.Fatalf("bad token: HTTP %d, want 401", got)
-	}
-	if got := do("POST", "/v1/queue/items", "", body); got != http.StatusUnauthorized {
-		t.Fatalf("no token: HTTP %d, want 401", got)
-	}
-	for _, path := range []string{"/x/turns", "/v1/queue", "/v1/board", "/api/sessions"} {
-		if got := do("POST", path, "good-token", "{}"); got != http.StatusNotFound {
-			t.Fatalf("POST %s outside whitelist: HTTP %d, want 404", path, got)
-		}
-	}
-	if got := do("POST", "/v1/queue/items", "good-token", body); got != http.StatusCreated {
-		t.Fatalf("good token: HTTP %d, want 201", got)
-	}
-	if got := do("GET", "/v1/queue/items", "good-token", ""); got != http.StatusOK {
-		t.Fatalf("list: HTTP %d", got)
-	}
-}
-
 func TestQueueCenterDispatchLifecycle(t *testing.T) {
 	e := newQCEnv(t, t.TempDir())
 	a := e.mustEnqueue("L1")
@@ -392,10 +353,13 @@ func TestQueueCenterCompletionWake(t *testing.T) {
 		t.Fatalf("completion woke someone: %+v", got[0])
 	}
 
-	// Without wake_source_on_finish nobody is woken.
-	plain := e.mustEnqueue("W2")
+	// An explicitly supplied source still needs to opt in to a delivery wake.
+	plain := e.mustEnqueue("W2", func(req *queueEnqueueRequest) {
+		withWake(req)
+		req.WakeSourceOnFinish = false
+	})
 	e.c.step(context.Background())
-	e.finish(plain, "failed", "")
+	e.finish(plain, "done", "")
 	if got := e.completions(); len(got) != 0 {
 		t.Fatalf("unrequested wake: %+v", got[0])
 	}
@@ -515,20 +479,22 @@ func TestQueueCenterExecutorHTTP(t *testing.T) {
 	e := newQCEnv(t, t.TempDir())
 	mux := http.NewServeMux()
 	e.c.register(mux)
-	center := httptest.NewServer(queueBearerHandler(mux, "ct"))
+	center := httptest.NewServer(mux)
 	defer center.Close()
-	var got queueTurnRequest
+	gotTurn := make(chan queueTurnRequest, 1)
 	execMux := http.NewServeMux()
 	execMux.HandleFunc("POST /x/turns", func(w http.ResponseWriter, r *http.Request) {
-		json.NewDecoder(r.Body).Decode(&got)
+		var got queueTurnRequest
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		gotTurn <- got
 		apiJSON(w, http.StatusAccepted, queueTurnReport{TurnID: "t_remote"})
 	})
-	exec := httptest.NewServer(queueBearerHandler(execMux, "et"))
+	exec := httptest.NewServer(execMux)
 	defer exec.Close()
-	tokens := t.TempDir()
-	os.WriteFile(filepath.Join(tokens, "et"), []byte("et\n"), 0600)
-	os.WriteFile(filepath.Join(tokens, "ct"), []byte("ct\n"), 0600)
-	remote, err := newQueueRemote(QueuePeerConfig{Name: qcLocal, URL: exec.URL, TokenFile: filepath.Join(tokens, "et")})
+	remote, err := newQueueRemote(QueuePeerConfig{Name: qcLocal, URL: exec.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -537,10 +503,16 @@ func TestQueueCenterExecutorHTTP(t *testing.T) {
 	}
 	id := e.mustEnqueue("X1", func(r *queueEnqueueRequest) { r.Visible = &queueVisible{PostToChat: true} })
 	e.c.step(context.Background())
+	var got queueTurnRequest
+	select {
+	case got = <-gotTurn:
+	default:
+		t.Fatal("no executor request")
+	}
 	if got.ItemID != id || !got.Visible || e.c.lookup(id).TurnID != "t_remote" {
 		t.Fatalf("pushed %+v, item %+v", got, e.c.lookup(id))
 	}
-	back, err := newQueueRemote(QueuePeerConfig{URL: center.URL, TokenFile: filepath.Join(tokens, "ct")})
+	back, err := newQueueRemote(QueuePeerConfig{URL: center.URL})
 	if err != nil {
 		t.Fatal(err)
 	}

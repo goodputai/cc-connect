@@ -152,7 +152,7 @@ func TestQueueBoardWritesOnlyChangedItem(t *testing.T) {
 	}
 }
 
-func TestQueueBoardBottleneckPriorityTransitiveAndCycles(t *testing.T) {
+func TestQueueBoardBottleneckPriorityTransitive(t *testing.T) {
 	env := newQCEnv(t, t.TempDir())
 	root := env.mustEnqueue("root")
 	left := env.mustEnqueue("left", func(r *queueEnqueueRequest) { r.WaitsOn = &queueWaits{IDs: []string{root}} })
@@ -162,7 +162,7 @@ func TestQueueBoardBottleneckPriorityTransitiveAndCycles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	requireQueuePatch(t, env.c, left, queuePatchRequest{WaitsOn: wait}, http.StatusOK)
+	requireQueuePatch(t, env.c, left, queuePatchRequest{WaitsOn: wait}, http.StatusBadRequest)
 	env.advance(time.Minute)
 	wait, err = json.Marshal([]string{left})
 	if err != nil {
@@ -182,7 +182,7 @@ func TestQueueBoardBottleneckPriorityTransitiveAndCycles(t *testing.T) {
 	}
 	dependents := items[1].DependentIDs
 	if len(dependents) != 3 || !strings.Contains(strings.Join(dependents, ","), tip) ||
-		len(items[2].DependentIDs) != 2 || items[2].WaitSeconds <= items[3].WaitSeconds {
+		len(items[2].DependentIDs) != 2 || len(items[3].DependentIDs) != 1 || items[2].WaitSeconds <= items[3].WaitSeconds {
 		t.Fatalf("transitive dependencies or wait age are wrong: %+v", items)
 	}
 }

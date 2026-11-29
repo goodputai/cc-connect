@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -14,45 +16,53 @@ func TestQueueHTTPWhitelist(t *testing.T) {
 	mux.HandleFunc("GET /v1/fleet", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	// Negative control: register /send on the TCP mux or use the legacy
-	// API mux. A valid queue token would then reach a non-queue route.
-	handler := queueBearerHandler(mux, "test-token")
 	for _, path := range []string{"/send", "/inject", "/cron/del", "/v1/board", "/v1/events", "/x/sessions"} {
 		request := httptest.NewRequest(http.MethodGet, path, nil)
-		request.Header.Set("Authorization", "Bearer test-token")
 		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, request)
+		mux.ServeHTTP(response, request)
 		if response.Code != http.StatusNotFound {
 			t.Errorf("%s returned %d; want 404", path, response.Code)
 		}
 	}
 }
 
-func TestQueueHTTPRejectsBadToken(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/fleet", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	handler := queueBearerHandler(mux, "test-token")
+func TestQueueHTTPListenerAddress(t *testing.T) {
 	for _, tc := range []struct {
-		token string
-		want  int
-	}{{"", 401}, {"Bearer next-token", 401}, {"Bearer test-token", 200}} {
-		request := httptest.NewRequest(http.MethodGet, "/v1/fleet", nil)
-		request.Header.Set("Authorization", tc.token)
-		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, request)
-		// Negative control: bypass the bearer middleware. Bad tokens get 200.
-		if response.Code != tc.want {
-			t.Errorf("token %q returned %d; want %d", tc.token, response.Code, tc.want)
+		addr  string
+		allow bool
+	}{
+		{"10.126.126.2:9830", true},
+		{"127.12.34.56:9830", true},
+		{"[::1]:9830", true},
+		{"172.16.0.1:9830", true},
+		{"172.31.255.255:9830", true},
+		{"192.168.1.2:9830", true},
+		{"100.127.255.255:9830", true},
+		{"8.8.8.8:9830", false},
+		{"[2001:4860:4860::8888]:9830", false},
+		{"172.32.0.1:9830", false},
+		{"100.128.0.1:9830", false},
+		{"0.0.0.0:9830", false},
+		{"[::]:9830", false},
+		{":9830", false},
+		{"example.com:9830", false},
+	} {
+		if err := validateQueueListenAddress(tc.addr); (err == nil) != tc.allow {
+			t.Errorf("validateQueueListenAddress(%q) = %v, allow = %v", tc.addr, err, tc.allow)
 		}
+	}
+	s := &APIServer{}
+	if _, err := s.startQueueHTTP("8.8.8.8:9830", http.NewServeMux(), nil); err == nil ||
+		!strings.Contains(err.Error(), "outside the permitted networks") {
+		t.Fatalf("public IP startup = %v", err)
 	}
 }
 
 func TestQueueFleetDropsStaleSessions(t *testing.T) {
-	reachable := true
+	var reachable atomic.Bool
+	reachable.Store(true)
 	executor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !reachable {
+		if !reachable.Load() {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return
 		}
@@ -65,7 +75,7 @@ func TestQueueFleetDropsStaleSessions(t *testing.T) {
 	}
 	fleet.poll(context.Background())
 	first := fleet.snapshot()[0]
-	reachable = false
+	reachable.Store(false)
 	fleet.poll(context.Background())
 	failed := fleet.snapshot()[0]
 	if !first.Reachable || first.FetchedAt == nil || len(first.Sessions) != 1 ||

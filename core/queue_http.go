@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,10 +9,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
-	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -28,17 +26,17 @@ const (
 
 // QueuePeerConfig identifies an executor as seen by the center.
 type QueuePeerConfig struct {
-	Name, URL, TokenFile string
+	Name, URL string
 }
 
 type QueueCenterConfig struct {
-	Address, TokenFile, Instance string
-	Peers                        []QueuePeerConfig
+	Address, Instance string
+	Peers             []QueuePeerConfig
 }
 
 type QueueExecutorConfig struct {
-	Address, TokenFile, Instance string
-	CenterURL, CenterTokenFile   string
+	Address, Instance string
+	CenterURL         string
 }
 
 type queueSession struct {
@@ -63,23 +61,8 @@ type queueFleetNode struct {
 }
 
 type queueRemote struct {
-	name, url, token string
-	client           *http.Client
-}
-
-func readQueueToken(path string) (string, error) {
-	if path == "" {
-		return "", errors.New("queue token file is required")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", fmt.Errorf("read queue token file: %w", err)
-	}
-	token := strings.TrimSpace(string(data))
-	if token == "" || strings.ContainsAny(token, " \t\r\n") {
-		return "", errors.New("queue token file must contain one nonempty token")
-	}
-	return token, nil
+	name, url string
+	client    *http.Client
 }
 
 func newQueueRemote(cfg QueuePeerConfig) (*queueRemote, error) {
@@ -89,17 +72,13 @@ func newQueueRemote(cfg QueuePeerConfig) (*queueRemote, error) {
 		(target.Path != "" && target.Path != "/") {
 		return nil, errors.New("queue peer URL must be an HTTP(S) origin")
 	}
-	token, err := readQueueToken(cfg.TokenFile)
-	if err != nil {
-		return nil, err
-	}
 	// Queue peers talk directly over the private network.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	client := &http.Client{Transport: transport, Timeout: queueHTTPTimeout, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
-	return &queueRemote{cfg.Name, strings.TrimRight(target.String(), "/"), token, client}, nil
+	return &queueRemote{cfg.Name, strings.TrimRight(target.String(), "/"), client}, nil
 }
 
 func (p *queueRemote) fetchSessions(ctx context.Context) ([]queueSession, error) {
@@ -107,7 +86,6 @@ func (p *queueRemote) fetchSessions(ctx context.Context) ([]queueSession, error)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+p.token)
 	res, err := p.client.Do(req)
 	if err != nil {
 		return nil, err
@@ -126,32 +104,37 @@ func (p *queueRemote) fetchSessions(ctx context.Context) ([]queueSession, error)
 	return sessions, nil
 }
 
-func queueBearerHandler(mux *http.ServeMux, token string, public ...string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, pattern := mux.Handler(r)
-		if pattern == "" {
-			http.NotFound(w, r)
-			return
+var queuePrivateNetworks = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+}
+
+func validateQueueListenAddress(address string) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("invalid queue listener address %q: %w", address, err)
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("queue listener requires a literal loopback or private IP: %q", host)
+	}
+	ip = ip.Unmap()
+	if ip.IsLoopback() {
+		return nil
+	}
+	for _, network := range queuePrivateNetworks {
+		if network.Contains(ip) {
+			return nil
 		}
-		if slices.Contains(public, pattern) {
-			w.Header().Set("Cache-Control", "no-store")
-			mux.ServeHTTP(w, r)
-			return
-		}
-		value, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok || subtle.ConstantTimeCompare([]byte(value), []byte(token)) != 1 {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		mux.ServeHTTP(w, r)
-	})
+	}
+	return fmt.Errorf("queue listener IP %q is outside the permitted networks", host)
 }
 
 func (s *APIServer) startQueueHTTP(address string, handler http.Handler, setup func(context.Context)) (context.Context, error) {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil || host == "" || (net.ParseIP(host) != nil && net.ParseIP(host).IsUnspecified()) {
-		return nil, errors.New("queue listener requires an explicit host and port")
+	if err := validateQueueListenAddress(address); err != nil {
+		return nil, err
 	}
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
@@ -159,7 +142,10 @@ func (s *APIServer) startQueueHTTP(address string, handler http.Handler, setup f
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	server := &http.Server{
-		Handler:           handler,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			handler.ServeHTTP(w, r)
+		}),
 		ReadHeaderTimeout: queueHTTPTimeout,
 		ReadTimeout:       queueHTTPTimeout,
 		WriteTimeout:      2 * queueHTTPTimeout,
@@ -245,10 +231,6 @@ func (f *queueFleet) snapshot() []queueFleetNode {
 }
 
 func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) error {
-	token, err := readQueueToken(cfg.TokenFile)
-	if err != nil {
-		return err
-	}
 	if cfg.Instance == "" {
 		return errors.New("queue center instance is required")
 	}
@@ -301,7 +283,7 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 		apiJSON(w, http.StatusOK, nodes)
 	})
 	center.register(mux)
-	ctx, err := s.startQueueHTTP(cfg.Address, queueCenterHandler(mux, token), func(ctx context.Context) {
+	ctx, err := s.startQueueHTTP(cfg.Address, mux, func(ctx context.Context) {
 		// Local sessions use the same executor path as remote ones; their
 		// reports go straight to the center.
 		s.queueTurns = newQueueExecutor(s, ctx, func(_ context.Context, itemID, event string, body queueTurnReport) error {
@@ -345,11 +327,7 @@ func (s *APIServer) queueNotify(sessionKey, text string) {
 }
 
 func (s *APIServer) StartQueueExecutor(cfg QueueExecutorConfig) error {
-	token, err := readQueueToken(cfg.TokenFile)
-	if err != nil {
-		return err
-	}
-	center, err := newQueueRemote(QueuePeerConfig{URL: cfg.CenterURL, TokenFile: cfg.CenterTokenFile})
+	center, err := newQueueRemote(QueuePeerConfig{URL: cfg.CenterURL})
 	if err != nil {
 		return fmt.Errorf("queue center: %w", err)
 	}
@@ -360,7 +338,7 @@ func (s *APIServer) StartQueueExecutor(cfg QueueExecutorConfig) error {
 	mux.HandleFunc("POST /x/turns", func(w http.ResponseWriter, r *http.Request) {
 		s.queueTurns.serveTurns(w, r)
 	})
-	_, err = s.startQueueHTTP(cfg.Address, queueBearerHandler(mux, token), func(ctx context.Context) {
+	_, err = s.startQueueHTTP(cfg.Address, mux, func(ctx context.Context) {
 		s.queueTurns = newQueueExecutor(s, ctx, center.reportTurn)
 	})
 	return err

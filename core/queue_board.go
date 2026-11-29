@@ -70,16 +70,18 @@ func (w *queueWaits) empty() bool {
 }
 
 func (w *queueWaits) dependencies() []string {
-	if w == nil || w.empty() {
+	if w == nil {
 		return nil
-	}
-	if w.IDs == nil {
-		return []string{w.Text}
 	}
 	return w.IDs
 }
 
 func (c *queueCenter) dependenciesDoneLocked(w *queueWaits) bool {
+	// A persisted legacy wait explanation has no dependency IDs. Keep
+	// such active items on hold until an operator replaces the wait.
+	if w != nil && w.Text != "" {
+		return false
+	}
 	for _, id := range w.dependencies() {
 		if dep := c.items[id]; dep == nil || dep.Status != queueStatusDone {
 			return false
@@ -128,7 +130,8 @@ func queuePriority(s string) string {
 	return s
 }
 
-func queueDue(s string) (time.Time, error) {
+// ParseQueueDue parses a queue deadline in RFC3339 or Beijing local time.
+func ParseQueueDue(s string) (time.Time, error) {
 	if s == "" {
 		return time.Time{}, nil
 	}
@@ -141,14 +144,14 @@ func queueDue(s string) (time.Time, error) {
 	if t, err := time.ParseInLocation("2006-01-02", s, queueZone); err == nil {
 		return t, nil
 	}
-	return time.Time{}, errors.New("due must be RFC3339 or YYYY-MM-DD HH:MM (Beijing)")
+	return time.Time{}, errors.New("due must be RFC3339, YYYY-MM-DD HH:MM or YYYY-MM-DD (Beijing)")
 }
 
 func (it *queueItem) validateBoard() error {
 	if it.Board != "" && it.Board != "A" && it.Board != "B" && it.Board != "DH" {
 		return errors.New("board must be A, B or DH")
 	}
-	_, err := queueDue(it.Due)
+	_, err := ParseQueueDue(it.Due)
 	return err
 }
 
@@ -199,7 +202,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	}
 	var waits *queueWaits
 	if req.WaitsOn != nil && json.Unmarshal(req.WaitsOn, &waits) != nil {
-		return bad("waits_on must be a string or a list of item IDs")
+		return bad("waits_on must be a list of item IDs")
 	}
 	var executor *queueSource
 	if req.Executor != nil {
@@ -211,6 +214,11 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 				return nil, code, err
 			}
 		}
+	}
+
+	var views map[string]queueView
+	if req.State == queueStatusCancelled && c.views != nil {
+		views = c.views()
 	}
 
 	c.mu.Lock()
@@ -271,6 +279,9 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		changed = append(changed, "due")
 	}
 	if req.WaitsOn != nil {
+		if err := c.validateWaitsLocked(id, waits); err != nil {
+			return nil, http.StatusBadRequest, err
+		}
 		next.WaitsOn = waits
 		if waits.empty() {
 			next.WaitsSince = nil
@@ -324,7 +335,16 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	}
 	note := "patched: " + strings.Join(changed, ", ")
 	next.note(now, next.Status, note)
-	if err := c.commitLocked(note, next); err != nil {
+	var err error
+	switch req.State {
+	case queueStatusCancelled:
+		err = c.cancelDependenciesLocked(next, note, views)
+	case queueStatusDone:
+		err = c.finishLocked(next, note)
+	default:
+		err = c.commitLocked(note, next)
+	}
+	if err != nil {
 		return nil, http.StatusServiceUnavailable, fmt.Errorf("queue state not persisted: %w", err)
 	}
 	c.signal()
@@ -335,8 +355,8 @@ type queueFilter struct {
 	board, line, state, priority, instance, sessionKey string
 	limit                                              int
 	after                                              int64
-	since                                              time.Time
-	open, overdue                                      bool
+	since, terminalSince                               time.Time
+	open, overdue, includeHistory                      bool
 }
 
 func newQueueFilter(q map[string][]string, limit int) (queueFilter, error) {
@@ -349,7 +369,7 @@ func newQueueFilter(q map[string][]string, limit int) (queueFilter, error) {
 	f := queueFilter{
 		board: get("board"), line: get("line"), state: get("state"), priority: get("priority"), limit: limit,
 		instance: get("instance"), sessionKey: get("session_key"),
-		open: get("open") == "true", overdue: get("overdue") == "true",
+		open: get("open") == "true", overdue: get("overdue") == "true", includeHistory: get("include") == "history",
 	}
 	if f.state == "" {
 		f.state = queueStateFilter(get("status"))
@@ -373,6 +393,13 @@ func newQueueFilter(q map[string][]string, limit int) (queueFilter, error) {
 			if f.since, err = time.ParseInLocation("2006-01-02", s, queueZone); err != nil {
 				return f, errors.New("since must be RFC3339 or YYYY-MM-DD")
 			}
+		}
+	}
+	if s := get("terminal_since"); s != "" {
+		var err error
+		f.terminalSince, err = time.Parse(time.RFC3339, s)
+		if err != nil {
+			return f, errors.New("terminal_since must be RFC3339")
 		}
 	}
 	if s := get("limit"); s != "" {
@@ -399,14 +426,33 @@ func (f queueFilter) matches(it *queueItem, now time.Time) bool {
 		(!f.since.IsZero() && it.CreatedAt.Before(f.since) && (it.FinishedAt == nil || it.FinishedAt.Before(f.since))) {
 		return false
 	}
-	if (f.open || f.overdue) && (it.Status == queueStatusDone || it.Status == queueStatusCancelled) {
-		return false
+	if it.Status == queueStatusDone || it.Status == queueStatusCancelled {
+		if f.open || f.overdue {
+			return false
+		}
+		if !f.terminalSince.IsZero() {
+			finished := it.CreatedAt
+			if it.FinishedAt != nil {
+				finished = *it.FinishedAt
+			}
+			if finished.Before(f.terminalSince) {
+				return false
+			}
+		}
 	}
 	if f.overdue {
-		due, _ := queueDue(it.Due)
+		due, _ := ParseQueueDue(it.Due)
 		return !due.IsZero() && due.Before(now)
 	}
 	return true
+}
+
+func (f queueFilter) listItem(it *queueItem) *queueItem {
+	item := *it
+	if !f.includeHistory {
+		item.History = nil
+	}
+	return &item
 }
 
 func (c *queueCenter) list(q map[string][]string) ([]*queueItem, error) {
@@ -420,7 +466,7 @@ func (c *queueCenter) list(q map[string][]string) ([]*queueItem, error) {
 	result := make([]*queueItem, 0)
 	for _, it := range c.items {
 		if f.matches(it, now) {
-			result = append(result, it.clone())
+			result = append(result, f.listItem(it))
 		}
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Seq < result[j].Seq })
@@ -468,7 +514,7 @@ func (c *queueCenter) bottleneck(q map[string][]string) ([]queueBottleneck, erro
 			if it.Status == queueStatusRunning && it.StartedAt != nil && (since == nil || it.StartedAt.Before(*since)) {
 				since = it.StartedAt
 			}
-			if due, err := queueDue(it.Due); err == nil && !due.IsZero() && due.Before(now) &&
+			if due, err := ParseQueueDue(it.Due); err == nil && !due.IsZero() && due.Before(now) &&
 				(since == nil || due.Before(*since)) {
 				since = &due
 			}
@@ -479,12 +525,16 @@ func (c *queueCenter) bottleneck(q map[string][]string) ([]queueBottleneck, erro
 		}
 		reason := fmt.Sprintf("%s · 等待 %d 分钟 · %d 条依赖", it.Status, seconds/60, len(dependents))
 		if !it.WaitsOn.empty() {
-			reason += " · 等：" + strings.Join(it.WaitsOn.dependencies(), "、")
+			waiting := it.WaitsOn.Text
+			if waiting == "" {
+				waiting = strings.Join(it.WaitsOn.dependencies(), "、")
+			}
+			reason += " · 等：" + waiting
 		}
 		if it.LastError != "" {
 			reason += " · " + it.LastError
 		}
-		result = append(result, queueBottleneck{it.clone(), dependents, seconds, reason})
+		result = append(result, queueBottleneck{f.listItem(it), dependents, seconds, reason})
 	}
 	sort.Slice(result, func(i, j int) bool {
 		a, b := result[i], result[j]

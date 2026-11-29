@@ -9,18 +9,6 @@ import (
 //go:embed queue_board.html
 var queueBoardHTML []byte
 
-// Public reads are limited to the board and its data on the queue center.
-// The executor listener and unrelated center routes still require a token.
-func queueCenterHandler(mux *http.ServeMux, token string) http.Handler {
-	return queueBearerHandler(mux, token,
-		"GET /board",
-		"GET /v1/queue/items",
-		"GET /v1/queue/items/{id}",
-		"GET /v1/queue/items/{id}/events",
-		"GET /v1/queue/bottleneck",
-	)
-}
-
 func (c *queueCenter) registerBoard(mux *http.ServeMux) {
 	mux.HandleFunc("GET /board", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

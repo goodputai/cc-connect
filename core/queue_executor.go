@@ -300,7 +300,6 @@ func (p *queueRemote) postJSON(ctx context.Context, path string, value any) (*ht
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+p.token)
 	req.Header.Set("Content-Type", "application/json")
 	return p.client.Do(req)
 }
@@ -315,7 +314,7 @@ func (p *queueRemote) reportTurn(ctx context.Context, itemID, event string, repo
 	case res.StatusCode >= 200 && res.StatusCode < 300:
 		return nil
 	case res.StatusCode >= 400 && res.StatusCode < 500 && res.StatusCode != http.StatusRequestTimeout &&
-		res.StatusCode != http.StatusTooManyRequests && res.StatusCode != http.StatusUnauthorized:
+		res.StatusCode != http.StatusTooManyRequests:
 		return queueReportGone{res.StatusCode}
 	}
 	return fmt.Errorf("center rejected report with HTTP %d", res.StatusCode)
