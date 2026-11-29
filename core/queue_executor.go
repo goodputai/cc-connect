@@ -36,7 +36,6 @@ type queueTurnReport struct {
 	Reason         string    `json:"reason,omitempty"`
 	Tail           string    `json:"tail,omitempty"`
 	ReplyMessageID string    `json:"reply_message_id,omitempty"`
-	AutoStopped    bool      `json:"auto_stopped,omitempty"`
 }
 
 type queueTurnObservation struct {
@@ -280,7 +279,6 @@ func (x *queueExecutor) reportTurn(entry *queueExecution) {
 				select {
 				case <-ctx.Done():
 				case <-entry.runDone:
-					result.AutoStopped = true
 				}
 			}
 		}

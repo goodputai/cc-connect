@@ -407,7 +407,7 @@ level = "info" # debug, info, warn, error
 # =============================================================================
 # Queue center and executor listeners (off when address is empty).
 # Configure one role per process. The center stall_after is authoritative: an
-# executor adopts it from the first queue turn; its own stall_after is only the
+# executor project adopts it from its first queue turn; its own stall_after is only the
 # startup default.
 #
 # [queue_center]

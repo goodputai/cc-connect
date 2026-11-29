@@ -108,11 +108,10 @@ func (c *queueCenter) updateStallLocked(it *queueItem, views map[string]queueVie
 	next := it.clone()
 	if quiet <= c.stallAfter {
 		if it.Stalled {
-			next.Stalled = false
-			if !it.StopFailed {
-				next.clearStall()
-				next.LastError = ""
-			}
+			// Resumed activity ends the stall episode, including a failed stop:
+			// a later stall warns and stops again, and a later failure is ordinary.
+			next.clearStall()
+			next.LastError = ""
 			c.saveStallLocked(next, "executor activity resumed", queuePendingWake{})
 		}
 		return false

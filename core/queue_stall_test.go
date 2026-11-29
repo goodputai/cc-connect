@@ -118,7 +118,7 @@ func TestQueueAutoStopsThenHoldsAfterTwoAttempts(t *testing.T) {
 		if got := e.c.lookup(id); got.Status != queueStatusRunning || got.Attempts != i-1 {
 			t.Fatalf("requeued before receiving confirmation: %+v", got)
 		}
-		body := queueTurnReport{Status: queueReportFailed, TurnID: request.TurnID, Attempt: request.Attempt, AutoStopped: true}
+		body := queueTurnReport{Status: queueReportFailed, TurnID: request.TurnID, Attempt: request.Attempt}
 		for n := 0; n < 2; n++ {
 			if status, err := e.c.report(id, "finished", body); status != http.StatusOK || err != nil {
 				t.Fatalf("finish confirmation: %d %v", status, err)
@@ -257,5 +257,38 @@ func TestQueueAutoStopFailureFallsBackToLostFinish(t *testing.T) {
 	}
 	if got := e.c.lookup(id); got.Status != queueStatusQueued || got.LastError != "lost-finish" {
 		t.Fatalf("item stuck after failed stop: %s/%q", got.Status, got.LastError)
+	}
+}
+
+func TestQueueResumeAfterFailedStopStartsNewEpisode(t *testing.T) {
+	e := newQCEnv(t, t.TempDir())
+	ctx := context.Background()
+	e.c.stallAfter, e.c.stopAfter = 2*time.Minute, 5*time.Minute
+	requests := 0
+	e.c.stopTurn = func(context.Context, string, queueStopRequest) error {
+		requests++
+		return errors.New("stop endpoint unavailable")
+	}
+	id := e.mustEnqueue("stuck", withWake)
+	e.c.step(ctx)
+	e.activityAt(e.clock)
+	e.advance(6 * time.Minute)
+	e.c.step(ctx)
+	e.c.step(ctx)
+	if got := e.c.lookup(id); !got.StopFailed || requests != 1 {
+		t.Fatalf("precondition: want failed stop, got %+v stops=%d", got, requests)
+	}
+	// The turn makes progress again: the failed stop belongs to the old episode.
+	e.activityAt(e.clock)
+	e.c.step(ctx)
+	if got := e.c.lookup(id); got.StopFailed || got.StopRequestedAt != nil || got.Stalled || got.LastError != "" {
+		t.Fatalf("failed stop kept after resume: %+v", got)
+	}
+	// A later stall warns and stops again.
+	e.advance(6 * time.Minute)
+	e.c.step(ctx)
+	e.c.step(ctx)
+	if got := e.c.lookup(id); requests != 2 || !got.StopFailed {
+		t.Fatalf("second stall not stopped: %+v stops=%d", got, requests)
 	}
 }

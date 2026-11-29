@@ -11062,13 +11062,26 @@ func (e *Engine) stopInteractiveSessionMatching(sessionKey string, notifyQueued 
 				"session_key", sessionKey, "error", cancelErr)
 			// Fall through to normal cleanup below. interactiveMu was released
 			// above, so re-acquire it; pending/queued messages are already handled.
+			// Re-check under the lock: another turn may have started on this
+			// state while it was released, and that turn must not be killed.
 			e.interactiveMu.Lock()
 			if e.interactiveStates[sessionKey] != state {
 				e.interactiveMu.Unlock()
+				closed()
 				return true
 			}
+			if match != nil {
+				state.mu.Lock()
+				matched := match(state)
+				state.mu.Unlock()
+				if !matched {
+					e.interactiveMu.Unlock()
+					closed()
+					return true
+				}
+			}
+			// pending was resolved above; messages queued meanwhile follow notifyQueued.
 			pending = nil
-			notifyQueued = false
 			goto normalCleanup
 		}
 
