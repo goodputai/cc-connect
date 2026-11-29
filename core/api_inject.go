@@ -51,10 +51,10 @@ func (s *APIServer) handleInject(w http.ResponseWriter, r *http.Request) {
 	status, err := engine.InjectToBusySession(req.SessionKey, req.Message)
 	if err != nil {
 		code := http.StatusInternalServerError
-		if errors.Is(err, ErrInjectUnsupported) {
+		if errors.Is(err, ErrInjectUnsupported) || errors.Is(err, errQueueStalled) {
 			code = http.StatusConflict
 		}
-		http.Error(w, err.Error(), code)
+		queueHTTPError(w, code, err)
 		return
 	}
 	apiJSON(w, http.StatusOK, map[string]string{"status": status})

@@ -421,6 +421,7 @@ type Engine struct {
 	references       ReferenceRenderCfg
 	relayManager     *RelayManager
 	eventIdleTimeout time.Duration
+	queueStallAfter  atomic.Int64
 	maxTurnTime      time.Duration // absolute wall-clock cap per turn (0 = disabled)
 	// agentSessionIdleTimeoutNanos 在单轮正常结束后关闭空闲的 live agent 进程，
 	// 同时保留已保存的 session ID，便于下次继续恢复。
@@ -543,7 +544,8 @@ type queuedMessage struct {
 
 // interactiveState tracks a running interactive agent session and its permission state.
 type interactiveState struct {
-	topicWork                *topicWorkWatcher // native delivery tracking; admission wake only for topic_only
+	queueTurn                *queueTurnObservation // guarded by mu
+	topicWork                *topicWorkWatcher     // native delivery tracking; admission wake only for topic_only
 	rotationFinalizing       bool
 	rotationRouteKey         string
 	rotationRecovery         bool
@@ -3892,7 +3894,11 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	}
 
 	turnStart := time.Now()
-	session.setQueueTurn(turnStart, msg.UserID, msg.queueItemID)
+	stallAfter := e.queueStallThreshold()
+	if msg.queueTurn != nil && msg.queueTurn.stallAfter > 0 {
+		stallAfter = msg.queueTurn.stallAfter
+	}
+	session.setQueueTurn(turnStart, msg.UserID, msg.queueItemID, stallAfter)
 	if first := session.FirstInput(); first != nil && first.State != "accepted" {
 		if first.State != "pending" {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRotationUncertain))
@@ -4026,6 +4032,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	sendStart := time.Now()
 	state.mu.Lock()
 	state.currentMessageID = msg.MessageID
+	state.queueTurn = msg.queueTurn
 	state.fromVoice = msg.FromVoice
 	state.sideText = ""
 	as := state.agentSession // capture under lock to avoid race with cleanup
@@ -4665,6 +4672,9 @@ func (e *Engine) cleanupInteractiveStateForIdleToken(sessionKey string, expected
 func (e *Engine) closeAgentSessionWithTimeout(sessionKey string, agentSession AgentSession) {
 	e.closeAgentSessionWithReceipt(sessionKey, agentSession, e.trackTopicClose(sessionKey))
 }
+
+const agentSessionCloseTimeout = 130 * time.Second
+
 func (e *Engine) closeAgentSessionWithReceipt(sessionKey string, agentSession AgentSession, finish func()) {
 	if agentSession == nil {
 		finish()
@@ -4677,8 +4687,6 @@ func (e *Engine) closeAgentSessionWithReceipt(sessionKey string, agentSession Ag
 	// sonnet summarizer). The 130s budget covers the default 120s graceful
 	// phase + 5s SIGTERM + 5s buffer. The wait ends early if the process
 	// exits sooner — this is the ceiling, not the typical duration.
-	const closeTimeout = 130 * time.Second
-
 	slog.Debug("cleanupInteractiveState: closing agent session", "session", sessionKey)
 	closeStart := time.Now()
 
@@ -4694,9 +4702,9 @@ func (e *Engine) closeAgentSessionWithReceipt(sessionKey string, agentSession Ag
 		if elapsed := time.Since(closeStart); elapsed >= slowAgentClose {
 			slog.Warn("slow agent session close", "elapsed", elapsed, "session", sessionKey)
 		}
-	case <-time.After(closeTimeout):
+	case <-time.After(agentSessionCloseTimeout):
 		slog.Error("agent session close timed out, abandoning",
-			"timeout", closeTimeout, "session", sessionKey)
+			"timeout", agentSessionCloseTimeout, "session", sessionKey)
 	}
 }
 
@@ -5328,6 +5336,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		// Reset idle timer after receiving an event
 		lastEventAt = time.Now()
+		session.recordQueueEvent(lastEventAt)
+		if queueTurn != nil {
+			queueTurn.recordEvent(lastEventAt)
+		}
 		if idleTimer != nil {
 			if !idleTimer.Stop() {
 				select {
@@ -6402,7 +6414,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				segmentStart = 0
 				toolCount = 0
 				turnStart = time.Now()
-				session.setQueueTurn(turnStart, queued.userID, "")
+				session.setQueueTurn(turnStart, queued.userID, "", e.queueStallThreshold())
+				queueTurn = nil
+				state.mu.Lock()
+				state.queueTurn = nil
+				state.mu.Unlock()
 				firstEventLogged = false
 				waitStart = time.Now()
 				// Reassign the local replyCtx parameter to the queued message's
@@ -6815,7 +6831,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 
 		slog.Info("processing queued message", "session", sessionKey)
 		started := time.Now()
-		session.setQueueTurn(started, queued.userID, "")
+		session.setQueueTurn(started, queued.userID, "", e.queueStallThreshold())
 		e.processInteractiveEvents(state, session, sessions, sessionKey, queued.messageID, started, stopTyping, sendDone, queued.replyCtx)
 		if e.finishScheduledRotation(state, session, sessions, sessionKey, state.workspaceDir, queued.msgSessionKey) {
 			session.Unlock()
@@ -10981,6 +10997,10 @@ func (e *Engine) stopInteractiveSessionSilently(sessionKey string) bool {
 }
 
 func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueued bool) bool {
+	return e.stopInteractiveSessionMatching(sessionKey, notifyQueued, nil, func() {})
+}
+
+func (e *Engine) stopInteractiveSessionMatching(sessionKey string, notifyQueued bool, match func(*interactiveState) bool, closed func()) bool {
 	done := e.beginRotationLifecycle(e.rotationMessageKey(sessionKey))
 	defer done()
 	e.cancelScheduledRotation(sessionKey, "stopped by user")
@@ -10989,6 +11009,16 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 	if !ok || state == nil {
 		e.interactiveMu.Unlock()
 		return false
+	}
+
+	if match != nil {
+		state.mu.Lock()
+		matched := match(state)
+		state.mu.Unlock()
+		if !matched {
+			e.interactiveMu.Unlock()
+			return false
+		}
 	}
 
 	// Stop unsolicited reader before touching state to avoid races.
@@ -11034,6 +11064,7 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 			goto normalCleanup
 		}
 
+		closed()
 		slog.Info("agent session turn cancelled, session kept alive",
 			"session_key", sessionKey)
 
@@ -11061,7 +11092,10 @@ normalCleanup:
 		state.pendingMessages = nil
 		state.mu.Unlock()
 	}
-	go e.closeAgentSessionWithReceipt(sessionKey, agentSession, finishTopicClose)
+	go e.closeAgentSessionWithReceipt(sessionKey, agentSession, func() {
+		finishTopicClose()
+		closed()
+	})
 
 	e.hooks.Emit(HookEvent{
 		Event:      HookEventSessionEnded,

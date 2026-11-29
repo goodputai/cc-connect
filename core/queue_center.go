@@ -81,23 +81,32 @@ type queueItem struct {
 	WaitsSince         *time.Time    `json:"waits_since,omitempty"`
 	Evidence           []string      `json:"evidence,omitempty"`
 	LastError          string        `json:"last_error,omitempty"`
-	Result             string        `json:"result"`
-	Follows            string        `json:"follows,omitempty"`
-	ResolvedBy         string        `json:"resolved_by"`
-	Status             string        `json:"state"`
-	Reason             string        `json:"reason,omitempty"`
-	Seq                int64         `json:"seq"`
-	Revision           uint64        `json:"revision"`
-	CreatedAt          time.Time     `json:"created_at"`
-	DispatchedAt       *time.Time    `json:"dispatched_at,omitempty"`
-	StartedAt          *time.Time    `json:"started_at,omitempty"`
-	FinishedAt         *time.Time    `json:"finished_at,omitempty"`
-	TurnID             string        `json:"turn_id,omitempty"`
-	Attempt            string        `json:"attempt,omitempty"`
-	Tail               string        `json:"tail,omitempty"`
-	ReplyMessageID     string        `json:"reply_message_id,omitempty"`
-	WakeChain          string        `json:"wake_chain,omitempty"`
-	History            []queueEvent  `json:"history,omitempty"`
+	Stalled            bool          `json:"stalled,omitempty"`
+	LastEventAt        *time.Time    `json:"last_event_at,omitempty"`
+	Attempts           int           `json:"attempts,omitempty"`
+	RetryHeld          bool          `json:"retry_held,omitempty"`
+	StopRequestedAt    *time.Time    `json:"stop_requested_at,omitempty"`
+	// A transport failure can be reported before the deadline; a rejected stale
+	// request instead waits for a fresh event before it can be retried.
+	StopFailed       bool         `json:"stop_failed,omitempty"`
+	StopRecheckAfter *time.Time   `json:"stop_recheck_after,omitempty"`
+	Result           string       `json:"result"`
+	Follows          string       `json:"follows,omitempty"`
+	ResolvedBy       string       `json:"resolved_by"`
+	Status           string       `json:"state"`
+	Reason           string       `json:"reason,omitempty"`
+	Seq              int64        `json:"seq"`
+	Revision         uint64       `json:"revision"`
+	CreatedAt        time.Time    `json:"created_at"`
+	DispatchedAt     *time.Time   `json:"dispatched_at,omitempty"`
+	StartedAt        *time.Time   `json:"started_at,omitempty"`
+	FinishedAt       *time.Time   `json:"finished_at,omitempty"`
+	TurnID           string       `json:"turn_id,omitempty"`
+	Attempt          string       `json:"attempt,omitempty"`
+	Tail             string       `json:"tail,omitempty"`
+	ReplyMessageID   string       `json:"reply_message_id,omitempty"`
+	WakeChain        string       `json:"wake_chain,omitempty"`
+	History          []queueEvent `json:"history,omitempty"`
 }
 
 // Keep the M2 response key available to existing clients while both keys
@@ -163,6 +172,8 @@ type queueEnqueueResponse struct {
 	ID       string `json:"id"`
 	Status   string `json:"status"`
 	Position int    `json:"position"`
+	Stalled  bool   `json:"stalled,omitempty"`
+	Code     string `json:"code,omitempty"`
 }
 
 func (r queueEnqueueResponse) MarshalJSON() ([]byte, error) {
@@ -208,6 +219,9 @@ type queueCenter struct {
 	tick            time.Duration
 	views           func() map[string]queueView
 	startTurn       queueStartTurn
+	stopTurn        func(context.Context, string, queueStopRequest) error
+	stallAfter      time.Duration
+	stopAfter       time.Duration
 	halt            func(string) (bool, error)
 	notify          func(sessionKey, text string)
 	spawn           func(func())
@@ -227,6 +241,8 @@ func newQueueCenter(dir string) (*queueCenter, error) {
 		dir:             dir,
 		now:             func() time.Time { return time.Now().In(queueZone) },
 		turnTimeout:     queueTurnTimeout,
+		stallAfter:      queueDefaultStallAfter,
+		stopAfter:       queueDefaultStopAfter,
 		dispatchTimeout: queueDispatchTimeout,
 		tick:            queuePollInterval,
 		halt:            queueGroupHalted,
@@ -288,9 +304,17 @@ func (c *queueCenter) positionLocked(it *queueItem) int {
 	return 0
 }
 
-func (c *queueCenter) duplicateLocked(key string) (queueEnqueueResponse, bool) {
+func (c *queueCenter) enqueueResponseLocked(it *queueItem, views map[string]queueView) queueEnqueueResponse {
+	res := queueEnqueueResponse{ID: it.ID, Status: it.Status, Position: c.positionLocked(it)}
+	if it.Status == queueStatusQueued && it.Executor != nil && c.targetStalledLocked(it.Executor, views) {
+		res.Stalled, res.Code = true, queueCodeStalled
+	}
+	return res
+}
+
+func (c *queueCenter) duplicateLocked(key string, views map[string]queueView) (queueEnqueueResponse, bool) {
 	if it := c.items[c.keys[key]]; it != nil {
-		return queueEnqueueResponse{it.ID, it.Status, c.positionLocked(it)}, true
+		return c.enqueueResponseLocked(it, views), true
 	}
 	return queueEnqueueResponse{}, false
 }
@@ -364,8 +388,9 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		return queueEnqueueResponse{}, http.StatusBadRequest, err
 	}
 
+	views := c.views()
 	c.mu.Lock()
-	dup, ok := c.duplicateLocked(req.IdempotencyKey)
+	dup, ok := c.duplicateLocked(req.IdempotencyKey, views)
 	c.mu.Unlock()
 	if ok {
 		return dup, http.StatusOK, nil
@@ -378,7 +403,7 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if dup, ok := c.duplicateLocked(req.IdempotencyKey); ok {
+	if dup, ok := c.duplicateLocked(req.IdempotencyKey, views); ok {
 		return dup, http.StatusOK, nil
 	}
 	if it.Executor != nil && len(c.laneOrderLocked(it.lane())) >= queueLaneLimit {
@@ -407,7 +432,7 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		return queueEnqueueResponse{}, http.StatusServiceUnavailable, errors.New("queue state not persisted")
 	}
 	c.signal()
-	return queueEnqueueResponse{it.ID, it.Status, c.positionLocked(it)}, http.StatusCreated, nil
+	return c.enqueueResponseLocked(it, views), http.StatusCreated, nil
 }
 
 func pruneQueueWakes(times []time.Time, now time.Time) []time.Time {
@@ -520,7 +545,10 @@ func queueCompletionPrompt(it *queueItem) string {
 
 func (c *queueCenter) markStartedLocked(it *queueItem, turnID string) error {
 	next, now := it.clone(), c.now()
-	next.StartedAt, next.TurnID = &now, turnID
+	if next.StartedAt == nil {
+		next.StartedAt = &now
+	}
+	next.TurnID = turnID
 	next.note(now, queueStatusRunning, "started "+turnID)
 	return c.commitLocked("started", next)
 }
@@ -529,6 +557,7 @@ func (c *queueCenter) failedItem(it *queueItem, reason string) *queueItem {
 	next := it.clone()
 	next.Status, next.LastError, next.Reason = queueStatusQueued, reason, ""
 	next.Executor, next.FinishedAt = nil, nil
+	next.clearStall()
 	next.note(c.now(), next.Status, reason)
 	return next
 }
@@ -540,6 +569,10 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 	}
 	if event == "finished" && body.Status != queueReportDone && body.Status != queueReportFailed {
 		return http.StatusBadRequest, errors.New("status must be done or failed")
+	}
+	var views map[string]queueView
+	if event == "finished" && body.Status == queueReportFailed {
+		views = c.views()
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -555,8 +588,13 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 	}
 	var err error
 	switch {
+	// A matching terminal failure confirms the turn ended, even when
+	// stopping the agent process raced with another interruption.
+	case event == "finished" && body.Status == queueReportFailed && it.StopRequestedAt != nil &&
+		body.Attempt == it.Attempt && body.Attempt != "" && body.TurnID == it.TurnID && body.TurnID != "":
+		err = c.completeAutoStopLocked(it, views)
 	case event == "started":
-		if it.StartedAt == nil {
+		if it.StartedAt == nil || (it.TurnID == "" && body.TurnID != "") {
 			err = c.markStartedLocked(it, body.TurnID)
 		}
 	case body.Status == queueReportFailed:
@@ -574,6 +612,7 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 			next.TurnID = body.TurnID
 		}
 		next.LastError, next.Reason = "", ""
+		next.clearStall()
 		next.Tail, next.ReplyMessageID = finalReplyTail(body.Tail), body.ReplyMessageID
 		next.WaitsOn, next.WaitsSince = nil, nil
 		if waiting, blocked := strings.CutPrefix(body.FirstLine, "【阻塞】"); blocked {
@@ -598,7 +637,7 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 // eligible item in each lane.
 func (c *queueCenter) step(ctx context.Context) {
 	views := c.views()
-	var launch []*queueItem
+	var launch, stops []*queueItem
 	c.mu.Lock()
 	now := c.now()
 	items := make([]*queueItem, 0, len(c.items))
@@ -614,6 +653,9 @@ func (c *queueCenter) step(ctx context.Context) {
 		if c.checkRunningLocked(it, views[it.Instance], now) {
 			continue
 		}
+		if c.updateStallLocked(it, views, now) {
+			stops = append(stops, c.items[it.ID])
+		}
 		busy[it.lane()] = true
 		if it.StartedAt == nil && !c.inflight[it.ID] {
 			view := views[it.Instance]
@@ -621,7 +663,7 @@ func (c *queueCenter) step(ctx context.Context) {
 				continue
 			}
 			if row, ok := view.session(it.Project, it.SessionKey); ok && row.ItemID == it.ID {
-				if err := c.markStartedLocked(it, ""); err != nil {
+				if err := c.markStartedLocked(it, row.TurnID); err != nil {
 					slog.Error("queue start reconciliation not persisted", "item_id", it.ID, "error", err)
 				}
 				continue
@@ -646,12 +688,13 @@ func (c *queueCenter) step(ctx context.Context) {
 			continue
 		}
 		for _, head := range c.laneOrderLocked(lane) {
-			if !c.dependenciesDoneLocked(head.WaitsOn) {
+			if head.RetryHeld || !c.dependenciesDoneLocked(head.WaitsOn) {
 				continue
 			}
 			next := head.clone()
 			next.Status, next.DispatchedAt, next.WaitsSince = queueStatusRunning, &now, nil
 			next.StartedAt, next.TurnID, next.Attempt = nil, "", rand.Text()
+			next.clearStall()
 			next.note(now, queueStatusRunning, "dispatched")
 			if err := c.commitLocked("dispatched", next); err != nil {
 				slog.Error("queue dispatch not persisted", "item_id", head.ID, "error", err)
@@ -668,9 +711,15 @@ func (c *queueCenter) step(ctx context.Context) {
 	for _, it := range launch {
 		c.spawn(func() { c.dispatch(ctx, it) })
 	}
+	for _, it := range stops {
+		c.spawn(func() { c.requestAutoStop(ctx, it) })
+	}
 }
 
 func (c *queueCenter) checkRunningLocked(it *queueItem, view queueView, now time.Time) bool {
+	if it.StopRequestedAt != nil {
+		return false // let the stop receipt win over lost-finish reconciliation
+	}
 	var reason string
 	if it.StartedAt == nil {
 		if now.Sub(*it.DispatchedAt) >= c.dispatchTimeout && !c.inflight[it.ID] {
@@ -703,7 +752,8 @@ func (c *queueCenter) persistFailureLocked(it *queueItem, reason string) bool {
 
 func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 	req := queueTurnRequest{ItemID: snapshot.ID, Attempt: snapshot.Attempt, Project: snapshot.Project, SessionKey: snapshot.SessionKey,
-		NewSession: snapshot.NewSession, Prompt: snapshot.Prompt, Visible: snapshot.Visible != nil && snapshot.Visible.PostToChat}
+		NewSession: snapshot.NewSession, Prompt: snapshot.Prompt, Visible: snapshot.Visible != nil && snapshot.Visible.PostToChat,
+		StallAfter: c.stallAfter}
 	report, status, err := c.startTurn(ctx, snapshot.Instance, req)
 
 	c.mu.Lock()

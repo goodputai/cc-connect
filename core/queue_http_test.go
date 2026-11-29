@@ -99,7 +99,7 @@ func TestQueueSessionSnapshotColdAndBusy(t *testing.T) {
 		t.Fatal("session is busy before test")
 	}
 	started := time.Now()
-	session.setQueueTurn(started, "timer", "")
+	session.setQueueTurn(started, "timer", "", queueDefaultStallAfter)
 	manager.appendQueueSessions(make(map[string]queueSession))
 	rows = make(map[string]queueSession)
 	manager.appendQueueSessions(rows)

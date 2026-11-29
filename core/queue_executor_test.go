@@ -8,7 +8,21 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
+
+func TestQueueExecutorRejectsStopAlreadyStarted(t *testing.T) {
+	at := time.Now()
+	x := &queueExecutor{items: map[string]*queueExecution{"q_test": {
+		request:     queueTurnRequest{Attempt: "attempt"},
+		start:       queueTurnReport{TurnID: "turn"},
+		observation: &queueTurnObservation{lastEventAt: at, stopStarted: true},
+	}}}
+	req := queueStopRequest{ItemID: "q_test", Attempt: "attempt", TurnID: "turn", LastEventAt: at}
+	if code, err := x.stop(context.Background(), req); code != http.StatusConflict || !errors.Is(err, errQueueStopPending) {
+		t.Fatalf("duplicate stop = HTTP %d %v; want 409 while prior stop is running", code, err)
+	}
+}
 
 type qxReport struct {
 	item, event string

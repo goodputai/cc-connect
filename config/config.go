@@ -151,9 +151,11 @@ type QueueConfig struct {
 
 // QueueCenterConfig enables the private center API when Address is set.
 type QueueCenterConfig struct {
-	Address  string            `toml:"address,omitempty"`
-	Instance string            `toml:"instance,omitempty"`
-	Peers    []QueuePeerConfig `toml:"peers,omitempty"`
+	Address    string            `toml:"address,omitempty"`
+	Instance   string            `toml:"instance,omitempty"`
+	Peers      []QueuePeerConfig `toml:"peers,omitempty"`
+	StallAfter string            `toml:"stall_after,omitempty"`
+	StopAfter  string            `toml:"stop_after,omitempty"`
 }
 
 type QueuePeerConfig struct {
@@ -163,9 +165,10 @@ type QueuePeerConfig struct {
 
 // QueueExecutorConfig enables the private executor API when Address is set.
 type QueueExecutorConfig struct {
-	Address   string `toml:"address,omitempty"`
-	Instance  string `toml:"instance,omitempty"`
-	CenterURL string `toml:"center_url,omitempty"`
+	Address    string `toml:"address,omitempty"`
+	Instance   string `toml:"instance,omitempty"`
+	CenterURL  string `toml:"center_url,omitempty"`
+	StallAfter string `toml:"stall_after,omitempty"`
 }
 
 // WebhookConfig controls the external HTTP webhook endpoint.

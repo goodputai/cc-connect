@@ -406,9 +406,11 @@ level = "info" # debug, info, warn, error
 
 # =============================================================================
 # Queue center and executor listeners (off when address is empty).
-# Configure one role per process. Keep token values in the referenced files.
+# Configure one role per process. Use the same stall_after in both roles.
 #
 # [queue_center]
+# stall_after = "10m"
+# stop_after = "30m"
 # address = "10.126.126.2:9830"
 # instance = "vps"
 # [[queue_center.peers]]
@@ -416,6 +418,7 @@ level = "info" # debug, info, warn, error
 # url = "http://10.126.126.60:9831"
 #
 # [queue_executor]
+# stall_after = "10m"
 # address = "127.0.0.1:9831"
 # instance = "henry"
 # center_url = "http://127.0.0.1:9830"

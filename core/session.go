@@ -113,6 +113,8 @@ type Session struct {
 	mu                sync.Mutex `json:"-"`
 	busy              bool       `json:"-"`
 	queueTurnStart    time.Time
+	queueLastEventAt  time.Time
+	queueStallAfter   time.Duration
 	queueTurnSource   string
 	queueItemID       string
 	// historyAdded counts AddHistory calls (not persisted). Unlike
@@ -151,13 +153,15 @@ func (s *Session) unlock(update bool) {
 	defer s.mu.Unlock()
 	s.busy = false
 	s.queueTurnStart = time.Time{}
+	s.queueLastEventAt = time.Time{}
+	s.queueStallAfter = 0
 	s.queueTurnSource, s.queueItemID = "", ""
 	if update {
 		s.UpdatedAt = time.Now()
 	}
 }
 
-func (s *Session) setQueueTurn(start time.Time, sender, itemID string) {
+func (s *Session) setQueueTurn(start time.Time, sender, itemID string, stallAfter time.Duration) {
 	source := "human"
 	switch {
 	case itemID != "":
@@ -166,8 +170,24 @@ func (s *Session) setQueueTurn(start time.Time, sender, itemID string) {
 		source = sender
 	}
 	s.mu.Lock()
-	s.queueTurnStart, s.queueTurnSource, s.queueItemID = start, source, itemID
+	s.queueTurnStart, s.queueLastEventAt = start, start
+	s.queueTurnSource, s.queueItemID = source, itemID
+	s.queueStallAfter = stallAfter
 	s.mu.Unlock()
+}
+
+func (s *Session) recordQueueEvent(at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.queueTurnStart.IsZero() {
+		s.queueLastEventAt = at
+	}
+}
+
+func (s *Session) queueTurnStalled(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.busy && !s.queueLastEventAt.IsZero() && now.Sub(s.queueLastEventAt) > s.queueStallAfter
 }
 
 func (s *Session) AddHistory(role, content string) {

@@ -155,7 +155,15 @@ function status(item) {
   return item.display_status || item.state;
 }
 
+function stalledLabel(item) {
+  if (!item.stalled) return "";
+  const since = Date.parse(item.last_event_at);
+  if (!Number.isFinite(since)) return "疑似卡死";
+  return "疑似卡死 · 无事件 " + Math.max(0, Math.floor((Date.now() - since) / 60000)) + " 分钟";
+}
+
 function badges(item) {
+  if (item.stalled) return [el("span", {className: "badge failed"}, stalledLabel(item))];
   if (item.result === "阻塞") return item.resolved_by
     ? [el("span", {className: "badge resolved"}, "阻塞·已解决")]
     : [el("span", {className: "badge blocked"}, "阻塞·未解决")];
@@ -256,7 +264,7 @@ function renderDetail(item, events) {
     ["执行方", executor(item)], ["等待", ...refs(item.waits_on)],
     ["接续", ...(item.follows ? [itemLink(item.follows, item.follows)] : [])],
     ["由此解决", ...(item.resolved_by ? [itemLink(item.resolved_by, item.resolved_by)] : [])],
-    ["失败原因", item.last_error], ["原因", item.reason],
+    ["活动", stalledLabel(item)], ["失败原因", item.last_error], ["原因", item.reason],
   ];
   const facts = el("dl", {}, ...pairs.filter(row => row.slice(1).some(Boolean))
     .flatMap(([name, ...value]) => [el("dt", {}, name), el("dd", {}, ...value)]));

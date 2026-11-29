@@ -320,6 +320,11 @@ func (c *queueCenter) importLegacy() error {
 			}
 		}
 	}
+	for _, archive := range archives {
+		if err := os.Rename(archive, archive+".imported"); err != nil {
+			return err
+		}
+	}
 	if err := os.Rename(path, path+".imported"); err != nil {
 		return err
 	}

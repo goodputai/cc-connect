@@ -17,13 +17,14 @@ import (
 )
 
 type queueTurnRequest struct {
-	ItemID     string `json:"item_id"`
-	Attempt    string `json:"attempt,omitempty"`
-	Project    string `json:"project"`
-	SessionKey string `json:"session_key"`
-	NewSession bool   `json:"new_session"`
-	Prompt     string `json:"prompt"`
-	Visible    bool   `json:"visible,omitempty"`
+	ItemID     string        `json:"item_id"`
+	Attempt    string        `json:"attempt,omitempty"`
+	Project    string        `json:"project"`
+	SessionKey string        `json:"session_key"`
+	NewSession bool          `json:"new_session"`
+	Prompt     string        `json:"prompt"`
+	Visible    bool          `json:"visible,omitempty"`
+	StallAfter time.Duration `json:"stall_after_ns,omitempty"`
 }
 
 type queueTurnReport struct {
@@ -35,13 +36,24 @@ type queueTurnReport struct {
 	Reason         string    `json:"reason,omitempty"`
 	Tail           string    `json:"tail,omitempty"`
 	ReplyMessageID string    `json:"reply_message_id,omitempty"`
+	AutoStopped    bool      `json:"auto_stopped,omitempty"`
 }
 
 type queueTurnObservation struct {
-	once    sync.Once
-	mu      sync.Mutex
-	replyID string
-	ended   chan queueTurnReport
+	once        sync.Once
+	mu          sync.Mutex
+	replyID     string
+	ended       chan queueTurnReport
+	lastEventAt time.Time
+	stallAfter  time.Duration
+	stopStarted bool
+	finished    bool
+}
+
+func (o *queueTurnObservation) recordEvent(at time.Time) {
+	o.mu.Lock()
+	o.lastEventAt = at
+	o.mu.Unlock()
 }
 
 func (o *queueTurnObservation) recordReplyID(id string) {
@@ -54,6 +66,7 @@ func (o *queueTurnObservation) finish(status, reason, content string) {
 	o.once.Do(func() {
 		o.mu.Lock()
 		id := o.replyID
+		o.finished = true
 		o.mu.Unlock()
 		firstLine, _, _ := strings.Cut(content, "\n")
 		if !strings.HasPrefix(firstLine, "【阻塞】") {
@@ -74,6 +87,10 @@ type queueExecution struct {
 	request     queueTurnRequest
 	start       queueTurnReport
 	observation *queueTurnObservation
+	engine      *Engine
+	key         string // guarded by observation.mu
+	runDone     chan struct{}
+	stopDone    chan struct{}
 }
 
 type queueTurnReporter func(context.Context, string, string, queueTurnReport) error
@@ -115,7 +132,11 @@ func (x *queueExecutor) applySessions(rows []queueSession) {
 		for _, active := range x.items {
 			if rows[i].Project == active.request.Project && rows[i].SessionKey == active.request.SessionKey {
 				startedAt := active.start.StartedAt
+				active.observation.mu.Lock()
+				lastEvent := active.observation.lastEventAt
+				active.observation.mu.Unlock()
 				rows[i].ItemID, rows[i].TurnStartedAt = active.request.ItemID, &startedAt
+				rows[i].LastEventAt, rows[i].TurnID = &lastEvent, active.start.TurnID
 				if rows[i].State == "idle" || rows[i].State == "starting" {
 					// Keep the item visible while its finished report is
 					// waiting for a durable acknowledgement from the center.
@@ -173,7 +194,11 @@ func (x *queueExecutor) accept(req queueTurnRequest) (queueTurnReport, int, erro
 		return queueTurnReport{}, http.StatusConflict, errors.New("session is busy")
 	}
 	start := queueTurnReport{TurnID: "t_" + rand.Text(), Attempt: req.Attempt, StartedAt: time.Now()}
-	entry := &queueExecution{request: req, start: start, observation: &queueTurnObservation{ended: make(chan queueTurnReport, 1)}}
+	entry := &queueExecution{
+		request: req, start: start, engine: engine,
+		observation: &queueTurnObservation{ended: make(chan queueTurnReport, 1), lastEventAt: start.StartedAt, stallAfter: req.StallAfter},
+		runDone:     make(chan struct{}), stopDone: make(chan struct{}),
+	}
 	x.items[req.ItemID] = entry
 	go x.run(engine, agent, manager, active, platform, replyCtx, entry)
 	return start, http.StatusAccepted, nil
@@ -182,6 +207,7 @@ func (x *queueExecutor) accept(req queueTurnRequest) (queueTurnReport, int, erro
 func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager, active *Session, platform Platform, replyCtx any, entry *queueExecution) {
 	req, observation := entry.request, entry.observation
 	go x.reportTurn(entry)
+	defer close(entry.runDone)
 	defer observation.finish("failed", "error_or_interrupted", "")
 	key := engine.interactiveKeyForSessionKey(req.SessionKey)
 	workspace := strings.TrimSuffix(key, ":"+req.SessionKey)
@@ -203,6 +229,9 @@ func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager
 		}()
 		key = sideKey
 	}
+	observation.mu.Lock()
+	entry.key = key
+	observation.mu.Unlock()
 	if req.Visible {
 		// Feishu resolves literal @names as well as native mention markup.
 		plain := strings.NewReplacer("@", "＠", "<", "＜").Replace(req.Prompt)
@@ -235,6 +264,22 @@ func (x *queueExecutor) reportTurn(entry *queueExecution) {
 	case <-x.ctx.Done():
 	case result := <-entry.observation.ended:
 		result.TurnID, result.Attempt, result.StartedAt = entry.start.TurnID, entry.start.Attempt, entry.start.StartedAt
+		entry.observation.mu.Lock()
+		stopStarted := entry.observation.stopStarted
+		entry.observation.mu.Unlock()
+		if stopStarted && result.Status == queueReportFailed {
+			ctx, cancel := context.WithTimeout(x.ctx, queueStopWait)
+			defer cancel()
+			select {
+			case <-ctx.Done():
+			case <-entry.stopDone:
+				select {
+				case <-ctx.Done():
+				case <-entry.runDone:
+					result.AutoStopped = true
+				}
+			}
+		}
 		x.reportUntilAcknowledged(itemID, "finished", result)
 	}
 }
@@ -268,6 +313,90 @@ func (x *queueExecutor) reportUntilAcknowledged(itemID, event string, body queue
 	return false
 }
 
+type queueStopRequest struct {
+	ItemID      string    `json:"-"`
+	Attempt     string    `json:"attempt"`
+	TurnID      string    `json:"turn_id"`
+	LastEventAt time.Time `json:"last_event_at"`
+}
+
+func (x *queueExecutor) stop(ctx context.Context, req queueStopRequest) (int, error) {
+	x.mu.Lock()
+	entry := x.items[req.ItemID]
+	x.mu.Unlock()
+	if entry == nil || req.Attempt == "" || entry.request.Attempt != req.Attempt ||
+		req.TurnID == "" || entry.start.TurnID != req.TurnID {
+		return http.StatusConflict, errQueueTurnChanged
+	}
+	o := entry.observation
+	o.mu.Lock()
+	if o.finished || o.lastEventAt.After(req.LastEventAt) {
+		o.mu.Unlock()
+		return http.StatusConflict, errQueueTurnChanged
+	}
+	if o.stopStarted {
+		o.mu.Unlock()
+		return http.StatusConflict, errQueueStopPending
+	}
+	key := entry.key
+	o.mu.Unlock()
+	if key == "" {
+		return http.StatusConflict, errQueueTurnChanged
+	}
+
+	decision := make(chan error, 1)
+	go func() {
+		ready := false
+		entry.engine.stopInteractiveSessionMatching(key, true, func(state *interactiveState) bool {
+			o.mu.Lock()
+			defer o.mu.Unlock()
+			if ctx.Err() != nil || state.queueTurn != o || o.finished || o.lastEventAt.After(req.LastEventAt) {
+				return false
+			}
+			ready = true
+			if o.stopStarted {
+				decision <- errQueueStopPending
+				return false
+			}
+			o.stopStarted = true
+			decision <- nil
+			return true
+		}, func() { close(entry.stopDone) })
+		if !ready {
+			decision <- errQueueTurnChanged
+		}
+	}()
+	select {
+	case err := <-decision:
+		if err != nil {
+			return http.StatusConflict, err
+		}
+		return http.StatusAccepted, nil
+	case <-ctx.Done():
+		return http.StatusGatewayTimeout, ctx.Err()
+	}
+}
+
+func (p *queueRemote) stopTurn(ctx context.Context, req queueStopRequest) error {
+	res, err := p.postJSON(ctx, "/x/turns/"+req.ItemID+"/stop", req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	switch res.StatusCode {
+	case http.StatusAccepted:
+		return nil
+	case http.StatusConflict:
+		var conflict struct{ Error string }
+		if err := json.NewDecoder(res.Body).Decode(&conflict); err == nil && conflict.Error == errQueueStopPending.Error() {
+			return errQueueStopPending
+		}
+		return errQueueTurnChanged
+	default:
+		return fmt.Errorf("executor returned HTTP %d", res.StatusCode)
+	}
+}
+
 func (x *queueExecutor) serveTurns(w http.ResponseWriter, r *http.Request) {
 	var request queueTurnRequest
 	if !decodeQueueJSON(w, r, &request) {
@@ -275,7 +404,7 @@ func (x *queueExecutor) serveTurns(w http.ResponseWriter, r *http.Request) {
 	}
 	report, status, err := x.accept(request)
 	if err != nil {
-		http.Error(w, err.Error(), status)
+		queueHTTPError(w, status, err)
 		return
 	}
 	apiJSON(w, status, report)

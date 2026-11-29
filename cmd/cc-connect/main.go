@@ -1405,13 +1405,14 @@ func startQueueHTTP(api *core.APIServer, cfg *config.Config) error {
 		}
 		return api.StartQueueCenter(core.QueueCenterConfig{
 			Address: center.Address, Instance: center.Instance, Peers: peers,
+			StallAfter: center.StallAfter, StopAfter: center.StopAfter,
 		}, cfg.DataDir)
 	}
 	executor := cfg.QueueExecutor
 	if executor.Address != "" {
 		return api.StartQueueExecutor(core.QueueExecutorConfig{
 			Address: executor.Address, Instance: executor.Instance,
-			CenterURL: executor.CenterURL,
+			CenterURL: executor.CenterURL, StallAfter: executor.StallAfter,
 		})
 	}
 	return nil

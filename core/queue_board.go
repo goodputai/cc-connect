@@ -295,6 +295,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 			return conflict("only pending items can be reassigned")
 		}
 		next.assign(executor)
+		next.RetryHeld = false
 		if executor != nil {
 			if strings.TrimSpace(next.Prompt) == "" {
 				return bad("an assigned item requires a prompt")

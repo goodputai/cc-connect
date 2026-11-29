@@ -25,9 +25,13 @@ type queueCommandItem struct {
 	Executor                                                  *struct{} `json:"executor"`
 	LastError                                                 string    `json:"last_error"`
 	ResolvedBy                                                string    `json:"resolved_by"`
+	Stalled                                                   bool      `json:"stalled"`
 }
 
 func (it queueCommandItem) displayStatus() string {
+	if it.Stalled {
+		return it.State + "/疑似卡死"
+	}
 	return core.QueueDisplayStatus(it.State, it.Executor != nil, it.LastError, it.Result, it.ResolvedBy)
 }
 

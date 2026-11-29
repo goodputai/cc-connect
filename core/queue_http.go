@@ -30,13 +30,15 @@ type QueuePeerConfig struct {
 }
 
 type QueueCenterConfig struct {
-	Address, Instance string
-	Peers             []QueuePeerConfig
+	Address, Instance     string
+	Peers                 []QueuePeerConfig
+	StallAfter, StopAfter string
 }
 
 type QueueExecutorConfig struct {
 	Address, Instance string
 	CenterURL         string
+	StallAfter        string
 }
 
 type queueSession struct {
@@ -50,6 +52,8 @@ type queueSession struct {
 	QueueDepth    int        `json:"queue_depth"`
 	Halted        bool       `json:"halted"`
 	ItemID        string     `json:"item_id,omitempty"`
+	LastEventAt   *time.Time `json:"last_event_at,omitempty"`
+	TurnID        string     `json:"turn_id,omitempty"`
 }
 
 type queueFleetNode struct {
@@ -230,6 +234,21 @@ func (f *queueFleet) snapshot() []queueFleetNode {
 	return nodes
 }
 
+func (s *APIServer) setQueueStallThreshold(stallAfter time.Duration) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, engine := range s.engines {
+		engine.queueStallAfter.Store(int64(stallAfter))
+	}
+}
+
+func (e *Engine) queueStallThreshold() time.Duration {
+	if threshold := time.Duration(e.queueStallAfter.Load()); threshold > 0 {
+		return threshold
+	}
+	return queueDefaultStallAfter
+}
+
 func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) error {
 	if cfg.Instance == "" {
 		return errors.New("queue center instance is required")
@@ -247,10 +266,15 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 		seen[peer.Name] = true
 		fleet.peers = append(fleet.peers, remote)
 	}
+	stallAfter, stopAfter, err := queueStallThresholds(cfg.StallAfter, cfg.StopAfter)
+	if err != nil {
+		return err
+	}
 	center, err := newQueueCenter(filepath.Join(dataDir, "queue"))
 	if err != nil {
 		return err
 	}
+	center.stallAfter, center.stopAfter = stallAfter, stopAfter
 	remotes := make(map[string]*queueRemote, len(fleet.peers))
 	for _, peer := range fleet.peers {
 		remotes[peer.name] = peer
@@ -273,6 +297,17 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 		}
 		return remote.startTurn(ctx, req)
 	}
+	center.stopTurn = func(ctx context.Context, instance string, req queueStopRequest) error {
+		if instance == cfg.Instance {
+			_, err := s.queueTurns.stop(ctx, req)
+			return err
+		}
+		remote := remotes[instance]
+		if remote == nil {
+			return errors.New("instance not found")
+		}
+		return remote.stopTurn(ctx, req)
+	}
 	center.notify = s.queueNotify
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/fleet", func(w http.ResponseWriter, r *http.Request) {
@@ -286,6 +321,7 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 	ctx, err := s.startQueueHTTP(cfg.Address, mux, func(ctx context.Context) {
 		// Local sessions use the same executor path as remote ones; their
 		// reports go straight to the center.
+		s.setQueueStallThreshold(stallAfter)
 		s.queueTurns = newQueueExecutor(s, ctx, func(_ context.Context, itemID, event string, body queueTurnReport) error {
 			status, err := center.report(itemID, event, body)
 			if err != nil && status < http.StatusInternalServerError {
@@ -327,6 +363,10 @@ func (s *APIServer) queueNotify(sessionKey, text string) {
 }
 
 func (s *APIServer) StartQueueExecutor(cfg QueueExecutorConfig) error {
+	stallAfter, err := parseQueueStallAfter(cfg.StallAfter)
+	if err != nil {
+		return fmt.Errorf("queue_executor: %w", err)
+	}
 	center, err := newQueueRemote(QueuePeerConfig{URL: cfg.CenterURL})
 	if err != nil {
 		return fmt.Errorf("queue center: %w", err)
@@ -338,7 +378,21 @@ func (s *APIServer) StartQueueExecutor(cfg QueueExecutorConfig) error {
 	mux.HandleFunc("POST /x/turns", func(w http.ResponseWriter, r *http.Request) {
 		s.queueTurns.serveTurns(w, r)
 	})
+	mux.HandleFunc("POST /x/turns/{id}/stop", func(w http.ResponseWriter, r *http.Request) {
+		var req queueStopRequest
+		if !decodeQueueJSON(w, r, &req) {
+			return
+		}
+		req.ItemID = r.PathValue("id")
+		status, err := s.queueTurns.stop(r.Context(), req)
+		if err != nil {
+			queueHTTPError(w, status, err)
+			return
+		}
+		apiJSON(w, status, map[string]bool{"ok": true})
+	})
 	_, err = s.startQueueHTTP(cfg.Address, mux, func(ctx context.Context) {
+		s.setQueueStallThreshold(stallAfter)
 		s.queueTurns = newQueueExecutor(s, ctx, center.reportTurn)
 	})
 	return err
@@ -411,6 +465,10 @@ func (sm *SessionManager) appendQueueSessions(rows map[string]queueSession) {
 				start := session.queueTurnStart
 				row.State, row.TurnStartedAt = "busy", &start
 				row.TurnSource, row.ItemID = session.queueTurnSource, session.queueItemID
+				if !session.queueLastEventAt.IsZero() {
+					lastEvent := session.queueLastEventAt
+					row.LastEventAt = &lastEvent
+				}
 			}
 		}
 		session.mu.Unlock()
@@ -440,9 +498,21 @@ func (p *queueRemote) startTurn(ctx context.Context, req queueTurnRequest) (queu
 	return report, res.StatusCode, nil
 }
 
+func queueHTTPError(w http.ResponseWriter, status int, err error) {
+	if status != http.StatusConflict {
+		http.Error(w, err.Error(), status)
+		return
+	}
+	code := queueCodeTurnRunning
+	if errors.Is(err, errQueueStalled) {
+		code = queueCodeStalled
+	}
+	apiJSON(w, status, map[string]string{"code": code, "error": err.Error()})
+}
+
 func (c *queueCenter) register(mux *http.ServeMux) {
 	c.registerBoard(mux)
-	fail := func(w http.ResponseWriter, status int, err error) { http.Error(w, err.Error(), status) }
+	fail := queueHTTPError
 	mux.HandleFunc("POST /v1/queue/items", func(w http.ResponseWriter, r *http.Request) {
 		var req queueEnqueueRequest
 		if !decodeQueueJSON(w, r, &req) {
