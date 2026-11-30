@@ -6563,6 +6563,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 			if event.Error != nil {
 				errMsg := event.Error.Error()
+				if queueTurn != nil {
+					queueTurn.finish(queueReportFailed, "agent_error", errMsg)
+				}
 				slog.Error("agent error", "error", event.Error)
 				e.hooks.Emit(HookEvent{
 					Event:      HookEventError,
@@ -6593,6 +6596,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 channelClosed:
 	// Channel closed - process exited unexpectedly
 	slog.Warn("agent process exited", "session_key", sessionKey)
+	if queueTurn != nil && !state.isStopped() && e.ctx.Err() == nil {
+		queueTurn.finish(queueReportFailed, "agent_process_exited", strings.Join(textParts, ""))
+	}
 	state.mu.Lock()
 	state.eventsNeedResync = true
 	state.mu.Unlock()

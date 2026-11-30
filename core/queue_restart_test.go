@@ -87,7 +87,7 @@ func TestQueueRestartKeepsLateDoneBeforeResumeDispatch(t *testing.T) {
 	if it := e.c.lookup(id); !it.RestartPending {
 		t.Fatalf("expected queued resume: %+v", it)
 	}
-	if code, err := e.c.report(id, "finished", queueTurnReport{Status: queueReportDone, Attempt: first.Attempt, TurnID: first.TurnID}); code != http.StatusOK || err != nil {
+	if code, err := e.c.report(id, "finished", queueTurnReport{Status: queueReportDone, Tail: "finished before restart", Attempt: first.Attempt, TurnID: first.TurnID}); code != http.StatusOK || err != nil {
 		t.Fatalf("late finish: HTTP %d %v", code, err)
 	}
 	e.c.step(ctx)

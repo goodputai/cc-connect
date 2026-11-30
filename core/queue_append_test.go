@@ -37,7 +37,7 @@ func TestQueueAppendWhileTurnFinishesContinuesOriginal(t *testing.T) {
 		!strings.Contains(e.sent[1].DispatchPrompt, "new instructions") || !strings.Contains(e.sent[1].DispatchPrompt, first.Prompt) {
 		t.Fatalf("continuation was lost: %+v", e.sent)
 	}
-	body := queueTurnReport{Status: queueReportDone, Attempt: second.Attempt,
+	body := queueTurnReport{Status: queueReportDone, Attempt: second.Attempt, Tail: "完成追加",
 		QueueReceipt: parseQueueReceipt("完成\n【队列处理】{\"read_through\":1}")}
 	if _, err := e.c.report(id, "finished", body); err != nil {
 		t.Fatal(err)
@@ -63,7 +63,7 @@ func TestQueueAppendPendingReplacementAndTerminal(t *testing.T) {
 	if !strings.Contains(e.sent[0].DispatchPrompt, "替换原令这些条款：step 2") || !strings.Contains(e.sent[0].DispatchPrompt, "use target B") {
 		t.Fatalf("pending replacement not delivered: %s", e.sent[0].DispatchPrompt)
 	}
-	e.c.report(id, "finished", queueTurnReport{Status: queueReportDone, QueueReceipt: &queueTurnReceipt{ReadThrough: 1}})
+	e.c.report(id, "finished", queueTurnReport{Status: queueReportDone, Tail: "完成并附逐条记录", QueueReceipt: &queueTurnReceipt{ReadThrough: 1}})
 	req.Key = "new"
 	if _, code, _ := e.c.appendOrder(ctx, id, req); code != http.StatusConflict {
 		t.Fatalf("terminal append: HTTP %d", code)
@@ -97,7 +97,7 @@ func TestQueueReceiptMergeAndSupersedeAreAtomicAndLineScoped(t *testing.T) {
 	if err == nil || e.status(merge) != queueStatusQueued || e.status(old) != queueStatusQueued {
 		t.Fatalf("cross-line receipt should be atomic: %v", err)
 	}
-	if _, err := e.c.report(head, "finished", queueTurnReport{Status: queueReportDone, QueueReceipt: &queueTurnReceipt{Items: base}}); err != nil {
+	if _, err := e.c.report(head, "finished", queueTurnReport{Status: queueReportDone, Tail: "完成并附逐条记录", QueueReceipt: &queueTurnReceipt{Items: base}}); err != nil {
 		t.Fatal(err)
 	}
 	if e.status(merge) != queueStatusDone || e.status(old) != queueStatusCancelled ||
@@ -182,7 +182,7 @@ func TestQueueAppendNeverAcknowledgesPastAnUnsentPredecessor(t *testing.T) {
 		return http.StatusConflict, errQueueNotRunning
 	}
 	appendNumber("first")
-	_, err := e.c.report(id, "finished", queueTurnReport{Status: queueReportDone,
+	_, err := e.c.report(id, "finished", queueTurnReport{Status: queueReportDone, Tail: "原令已完成",
 		Attempt: start.Attempt, QueueReceipt: &queueTurnReceipt{ReadThrough: 2}})
 	if err != nil || sends != 1 || e.status(id) != queueStatusQueued {
 		t.Fatalf("unseen appends must not finish the order: %v, %d, %s", err, sends, e.status(id))
@@ -224,7 +224,7 @@ func TestQueueReceiptSettlesSiblingAfterLateFinishOrAppendContinuation(t *testin
 				}
 			}
 			if _, err := e.c.report(id, "finished", queueTurnReport{
-				Status: queueReportDone, Attempt: start.Attempt, TurnID: start.TurnID,
+				Status: queueReportDone, Attempt: start.Attempt, TurnID: start.TurnID, Tail: "已处理所列条目",
 				QueueReceipt: &queueTurnReceipt{Items: []queueTurnAction{{ID: peer, Action: "done", Reason: "already completed"}}},
 			}); err != nil {
 				t.Fatal(err)
