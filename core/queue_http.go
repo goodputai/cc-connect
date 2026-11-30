@@ -35,6 +35,7 @@ type QueueCenterConfig struct {
 	Peers                 []QueuePeerConfig
 	StallAfter, StopAfter string
 	StallNotifySession    string
+	DisableRestartResume  bool
 }
 
 type QueueExecutorConfig struct {
@@ -63,6 +64,7 @@ type queueFleetNode struct {
 	Reachable        bool           `json:"reachable"`
 	FetchedAt        *time.Time     `json:"fetched_at"`
 	Sessions         []queueSession `json:"sessions"`
+	processStartedAt time.Time
 	unreachableSince *time.Time
 }
 
@@ -87,27 +89,28 @@ func newQueueRemote(cfg QueuePeerConfig) (*queueRemote, error) {
 	return &queueRemote{cfg.Name, strings.TrimRight(target.String(), "/"), client}, nil
 }
 
-func (p *queueRemote) fetchSessions(ctx context.Context) ([]queueSession, error) {
+func (p *queueRemote) fetchSessions(ctx context.Context) ([]queueSession, time.Time, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.url+"/x/sessions", nil)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	res, err := p.client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("executor session lookup returned HTTP %d", res.StatusCode)
+		return nil, time.Time{}, fmt.Errorf("executor session lookup returned HTTP %d", res.StatusCode)
 	}
 	var sessions []queueSession
 	if err := json.NewDecoder(res.Body).Decode(&sessions); err != nil {
-		return nil, fmt.Errorf("decode executor sessions: %w", err)
+		return nil, time.Time{}, fmt.Errorf("decode executor sessions: %w", err)
 	}
 	for i := range sessions {
 		sessions[i].Instance = p.name
 	}
-	return sessions, nil
+	boot, _ := time.Parse(time.RFC3339Nano, res.Header.Get(queueProcessStartedHeader))
+	return sessions, boot, nil
 }
 
 var queuePrivateNetworks = []netip.Prefix{
@@ -185,13 +188,13 @@ func (f *queueFleet) poll(ctx context.Context) {
 			// fetched_at is when the request was sent, so a snapshot is never
 			// newer than the executor state it describes.
 			sent := time.Now()
-			sessions, err := peer.fetchSessions(ctx)
+			sessions, boot, err := peer.fetchSessions(ctx)
 			if err != nil {
 				failedAt := time.Now()
 				next[i] = queueFleetNode{Instance: peer.name, Sessions: []queueSession{}, unreachableSince: &failedAt}
 				return
 			}
-			next[i] = queueFleetNode{Instance: peer.name, Reachable: true, FetchedAt: &sent, Sessions: sessions}
+			next[i] = queueFleetNode{Instance: peer.name, Reachable: true, FetchedAt: &sent, Sessions: sessions, processStartedAt: boot}
 		})
 	}
 	wg.Wait()
@@ -278,15 +281,16 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 	}
 	center.stallAfter, center.stopAfter = stallAfter, stopAfter
 	center.stallNotifyInstance, center.stallNotifySession = cfg.Instance, cfg.StallNotifySession
+	center.resumeAfterRestart = !cfg.DisableRestartResume
 	remotes := make(map[string]*queueRemote, len(fleet.peers))
 	for _, peer := range fleet.peers {
 		remotes[peer.name] = peer
 	}
 	center.views = func() map[string]queueView {
 		now := time.Now()
-		views := map[string]queueView{cfg.Instance: {Known: true, Reachable: true, FetchedAt: &now, Sessions: s.queueSessions(cfg.Instance)}}
+		views := map[string]queueView{cfg.Instance: {Known: true, Reachable: true, FetchedAt: &now, Sessions: s.queueSessions(cfg.Instance), ProcessStartedAt: processStartedAt}}
 		for _, node := range fleet.snapshot() {
-			views[node.Instance] = queueView{Known: true, Reachable: node.Reachable, FetchedAt: node.FetchedAt, Sessions: node.Sessions, UnreachableSince: node.unreachableSince}
+			views[node.Instance] = queueView{Known: true, Reachable: node.Reachable, FetchedAt: node.FetchedAt, Sessions: node.Sessions, UnreachableSince: node.unreachableSince, ProcessStartedAt: node.processStartedAt}
 		}
 		return views
 	}
@@ -333,6 +337,19 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 		return remote.steerTurn(ctx, req)
 	}
 	center.notify = s.queueNotify
+	center.notifyRestartLimit = func(target queueSource, itemID string) {
+		ctx, cancel := context.WithTimeout(context.Background(), queueHTTPTimeout)
+		defer cancel()
+		var err error
+		if target.Instance == cfg.Instance {
+			err = s.postRestartLimit(ctx, target.Project, target.SessionKey, itemID)
+		} else if peer := remotes[target.Instance]; peer != nil {
+			err = peer.postRestartLimit(ctx, target, itemID)
+		}
+		if err != nil {
+			slog.Warn("queue restart limit notice not delivered", "item_id", itemID, "error", err)
+		}
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/fleet", func(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
@@ -397,8 +414,10 @@ func (s *APIServer) StartQueueExecutor(cfg QueueExecutorConfig) error {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /x/sessions", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(queueProcessStartedHeader, processStartedAt.Format(time.RFC3339Nano))
 		queueJSONMaybeGzip(w, r, s.queueSessions(cfg.Instance))
 	})
+	mux.HandleFunc("POST /x/sessions/restart-limit", s.handleRestartLimit)
 	mux.HandleFunc("POST /x/sessions/stop", func(w http.ResponseWriter, r *http.Request) {
 		var req queueSessionStopRequest
 		if !decodeQueueJSON(w, r, &req) {

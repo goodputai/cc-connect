@@ -2407,6 +2407,7 @@ func (e *Engine) Start() error {
 
 	e.startObserver()
 	e.startBatchInbox()
+	go e.notifyInterruptedTurns()
 	if e.queueBotInbox != nil {
 		go e.queueBotInbox.run(e.ctx)
 	}
@@ -3923,6 +3924,15 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 
 	}
 
+	var restartMarker string
+	if msg.queueItemID == "" {
+		restartMarker = e.recordInterruptibleTurn(msg.SessionKey, turnStart)
+		defer func() {
+			if restartMarker != "" && e.ctx.Err() == nil {
+				removeInterruptibleTurn(restartMarker)
+			}
+		}()
+	}
 	e.i18n.DetectAndSet(msg.Content)
 	session.AddHistory("user", msg.Content)
 	// Persist user message immediately so crashes between user input and
@@ -4093,7 +4103,9 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		sendDone <- err
 	}()
 
-	e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, msg.queueTurn)
+	marker := restartMarker
+	restartMarker = ""
+	e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, interactiveTurnTracking{queueTurn: msg.queueTurn, restartMarker: marker})
 	if elapsed := time.Since(sendStart); elapsed >= slowAgentSend {
 		slog.Warn("slow agent send", "elapsed", elapsed, "session", msg.SessionKey, "content_len", len(msg.Content))
 	}
@@ -5066,11 +5078,17 @@ var agentErrorHandlers = []agentErrorHandler{
 	{"Session not found", MsgSessionNotFound},
 }
 
-func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any, observations ...*queueTurnObservation) {
-	var queueTurn *queueTurnObservation
-	if len(observations) != 0 {
-		queueTurn = observations[0]
+type interactiveTurnTracking struct {
+	queueTurn     *queueTurnObservation
+	restartMarker string
+}
+
+func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any, tracking ...interactiveTurnTracking) {
+	var turn interactiveTurnTracking
+	if len(tracking) != 0 {
+		turn = tracking[0]
 	}
+	queueTurn := turn.queueTurn
 	defer func() {
 		state.mu.Lock()
 		state.midTurnReady = false
@@ -5087,7 +5105,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	state.rotationOutcome = rotationTurnOutcome{}
 	turnPlatform := state.platform.Name()
 	state.mu.Unlock()
-	turnEvent := e.beginTurnHook(session, sessionKey, turnPlatform, input)
+	turnEvent := e.beginTurnHook(session, sessionKey, turnPlatform, input, turn.restartMarker)
 	defer func() {
 		reason := "error_or_interrupted"
 		if state.isStopped() || e.ctx.Err() != nil {
@@ -6393,7 +6411,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 				}
 
-				turnEvent = e.beginTurnHook(session, sessionKey, queued.platform.Name(), queued.content)
+				restartKey := queued.msgSessionKey
+				if restartKey == "" {
+					restartKey = sessionKey
+				}
+				marker := e.recordInterruptibleTurn(restartKey, time.Now())
+				turnEvent = e.beginTurnHook(session, sessionKey, queued.platform.Name(), queued.content, marker)
 				state.mu.Lock()
 				state.lastTurnSucceeded = false
 				state.mu.Unlock()
@@ -6827,6 +6850,11 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		session.AddHistory("user", queued.content)
 
 		started := time.Now()
+		restartKey := queued.msgSessionKey
+		if restartKey == "" {
+			restartKey = sessionKey
+		}
+		marker := e.recordInterruptibleTurn(restartKey, started)
 		state.mu.Lock()
 		session.setQueueTurn(started, queued.userID, "", e.queueStallThreshold())
 		state.mu.Unlock()
@@ -6849,7 +6877,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 
 		slog.Info("processing queued message", "session", sessionKey)
-		e.processInteractiveEvents(state, session, sessions, sessionKey, queued.messageID, started, stopTyping, sendDone, queued.replyCtx)
+		e.processInteractiveEvents(state, session, sessions, sessionKey, queued.messageID, started, stopTyping, sendDone, queued.replyCtx, interactiveTurnTracking{restartMarker: marker})
 		if e.finishScheduledRotation(state, session, sessions, sessionKey, state.workspaceDir, queued.msgSessionKey) {
 			session.Unlock()
 			return true

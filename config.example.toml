@@ -411,6 +411,7 @@ level = "info" # debug, info, warn, error
 # startup default.
 #
 # [queue_center]
+# disable_restart_resume = false # set true to leave interrupted orders pending for manual recovery
 # stall_notify_session = "" # local session key used when a stalled turn has no recent dispatch source
 # stall_after = "10m"
 # stop_after = "30m"
