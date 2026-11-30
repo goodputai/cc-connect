@@ -238,3 +238,23 @@ func TestQueueReceiptSettlesSiblingAfterLateFinishOrAppendContinuation(t *testin
 		})
 	}
 }
+
+func TestQueueTakeoverWakesDependencyWithOnlyOwner(t *testing.T) {
+	e := newQCEnv(t, t.TempDir())
+	id := e.mustEnqueue("old")
+	dep := e.mustEnqueue("dependent", func(r *queueEnqueueRequest) {
+		r.WaitsOn, r.Owner = &queueWaits{IDs: []string{id}}, qcSrcKey
+	})
+	req := queueAppendMatch{queueSteerRequest: queueSteerRequest{
+		Key: "handoff", Prompt: "external executor already running", Source: w6Source(),
+		Kind: queueAppendTakeover, SupersededBy: "replacement-run",
+	}}
+	if _, _, err := e.c.appendOrder(context.Background(), id, req); err != nil {
+		t.Fatal(err)
+	}
+	wakes := e.completions()
+	if len(wakes) != 1 || wakes[0].SessionKey != qcSrcKey || !strings.Contains(wakes[0].Prompt, dep) ||
+		!strings.Contains(e.c.lookup(dep).LastError, "已取消") {
+		t.Fatalf("missing dependency owner notification: %+v, dependent %+v", wakes, e.c.lookup(dep))
+	}
+}

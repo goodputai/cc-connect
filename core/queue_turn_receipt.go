@@ -144,7 +144,7 @@ func parseQueueReceipt(content string) *queueTurnReceipt {
 
 // A done report racing a durable append cannot finish the order until the
 // executor has acknowledged the append. The retry retains idempotency and lane.
-func (c *queueCenter) continueAfterAppendLocked(it *queueItem, body queueTurnReport) error {
+func (c *queueCenter) continueAfterAppendLocked(it *queueItem, body queueTurnReport, views map[string]queueView) error {
 	next := it.clone()
 	if next.Executor == nil {
 		next.assign(&queueSource{Instance: it.Instance, Project: it.Project, SessionKey: it.SessionKey})
@@ -186,11 +186,11 @@ func (c *queueCenter) continueAfterAppendLocked(it *queueItem, body queueTurnRep
 	if held || next.Reason != "" {
 		wakes = append(wakes, c.prepareWakeLocked(next, next.Source, ":append:"+it.Attempt, wakes))
 	}
-	changes, wakes = c.queueCancellationEffectsLocked(changes, wakes, nil)
+	changes, wakes = c.queueCancellationEffectsLocked(changes, wakes, views)
 	return c.commitWakesLocked(note, changes, wakes)
 }
 
-func (c *queueCenter) finishQueueTurnLocked(it *queueItem, body queueTurnReport, late bool) error {
+func (c *queueCenter) finishQueueTurnLocked(it *queueItem, body queueTurnReport, late bool, views map[string]queueView) error {
 	receipt := body.QueueReceipt
 	readThrough := it.ReadThrough
 	if receipt != nil && !receipt.Invalid && receipt.ReadThrough <= it.appendOfferedThrough(false) {
@@ -199,7 +199,7 @@ func (c *queueCenter) finishQueueTurnLocked(it *queueItem, body queueTurnReport,
 	if !c.disableAppend && it.appendCount() > readThrough {
 		next := it.clone()
 		next.ReadThrough = readThrough
-		return c.continueAfterAppendLocked(next, body)
+		return c.continueAfterAppendLocked(next, body, views)
 	}
 
 	prefix, suffix := "", ""
@@ -235,7 +235,7 @@ func (c *queueCenter) finishQueueTurnLocked(it *queueItem, body queueTurnReport,
 	for _, item := range changes {
 		wakes = append(wakes, c.prepareWakeLocked(item, item.Source, ":receipt:"+it.ID+":"+it.Attempt, wakes))
 	}
-	changes, wakes = c.queueCancellationEffectsLocked(changes, wakes, nil)
+	changes, wakes = c.queueCancellationEffectsLocked(changes, wakes, views)
 	return c.commitWakesLocked("queue receipt applied", changes, wakes)
 }
 

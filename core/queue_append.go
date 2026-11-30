@@ -113,6 +113,10 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 	if req.Kind == queueAppendTakeover && c.disableTakeover {
 		return queueAppendResponse{}, http.StatusConflict, errors.New("takeover disabled")
 	}
+	var views map[string]queueView
+	if req.Kind == queueAppendTakeover {
+		views = c.views()
+	}
 	c.mu.Lock()
 	it, status, err := c.findAppendTargetLocked(id, m, req.Key)
 	if err != nil {
@@ -155,7 +159,7 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 	if req.Kind == queueAppendTakeover {
 		changes, wakes := c.queueCancellationEffectsLocked([]*queueItem{next}, []queuePendingWake{
 			c.prepareWakeLocked(next, next.Source, ":takeover:"+fmt.Sprint(rec.Number), nil),
-		}, nil)
+		}, views)
 		err = c.commitWakesLocked("order taken over", changes, wakes)
 	} else {
 		err = c.commitLocked("order appended", next)

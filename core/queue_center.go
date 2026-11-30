@@ -668,7 +668,7 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 		return http.StatusBadRequest, errors.New("status must be done or failed")
 	}
 	var views map[string]queueView
-	if event == "finished" && body.Status == queueReportFailed {
+	if event == "finished" && (body.Status == queueReportFailed || (body.QueueReceipt != nil && len(body.QueueReceipt.Items) != 0)) {
 		views = c.views()
 	}
 	c.mu.Lock()
@@ -681,7 +681,7 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 		if body.QueueReceipt == nil && it.appendCount() == 0 {
 			return c.acceptLateDoneLocked(it, body)
 		}
-		if err := c.finishQueueTurnLocked(it, body, true); err != nil {
+		if err := c.finishQueueTurnLocked(it, body, true, views); err != nil {
 			return http.StatusServiceUnavailable, err
 		}
 		return http.StatusOK, nil
@@ -712,7 +712,7 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 		next.Tail, next.ReplyMessageID = finalReplyTail(body.Tail), body.ReplyMessageID
 		err = c.finishLocked(next, reason)
 	default:
-		err = c.finishQueueTurnLocked(it, body, false)
+		err = c.finishQueueTurnLocked(it, body, false, views)
 	}
 	if err != nil {
 		slog.Error("queue report not persisted", "item_id", itemID, "event", event, "error", err)
