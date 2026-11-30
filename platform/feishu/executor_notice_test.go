@@ -38,7 +38,7 @@ func executorInbound(t *testing.T, p *Platform, senderType, sender, msgID, text 
 func newExecutorTestPlatform() *Platform {
 	p := &Platform{platformName: "feishu", dedup: &core.MessageDedup{}, groupReplyAll: true}
 	p.chatNameCache.Store("oc_group", "Test group")
-	for _, id := range []string{"ou_exec", "ou_other_bot", "ou_owner", "ou_claude"} {
+	for _, id := range []string{"ou_exec", "ou_other_bot", "ou_owner", "ou_claude", "ou_person"} {
 		p.userNameCache.Store(id, "Name "+id)
 	}
 	return p
@@ -151,6 +151,9 @@ func TestExecutorNotice_RouteRequiresMainUser(t *testing.T) {
 func TestExecutorNotice_LiveBotSenderType(t *testing.T) {
 	for _, st := range []string{"app", "bot"} {
 		p := newExecutorTestPlatform()
+		if m := executorInbound(t, p, st, "ou_claude", "om_queue_"+st, "ordinary task"); !m.FromBot {
+			t.Fatalf("sender_type=%s lost authenticated bot metadata", st)
+		}
 		p.mentionBotRequesterOnCompletion = true
 		rc := executorInbound(t, p, st, "ou_claude", "om_req_"+st, "do the job").ReplyCtx.(replyContext)
 		if rc.requesterID != "ou_claude" || !rc.requesterIsBot {
@@ -166,6 +169,9 @@ func TestExecutorNotice_LiveBotSenderType(t *testing.T) {
 	}
 	p := newExecutorTestPlatform()
 	p.mentionBotRequesterOnCompletion = true
+	if m := executorInbound(t, p, "user", "ou_person", "om_human", "direct task"); m.FromBot {
+		t.Fatal("human message incorrectly marked as bot")
+	}
 	if rc := executorInbound(t, p, "anonymous", "ou_claude", "om_anon", "hi").ReplyCtx.(replyContext); rc.requesterID != "" {
 		t.Fatalf("anonymous sender recorded as requester: %+v", rc)
 	}

@@ -374,6 +374,7 @@ type Engine struct {
 	tts                   *TTSCfg
 	display               DisplayCfg
 	injectSender          bool
+	queueBotInbox         *queueBotInbox
 	attachmentSendEnabled bool
 	startedAt             time.Time
 
@@ -2402,6 +2403,9 @@ func (e *Engine) Start() error {
 
 	e.startObserver()
 	e.startBatchInbox()
+	if e.queueBotInbox != nil {
+		go e.queueBotInbox.run(e.ctx)
+	}
 	return nil
 }
 
@@ -2864,6 +2868,9 @@ func (e *Engine) startMessageRecallMonitor(sessionKey string) context.CancelFunc
 }
 
 func (e *Engine) handleMessage(p Platform, msg *Message) {
+	if e.queueInboundBot(p, msg) {
+		return
+	}
 	if e.routeTopicMessage(p, msg) {
 		return
 	}

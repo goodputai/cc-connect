@@ -424,6 +424,7 @@ level = "info" # debug, info, warn, error
 # address = "127.0.0.1:9831"
 # instance = "henry"
 # center_url = "http://127.0.0.1:9830"
+# queue_bot_messages = false # queue bot messages on this executor; human and control messages remain direct
 
 # =============================================================================
 # Hooks (Event Triggers / 事件钩子)

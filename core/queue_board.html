@@ -270,11 +270,16 @@ function renderDetail(item, events) {
   const facts = el("dl", {}, ...pairs.filter(row => row.slice(1).some(Boolean))
     .flatMap(([name, ...value]) => [el("dt", {}, name), el("dd", {}, ...value)]));
   const evidence = item.evidence || [];
+  const steers = (item.steers || []).map(entry => el("li", {},
+    el("time", {dateTime: entry.at}, dateTime.format(new Date(entry.at))),
+    {injected: "已送入回合", pending: "待确认", rejected: "未送入回合"}[entry.state] || entry.state,
+    el("pre", {}, entry.prompt), ...(entry.error ? [el("p", {}, entry.error)] : [])));
   const timeline = events.map(event => el("li", {},
     el("time", {dateTime: event.at}, dateTime.format(new Date(event.at))), event.state + " · " + event.note));
   byID("details").replaceChildren(
     facts,
     el("section", {}, el("h3", {}, "提示词"), el("pre", {}, item.prompt || "无")),
+    ...(steers.length ? [el("section", {}, el("h3", {}, "追加指令"), el("ol", {className: "timeline"}, ...steers))] : []),
     el("section", {}, el("h3", {}, "证据"), evidence.length
       ? el("ol", {className: "evidence"}, ...evidence.map(text => el("li", {}, el("pre", {}, text)))) : el("p", {}, "暂无证据")),
     el("section", {}, el("h3", {}, "事件时间线"), timeline.length

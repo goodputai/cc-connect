@@ -393,6 +393,7 @@ type Message struct {
 	// routing atomically migrates the legacy binding to ChannelKey.
 	LegacyChannelKey string
 	ReplyCtx         any    // platform-specific context needed for replying
+	FromBot          bool   // set by the platform from authenticated sender metadata
 	FromVoice        bool   // true if message originated from voice transcription
 	ModeOverride     string // if set, temporarily override agent permission mode for this message
 	// IsPermissionResponse is set by inline-button / card-action paths in
