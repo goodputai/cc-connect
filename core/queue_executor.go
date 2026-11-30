@@ -17,15 +17,15 @@ import (
 )
 
 type queueTurnRequest struct {
-	ItemID        string        `json:"item_id"`
-	Attempt       string        `json:"attempt,omitempty"`
-	Project       string        `json:"project"`
-	SessionKey    string        `json:"session_key"`
-	NewSession    bool          `json:"new_session"`
-	Prompt        string        `json:"prompt"`
-	Visible       bool          `json:"visible,omitempty"`
-	VisiblePrompt string        `json:"visible_prompt,omitempty"`
-	StallAfter    time.Duration `json:"stall_after_ns,omitempty"`
+	ItemID         string        `json:"item_id"`
+	Attempt        string        `json:"attempt,omitempty"`
+	Project        string        `json:"project"`
+	SessionKey     string        `json:"session_key"`
+	NewSession     bool          `json:"new_session"`
+	Prompt         string        `json:"prompt"`
+	Visible        bool          `json:"visible,omitempty"`
+	DispatchPrompt string        `json:"dispatch_prompt,omitempty"`
+	StallAfter     time.Duration `json:"stall_after_ns,omitempty"`
 }
 
 type queueTurnReport struct {
@@ -240,11 +240,7 @@ func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager
 	observation.mu.Unlock()
 	if req.Visible {
 		// Feishu resolves literal @names as well as native mention markup.
-		visible := req.VisiblePrompt
-		if visible == "" {
-			visible = req.Prompt
-		}
-		plain := strings.NewReplacer("@", "＠", "<", "＜").Replace(visible)
+		plain := strings.NewReplacer("@", "＠", "<", "＜").Replace(req.Prompt)
 		if err := platform.Send(engine.ctx, replyCtx, plain); err != nil {
 			slog.Warn("queue prompt copy failed", "item_id", req.ItemID, "error", err)
 		}
@@ -252,9 +248,13 @@ func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager
 	if tracker, ok := platform.(QueueReplyTracking); ok {
 		replyCtx = tracker.WithQueueReplyTracking(replyCtx, observation.recordReplyID)
 	}
+	prompt := req.Prompt
+	if req.DispatchPrompt != "" {
+		prompt = req.DispatchPrompt
+	}
 	msg := &Message{
 		SessionKey: req.SessionKey, Platform: platform.Name(), UserID: "center_queue",
-		Content: req.Prompt, ReplyCtx: replyCtx, queueItemID: req.ItemID, queueTurn: observation,
+		Content: prompt, ReplyCtx: replyCtx, queueItemID: req.ItemID, queueTurn: observation,
 	}
 	engine.processInteractiveMessageWith(platform, msg, session, agent, manager, key, workspace, req.SessionKey)
 }

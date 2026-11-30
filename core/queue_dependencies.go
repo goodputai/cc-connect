@@ -69,20 +69,41 @@ func queueDependencyOwner(it *queueItem, views map[string]queueView) *queueSourc
 }
 
 func (c *queueCenter) cancelDependenciesLocked(cancelled *queueItem, note string, views map[string]queueView) error {
-	changes := []*queueItem{cancelled}
-	var wakes []queuePendingWake
+	changes, wakes := c.queueCancellationEffectsLocked([]*queueItem{cancelled}, nil, views)
+	return c.commitWakesLocked(note, changes, wakes)
+}
+
+func (c *queueCenter) queueCancellationEffectsLocked(changes []*queueItem, wakes []queuePendingWake, views map[string]queueView) ([]*queueItem, []queuePendingWake) {
+	changed := make(map[string]*queueItem, len(changes))
+	for _, it := range changes {
+		changed[it.ID] = it
+	}
 	now := c.now()
-	for _, it := range c.items {
-		if (it.Status != queueStatusQueued && it.Status != queueStatusRunning) ||
-			!slices.Contains(it.WaitsOn.dependencies(), cancelled.ID) {
+	for _, cancelled := range changes {
+		if cancelled.Status != queueStatusCancelled {
 			continue
 		}
-		next := it.clone()
-		next.LastError = "依赖 " + cancelled.ID + " 已取消"
-		next.note(now, next.Status, next.LastError)
-		changes = append(changes, next)
-		source := queueDependencyOwner(next, views)
-		wakes = append(wakes, c.prepareWakeLocked(next, source, ":dependency-cancelled:"+cancelled.ID, wakes))
+		for _, it := range c.items {
+			if !slices.Contains(it.WaitsOn.dependencies(), cancelled.ID) {
+				continue
+			}
+			next := changed[it.ID]
+			if next == nil {
+				next = it
+			}
+			if next.Status != queueStatusQueued && next.Status != queueStatusRunning {
+				continue
+			}
+			if next == it {
+				next = it.clone()
+				changed[it.ID] = next
+				changes = append(changes, next)
+			}
+			next.LastError = "依赖 " + cancelled.ID + " 已取消"
+			next.note(now, next.Status, next.LastError)
+			source := queueDependencyOwner(next, views)
+			wakes = append(wakes, c.prepareWakeLocked(next, source, ":dependency-cancelled:"+cancelled.ID, wakes))
+		}
 	}
-	return c.commitWakesLocked(note, changes, wakes)
+	return changes, wakes
 }

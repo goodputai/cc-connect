@@ -31,6 +31,7 @@ type queueSteerRequest struct {
 type queueSteerRecord struct {
 	queueSteerRequest
 	Number  int       `json:"number,omitempty"`
+	Offered bool      `json:"offered,omitempty"`
 	Attempt string    `json:"attempt"`
 	TurnID  string    `json:"turn_id"`
 	At      time.Time `json:"at"`

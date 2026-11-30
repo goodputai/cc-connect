@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -33,7 +34,7 @@ func TestQueueAppendWhileTurnFinishesContinuesOriginal(t *testing.T) {
 	e.c.step(ctx)
 	second := e.c.lookup(id)
 	if len(e.sent) != 2 || e.sent[1].ItemID != id || e.sent[1].Attempt == first.Attempt ||
-		!strings.Contains(e.sent[1].Prompt, "new instructions") || !strings.Contains(e.sent[1].Prompt, first.Prompt) {
+		!strings.Contains(e.sent[1].DispatchPrompt, "new instructions") || !strings.Contains(e.sent[1].DispatchPrompt, first.Prompt) {
 		t.Fatalf("continuation was lost: %+v", e.sent)
 	}
 	body := queueTurnReport{Status: queueReportDone, Attempt: second.Attempt,
@@ -59,8 +60,8 @@ func TestQueueAppendPendingReplacementAndTerminal(t *testing.T) {
 		t.Fatalf("append was not idempotent: %d %v %+v %+v", code, err, first, second)
 	}
 	e.c.step(ctx)
-	if !strings.Contains(e.sent[0].Prompt, "替换原令这些条款：step 2") || !strings.Contains(e.sent[0].Prompt, "use target B") {
-		t.Fatalf("pending replacement not delivered: %s", e.sent[0].Prompt)
+	if !strings.Contains(e.sent[0].DispatchPrompt, "替换原令这些条款：step 2") || !strings.Contains(e.sent[0].DispatchPrompt, "use target B") {
+		t.Fatalf("pending replacement not delivered: %s", e.sent[0].DispatchPrompt)
 	}
 	e.c.report(id, "finished", queueTurnReport{Status: queueReportDone, QueueReceipt: &queueTurnReceipt{ReadThrough: 1}})
 	req.Key = "new"
@@ -149,5 +150,91 @@ func TestQueueAppendIdempotencySurvivesEmptyReplacementList(t *testing.T) {
 	response, _, err := after.c.appendOrder(context.Background(), id, req)
 	if err != nil || response.Number != 1 || len(after.c.lookup(id).Steers) != 1 {
 		t.Fatalf("replayed append changed: %+v %v", response, err)
+	}
+}
+
+func TestQueueAppendNeverAcknowledgesPastAnUnsentPredecessor(t *testing.T) {
+	e := newQCEnv(t, t.TempDir())
+	ctx := context.Background()
+	id := e.mustEnqueue("ordered")
+	e.c.step(ctx)
+	start := e.c.lookup(id)
+	appendNumber := func(key string) queueAppendResponse {
+		r, _, err := e.c.appendOrder(ctx, id, queueAppendMatch{queueSteerRequest: queueSteerRequest{
+			Key: key, Prompt: key, Source: w6Source(),
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	var sends int
+	e.c.steerTurn = func(_ context.Context, _ string, req queueSteerTurnRequest) (int, error) {
+		sends++
+		if req.Number != 1 {
+			t.Fatalf("out-of-order live append #%d", req.Number)
+		}
+		// Concurrent sender arrives while the first request has no outcome.
+		if r := appendNumber("second"); r.Number != 2 || r.Offered {
+			t.Fatalf("second append should be durable but unoffered: %+v", r)
+		}
+		return http.StatusConflict, errQueueNotRunning
+	}
+	appendNumber("first")
+	_, err := e.c.report(id, "finished", queueTurnReport{Status: queueReportDone,
+		Attempt: start.Attempt, QueueReceipt: &queueTurnReceipt{ReadThrough: 2}})
+	if err != nil || sends != 1 || e.status(id) != queueStatusQueued {
+		t.Fatalf("unseen appends must not finish the order: %v, %d, %s", err, sends, e.status(id))
+	}
+	e.idle(qcProject, qcKey)
+	e.c.step(ctx)
+	prompt := e.sent[1].DispatchPrompt
+	if strings.Index(prompt, "追加 #1") < 0 || strings.Index(prompt, "追加 #2") <= strings.Index(prompt, "追加 #1") {
+		t.Fatalf("continuation did not contain both appends in order: %s", prompt)
+	}
+}
+
+func TestQueueReceiptSettlesSiblingAfterLateFinishOrAppendContinuation(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		name := "append continuation"
+		if late {
+			name = "late finish"
+		}
+		t.Run(name, func(t *testing.T) {
+			e := newQCEnv(t, t.TempDir())
+			ctx := context.Background()
+			same := func(r *queueEnqueueRequest) { r.Line, r.Batch, r.Source = "line", "batch", w6Source() }
+			id := e.mustEnqueue("head", same)
+			peer := e.mustEnqueue("peer", same)
+			e.c.step(ctx)
+			start := e.c.lookup(id)
+			if late {
+				e.busy(qcProject, qcKey, "") // do not launch the sibling while the late report is in transit
+				e.advance(time.Second)
+				e.c.step(ctx)
+				if e.c.lookup(id).Executor != nil {
+					t.Fatal("expected lost-finish")
+				}
+			} else {
+				if _, _, err := e.c.appendOrder(ctx, id, queueAppendMatch{queueSteerRequest: queueSteerRequest{
+					Key: "unread", Prompt: "read once more", Source: w6Source(),
+				}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := e.c.report(id, "finished", queueTurnReport{
+				Status: queueReportDone, Attempt: start.Attempt, TurnID: start.TurnID,
+				QueueReceipt: &queueTurnReceipt{Items: []queueTurnAction{{ID: peer, Action: "done", Reason: "already completed"}}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			want := queueStatusQueued
+			if late {
+				want = queueStatusDone
+			}
+			if e.status(id) != want || e.status(peer) != queueStatusDone {
+				t.Fatalf("lost explicit sibling outcome: %s / %s", e.status(id), e.status(peer))
+			}
+		})
 	}
 }

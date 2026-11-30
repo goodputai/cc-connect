@@ -140,6 +140,8 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 	}
 	if it.Status == queueStatusRunning {
 		rec.Attempt, rec.TurnID = it.Attempt, it.TurnID
+		rec.Offered = req.Kind != queueAppendTakeover && it.TurnID != "" && c.steerTurn != nil &&
+			it.appendOfferedThrough(true) == it.appendCount()
 	}
 	if req.Kind == queueAppendTakeover {
 		if req.SupersededBy == it.ID {
@@ -151,9 +153,10 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 	next.Steers = append(next.Steers, rec)
 	next.note(c.now(), next.Status, fmt.Sprintf("append #%d %s by %s", rec.Number, req.Kind, req.Source.SessionKey))
 	if req.Kind == queueAppendTakeover {
-		err = c.commitWakesLocked("order taken over", []*queueItem{next}, []queuePendingWake{
+		changes, wakes := c.queueCancellationEffectsLocked([]*queueItem{next}, []queuePendingWake{
 			c.prepareWakeLocked(next, next.Source, ":takeover:"+fmt.Sprint(rec.Number), nil),
-		})
+		}, nil)
+		err = c.commitWakesLocked("order taken over", changes, wakes)
 	} else {
 		err = c.commitLocked("order appended", next)
 	}
@@ -170,7 +173,7 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 		c.signal()
 		return result, http.StatusOK, nil
 	}
-	if it.Status != queueStatusRunning || rec.TurnID == "" || c.steerTurn == nil {
+	if !rec.Offered {
 		c.signal()
 		return result, http.StatusOK, nil
 	}
@@ -306,4 +309,23 @@ func (c *queueCenter) restoreSuperseded(id string, source queueSource, reason st
 	}
 	c.signal()
 	return http.StatusOK, nil
+}
+
+// The dispatch snapshot covers a contiguous prefix. A live append is only
+// offered once each earlier live append was successfully sent to this turn.
+// A receipt can race the current RPC response, so include that offer when
+// checking a receipt, but require a confirmed send before the next live offer.
+func (it *queueItem) appendOfferedThrough(requireConfirmation bool) int {
+	through := it.DispatchAppendThrough
+	for _, record := range it.Steers {
+		if record.Number <= through || record.Kind == queueAppendTakeover {
+			continue
+		}
+		if !record.Offered || record.Attempt != it.Attempt || record.TurnID != it.TurnID ||
+			(requireConfirmation && record.State != queueSteerInjected) {
+			break
+		}
+		through = record.Number
+	}
+	return through
 }

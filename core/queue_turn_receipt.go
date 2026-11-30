@@ -60,12 +60,19 @@ func queueSummary(text string) string {
 
 func (c *queueCenter) prepareDispatchLocked(it *queueItem) {
 	it.DispatchQueue = nil
+	it.DispatchAppendThrough = 0
 	it.DispatchBody = ""
 	if it.Kind != queueKindOrder {
 		return
 	}
 	var text strings.Builder
 	text.WriteString(it.Prompt)
+	if it.AppendRetryFor > 0 {
+		fmt.Fprintf(&text, "\n\n这是同一令的续轮。当前已确认读过第 %d 条追加，从现场继续处理未确认的追加，避免重做已经完成的操作。", it.ReadThrough)
+	}
+	if it.AppendRetryFor > 0 && it.Reason != "" {
+		fmt.Fprintf(&text, "\n\n上轮结项建议待复核：%s", it.Reason)
+	}
 	if !c.disableAppend {
 		for index, record := range it.Steers {
 			if record.Kind == queueAppendTakeover || record.State == queueSteerRejected {
@@ -77,6 +84,7 @@ func (c *queueCenter) prepareDispatchLocked(it *queueItem) {
 			fmt.Fprintf(&text, "\n\n%s", formatQueueAppend(record, false))
 		}
 		if count := it.appendCount(); count != 0 {
+			it.DispatchAppendThrough = count
 			fmt.Fprintf(&text, "\n\n完成时用独立一行 【队列处理】{\"read_through\":%d} 回报确已阅读的最新追加序号。", count)
 		}
 	}
@@ -146,26 +154,46 @@ func (c *queueCenter) continueAfterAppendLocked(it *queueItem, body queueTurnRep
 	next.Tail, next.ReplyMessageID = finalReplyTail(body.Tail), body.ReplyMessageID
 	next.clearStall()
 	required := it.appendCount()
-	if it.AppendRetryFor == required {
+	held := it.AppendRetryFor == required
+	next.LastError, next.AppendRetryFor = "", required
+	if held {
 		next.RetryHeld = true
 		next.LastError = fmt.Sprintf("续轮后仍未确认已读第 %d 条追加，等待人工处理", required)
-		next.note(c.now(), next.Status, next.LastError)
-		return c.finishLocked(next, "append receipt missing after continuation")
 	}
-	next.LastError = ""
-	next.AppendRetryFor = required
-	next.note(c.now(), next.Status, fmt.Sprintf("continue to read append #%d", required))
-	if err := c.commitLocked("continue unacknowledged append", next); err != nil {
-		return err
+	note := fmt.Sprintf("continue to read append #%d", required)
+	next.note(c.now(), next.Status, note)
+	changes := []*queueItem{next}
+	var wakes []queuePendingWake
+	if receipt := body.QueueReceipt; receipt != nil && len(receipt.Items) != 0 && !c.disableQueueBrief {
+		r := *receipt
+		r.ReadThrough = it.ReadThrough
+		resolved, err := c.applyQueueReceiptLocked(it, c.doneItem(it, body, ""), r)
+		if err != nil {
+			next.Reason = err.Error()
+			next.note(c.now(), next.Status, "queue receipt rejected: "+err.Error())
+		} else {
+			// The current order needs the unread append. Independently
+			// confirmed sibling outcomes are still settled once, now.
+			if current := resolved[0]; current.SupersededBy != "" {
+				next.Reason = "上轮建议由 " + current.SupersededBy + " 取代：" + current.Reason
+			}
+			changes = append(changes, resolved[1:]...)
+			for _, sibling := range resolved[1:] {
+				wakes = append(wakes, c.prepareWakeLocked(sibling, sibling.Source, ":receipt:"+it.ID+":"+it.Attempt, wakes))
+			}
+		}
 	}
-	c.signal()
-	return nil
+	if held || next.Reason != "" {
+		wakes = append(wakes, c.prepareWakeLocked(next, next.Source, ":append:"+it.Attempt, wakes))
+	}
+	changes, wakes = c.queueCancellationEffectsLocked(changes, wakes, nil)
+	return c.commitWakesLocked(note, changes, wakes)
 }
 
-func (c *queueCenter) finishQueueTurnLocked(it *queueItem, body queueTurnReport) error {
+func (c *queueCenter) finishQueueTurnLocked(it *queueItem, body queueTurnReport, late bool) error {
 	receipt := body.QueueReceipt
 	readThrough := it.ReadThrough
-	if receipt != nil && !receipt.Invalid && receipt.ReadThrough <= it.appendCount() {
+	if receipt != nil && !receipt.Invalid && receipt.ReadThrough <= it.appendOfferedThrough(false) {
 		readThrough = max(readThrough, receipt.ReadThrough)
 	}
 	if !c.disableAppend && it.appendCount() > readThrough {
@@ -174,33 +202,45 @@ func (c *queueCenter) finishQueueTurnLocked(it *queueItem, body queueTurnReport)
 		return c.continueAfterAppendLocked(next, body)
 	}
 
-	next := c.doneItem(it, body, "")
+	prefix, suffix := "", ""
+	if late {
+		prefix, suffix = "迟到的完成报告（先前误判 "+it.LastError+"）：", ":late"
+	}
+	next := c.doneItem(it, body, prefix)
+	if late && next.Executor == nil {
+		next.assign(&queueSource{Instance: it.Instance, Project: it.Project, SessionKey: it.SessionKey})
+	}
 	next.ReadThrough = readThrough
 	next.note(c.now(), next.Status, next.Result)
+	force := late || strings.TrimSpace(body.Reason) != ""
 	if receipt == nil || c.disableQueueBrief || it.Kind != queueKindOrder {
-		return c.finishWakeLocked(next, "finished", "", strings.TrimSpace(body.Reason) != "")
+		return c.finishWakeLocked(next, "finished", suffix, force)
 	}
 
 	changes, err := c.applyQueueReceiptLocked(it, next, *receipt)
 	if err != nil {
-		next = c.doneItem(it, body, "")
+		next = c.doneItem(it, body, prefix)
+		if late && next.Executor == nil {
+			next.assign(&queueSource{Instance: it.Instance, Project: it.Project, SessionKey: it.SessionKey})
+		}
 		next.ReadThrough = readThrough
 		next.Result, next.LastError = queueResultBlocked, err.Error()
 		next.note(c.now(), next.Status, "queue receipt rejected: "+err.Error())
-		return c.finishWakeLocked(next, "queue receipt rejected", "", true)
+		return c.finishWakeLocked(next, "queue receipt rejected", suffix, true)
 	}
 	if len(receipt.Items) == 0 {
-		return c.finishWakeLocked(next, "finished", "", strings.TrimSpace(body.Reason) != "")
+		return c.finishWakeLocked(next, "finished", suffix, force)
 	}
 	var wakes []queuePendingWake
 	for _, item := range changes {
 		wakes = append(wakes, c.prepareWakeLocked(item, item.Source, ":receipt:"+it.ID+":"+it.Attempt, wakes))
 	}
+	changes, wakes = c.queueCancellationEffectsLocked(changes, wakes, nil)
 	return c.commitWakesLocked("queue receipt applied", changes, wakes)
 }
 
 func (c *queueCenter) applyQueueReceiptLocked(active, next *queueItem, receipt queueTurnReceipt) ([]*queueItem, error) {
-	if receipt.Invalid || receipt.ReadThrough < 0 || receipt.ReadThrough > active.appendCount() ||
+	if receipt.Invalid || receipt.ReadThrough < 0 || receipt.ReadThrough > active.appendOfferedThrough(false) ||
 		len(receipt.Items) > queueLaneLimit+1 {
 		return nil, errors.New("invalid queue receipt")
 	}

@@ -166,6 +166,24 @@ func TestTopicLimitFIFOAndSingleStop(t *testing.T) {
 	three.s.finish("THREE-DONE")
 	tfWait(t, func() bool { return tfSaw(p, "THREE-DONE") })
 }
+
+// A fake result is delivered asynchronously. Wait for the engine to save it
+// and release the topic before testing.T removes its session directory.
+func tfWaitFinishedTopic(t *testing.T, e *Engine, p *tfPlatform, key, result string) {
+	t.Helper()
+	tfWait(t, func() bool {
+		if !tfSaw(p, result) {
+			return false
+		}
+		for _, status := range e.TopicSessions("test", "chat") {
+			if status.SessionKey == key {
+				return status.State == "idle"
+			}
+		}
+		return false
+	})
+}
+
 func TestTopicStopAllClearsWaitingAndDoesNotResurrect(t *testing.T) {
 	e, p, a := tfEnv(t, 1)
 	tfSend(e, p, "one", "ONE")
@@ -192,6 +210,7 @@ func TestTopicStopAllClearsWaitingAndDoesNotResurrect(t *testing.T) {
 	tfSend(e, p, "two", "AFTER-STOP")
 	next := tfNext(t, a, "AFTER-STOP")
 	next.s.finish("AFTER-DONE")
+	tfWaitFinishedTopic(t, e, p, "test:chat:thread:two", "AFTER-DONE")
 }
 func TestTopicSameThreadPendingMessageHoldsSlot(t *testing.T) {
 	e, p, a := tfEnv(t, 1)
@@ -207,6 +226,7 @@ func TestTopicSameThreadPendingMessageHoldsSlot(t *testing.T) {
 	second.s.finish("SECOND-DONE")
 	third := tfNext(t, a, "THIRD")
 	third.s.finish("THIRD-DONE")
+	tfWaitFinishedTopic(t, e, p, "test:chat:thread:two", "THIRD-DONE")
 }
 func TestTopicCreatePersistenceIdempotencyAndOrigin(t *testing.T) {
 	e, p, _ := tfEnv(t, 4)

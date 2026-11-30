@@ -88,36 +88,37 @@ type queueItem struct {
 	StopRequestedAt    *time.Time    `json:"stop_requested_at,omitempty"`
 	// A transport failure can be reported before the deadline; a rejected stale
 	// request instead waits for a fresh event before it can be retried.
-	StopFailed         bool               `json:"stop_failed,omitempty"`
-	StopRecheckAfter   *time.Time         `json:"stop_recheck_after,omitempty"`
-	Result             string             `json:"result"`
-	Follows            string             `json:"follows,omitempty"`
-	ResolvedBy         string             `json:"resolved_by"`
-	Status             string             `json:"state"`
-	Reason             string             `json:"reason,omitempty"`
-	Seq                int64              `json:"seq"`
-	Revision           uint64             `json:"revision"`
-	CreatedAt          time.Time          `json:"created_at"`
-	DispatchedAt       *time.Time         `json:"dispatched_at,omitempty"`
-	StartedAt          *time.Time         `json:"started_at,omitempty"`
-	ExecutionStartedAt *time.Time         `json:"execution_started_at,omitempty"`
-	RestartResumes     int                `json:"restart_resumes,omitempty"`
-	RestartPending     bool               `json:"restart_pending,omitempty"`
-	CheckRestart       bool               `json:"check_restart,omitempty"`
-	FinishedAt         *time.Time         `json:"finished_at,omitempty"`
-	TurnID             string             `json:"turn_id,omitempty"`
-	Attempt            string             `json:"attempt,omitempty"`
-	Tail               string             `json:"tail,omitempty"`
-	ReplyMessageID     string             `json:"reply_message_id,omitempty"`
-	WakeChain          string             `json:"wake_chain,omitempty"`
-	History            []queueEvent       `json:"history,omitempty"`
-	Steers             []queueSteerRecord `json:"steers,omitempty"`
-	Batch              string             `json:"batch,omitempty"`
-	SupersededBy       string             `json:"superseded_by,omitempty"`
-	ReadThrough        int                `json:"read_through,omitempty"`
-	AppendRetryFor     int                `json:"append_retry_for,omitempty"`
-	DispatchQueue      []queueBrief       `json:"dispatch_queue,omitempty"`
-	DispatchBody       string             `json:"dispatch_body,omitempty"`
+	StopFailed            bool               `json:"stop_failed,omitempty"`
+	StopRecheckAfter      *time.Time         `json:"stop_recheck_after,omitempty"`
+	Result                string             `json:"result"`
+	Follows               string             `json:"follows,omitempty"`
+	ResolvedBy            string             `json:"resolved_by"`
+	Status                string             `json:"state"`
+	Reason                string             `json:"reason,omitempty"`
+	Seq                   int64              `json:"seq"`
+	Revision              uint64             `json:"revision"`
+	CreatedAt             time.Time          `json:"created_at"`
+	DispatchedAt          *time.Time         `json:"dispatched_at,omitempty"`
+	StartedAt             *time.Time         `json:"started_at,omitempty"`
+	ExecutionStartedAt    *time.Time         `json:"execution_started_at,omitempty"`
+	RestartResumes        int                `json:"restart_resumes,omitempty"`
+	RestartPending        bool               `json:"restart_pending,omitempty"`
+	CheckRestart          bool               `json:"check_restart,omitempty"`
+	FinishedAt            *time.Time         `json:"finished_at,omitempty"`
+	TurnID                string             `json:"turn_id,omitempty"`
+	Attempt               string             `json:"attempt,omitempty"`
+	Tail                  string             `json:"tail,omitempty"`
+	ReplyMessageID        string             `json:"reply_message_id,omitempty"`
+	WakeChain             string             `json:"wake_chain,omitempty"`
+	History               []queueEvent       `json:"history,omitempty"`
+	Steers                []queueSteerRecord `json:"steers,omitempty"`
+	Batch                 string             `json:"batch,omitempty"`
+	SupersededBy          string             `json:"superseded_by,omitempty"`
+	ReadThrough           int                `json:"read_through,omitempty"`
+	AppendRetryFor        int                `json:"append_retry_for,omitempty"`
+	DispatchQueue         []queueBrief       `json:"dispatch_queue,omitempty"`
+	DispatchAppendThrough int                `json:"dispatch_append_through,omitempty"`
+	DispatchBody          string             `json:"dispatch_body,omitempty"`
 }
 
 // Keep the M2 response key available to existing clients while both keys
@@ -677,18 +678,13 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 		return http.StatusNotFound, errors.New("item not found")
 	}
 	if event == "finished" && body.Status == queueReportDone && lateAfterLostFinish(it, body) {
-		if !c.disableAppend && it.appendCount() > it.ReadThrough {
-			if body.QueueReceipt != nil && !body.QueueReceipt.Invalid && body.QueueReceipt.ReadThrough == it.appendCount() {
-				next := it.clone()
-				next.ReadThrough = body.QueueReceipt.ReadThrough
-				return c.acceptLateDoneLocked(next, body)
-			}
-			if err := c.continueAfterAppendLocked(it, body); err != nil {
-				return http.StatusServiceUnavailable, err
-			}
-			return http.StatusOK, nil
+		if body.QueueReceipt == nil && it.appendCount() == 0 {
+			return c.acceptLateDoneLocked(it, body)
 		}
-		return c.acceptLateDoneLocked(it, body)
+		if err := c.finishQueueTurnLocked(it, body, true); err != nil {
+			return http.StatusServiceUnavailable, err
+		}
+		return http.StatusOK, nil
 	}
 	if (body.Attempt != "" && body.Attempt != it.Attempt) ||
 		(it.TurnID != "" && body.TurnID != "" && body.TurnID != it.TurnID) ||
@@ -716,7 +712,7 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 		next.Tail, next.ReplyMessageID = finalReplyTail(body.Tail), body.ReplyMessageID
 		err = c.finishLocked(next, reason)
 	default:
-		err = c.finishQueueTurnLocked(it, body)
+		err = c.finishQueueTurnLocked(it, body, false)
 	}
 	if err != nil {
 		slog.Error("queue report not persisted", "item_id", itemID, "event", event, "error", err)
@@ -894,11 +890,13 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 		NewSession: snapshot.NewSession, Prompt: snapshot.Prompt, Visible: snapshot.Visible != nil && snapshot.Visible.PostToChat,
 		StallAfter: c.stallAfter}
 	if snapshot.DispatchBody != "" {
-		req.VisiblePrompt = snapshot.Prompt
-		req.Prompt = snapshot.DispatchBody
+		req.DispatchPrompt = snapshot.DispatchBody
 	}
 	if snapshot.RestartPending {
 		req.Prompt = "从工作树和 run 现场续做。\n\n" + req.Prompt
+		if req.DispatchPrompt != "" {
+			req.DispatchPrompt = "从工作树和 run 现场续做。\n\n" + req.DispatchPrompt
+		}
 	}
 	report, status, err := c.startTurn(ctx, snapshot.Instance, req)
 
