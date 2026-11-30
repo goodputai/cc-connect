@@ -1413,6 +1413,7 @@ func startQueueHTTP(api *core.APIServer, cfg *config.Config) error {
 			Address: center.Address, Instance: center.Instance, Peers: peers,
 			StallAfter: center.StallAfter, StopAfter: center.StopAfter,
 			StallNotifySession: center.StallNotifySession, DisableRestartResume: center.DisableRestartResume,
+			DisableAppend: center.DisableAppend, DisableQueueBrief: center.DisableQueueBrief, DisableTakeover: center.DisableTakeover,
 		}, cfg.DataDir)
 	}
 	executor := cfg.QueueExecutor

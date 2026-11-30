@@ -112,6 +112,12 @@ type queueItem struct {
 	WakeChain          string             `json:"wake_chain,omitempty"`
 	History            []queueEvent       `json:"history,omitempty"`
 	Steers             []queueSteerRecord `json:"steers,omitempty"`
+	Batch              string             `json:"batch,omitempty"`
+	SupersededBy       string             `json:"superseded_by,omitempty"`
+	ReadThrough        int                `json:"read_through,omitempty"`
+	AppendRetryFor     int                `json:"append_retry_for,omitempty"`
+	DispatchQueue      []queueBrief       `json:"dispatch_queue,omitempty"`
+	DispatchBody       string             `json:"dispatch_body,omitempty"`
 }
 
 // Keep the M2 response key available to existing clients while both keys
@@ -165,6 +171,7 @@ type queueEnqueueRequest struct {
 	Visible            *queueVisible `json:"visible"`
 	Title              string        `json:"title"`
 	Line               string        `json:"line"`
+	Batch              string        `json:"batch"`
 	Due                string        `json:"due"`
 	Owner              string        `json:"owner"`
 	RegisteredBy       string        `json:"by"`
@@ -219,27 +226,28 @@ func (e queueReportGone) Error() string {
 }
 
 type queueCenter struct {
-	dir                 string
-	now                 func() time.Time
-	turnTimeout         time.Duration
-	dispatchTimeout     time.Duration
-	tick                time.Duration
-	views               func() map[string]queueView
-	startTurn           queueStartTurn
-	stopTurn            func(context.Context, string, queueStopRequest) error
-	steerTurn           func(context.Context, string, queueSteerTurnRequest) (int, error)
-	stopSession         func(context.Context, string, queueSessionStopRequest) error
-	stallNotifyInstance string
-	stallNotifySession  string
-	resumeAfterRestart  bool
-	notifyRestartLimit  func(queueSource, string)
-	sessionStalls       map[string]queueSessionStall
-	stallAfter          time.Duration
-	stopAfter           time.Duration
-	halt                func(string) (bool, error)
-	notify              func(sessionKey, text string)
-	spawn               func(func())
-	kick                chan struct{}
+	dir                                               string
+	now                                               func() time.Time
+	turnTimeout                                       time.Duration
+	dispatchTimeout                                   time.Duration
+	tick                                              time.Duration
+	views                                             func() map[string]queueView
+	startTurn                                         queueStartTurn
+	stopTurn                                          func(context.Context, string, queueStopRequest) error
+	steerTurn                                         func(context.Context, string, queueSteerTurnRequest) (int, error)
+	stopSession                                       func(context.Context, string, queueSessionStopRequest) error
+	stallNotifyInstance                               string
+	stallNotifySession                                string
+	resumeAfterRestart                                bool
+	disableAppend, disableQueueBrief, disableTakeover bool
+	notifyRestartLimit                                func(queueSource, string)
+	sessionStalls                                     map[string]queueSessionStall
+	stallAfter                                        time.Duration
+	stopAfter                                         time.Duration
+	halt                                              func(string) (bool, error)
+	notify                                            func(sessionKey, text string)
+	spawn                                             func(func())
+	kick                                              chan struct{}
 
 	mu       sync.Mutex
 	seq      int64
@@ -379,11 +387,14 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		IdempotencyKey: req.IdempotencyKey, Kind: queueKindOrder,
 		NewSession: req.NewSession, Priority: req.Priority, Prompt: req.Prompt,
 		Source: req.Source, WakeSourceOnFinish: req.WakeSourceOnFinish, Visible: req.Visible,
-		Title: req.Title, Line: req.Line, Due: req.Due, Owner: req.Owner, RegisteredBy: req.RegisteredBy,
+		Title: req.Title, Line: req.Line, Batch: strings.TrimSpace(req.Batch), Due: req.Due, Owner: req.Owner, RegisteredBy: req.RegisteredBy,
 		SourceRef: req.SourceRef, WaitsOn: req.WaitsOn, Evidence: queueEvidence(nil, req.Evidence, ""),
 		Follows: req.Follows,
 	}
 	it.applyBoard(req.Board)
+	if it.Batch == "" {
+		it.Batch = queuePromptBatch(it.Prompt)
+	}
 	it.assign(req.Executor)
 	switch {
 	case req.IdempotencyKey == "":
@@ -555,6 +566,12 @@ func queueCompletionPrompt(it *queueItem) string {
 		b.WriteString("注意：这是队列与执行端失联超时的判定，执行端可能仍在跑这一轮。先看目标会话是否还在忙，在忙就不要重派；它结束时队列会照收结果并再发一条完成回执。\n")
 	}
 	fmt.Fprintf(&b, "目标：%s / %s / %s\n", it.Instance, it.Project, it.SessionKey)
+	if it.ReadThrough > 0 {
+		fmt.Fprintf(&b, "追加已读至第 %d 条。\n", it.ReadThrough)
+	}
+	if it.SupersededBy != "" {
+		fmt.Fprintf(&b, "取代来源：%s。原因：%s。撤销入口 POST /v1/queue/items/%s/restore。\n", it.SupersededBy, it.Reason, it.ID)
+	}
 	if it.Line != "" || it.Title != "" {
 		fmt.Fprintf(&b, "看板：%s / %s\n", it.Line, it.Title)
 	}
@@ -660,6 +677,17 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 		return http.StatusNotFound, errors.New("item not found")
 	}
 	if event == "finished" && body.Status == queueReportDone && lateAfterLostFinish(it, body) {
+		if !c.disableAppend && it.appendCount() > it.ReadThrough {
+			if body.QueueReceipt != nil && !body.QueueReceipt.Invalid && body.QueueReceipt.ReadThrough == it.appendCount() {
+				next := it.clone()
+				next.ReadThrough = body.QueueReceipt.ReadThrough
+				return c.acceptLateDoneLocked(next, body)
+			}
+			if err := c.continueAfterAppendLocked(it, body); err != nil {
+				return http.StatusServiceUnavailable, err
+			}
+			return http.StatusOK, nil
+		}
 		return c.acceptLateDoneLocked(it, body)
 	}
 	if (body.Attempt != "" && body.Attempt != it.Attempt) ||
@@ -688,11 +716,7 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 		next.Tail, next.ReplyMessageID = finalReplyTail(body.Tail), body.ReplyMessageID
 		err = c.finishLocked(next, reason)
 	default:
-		next := c.doneItem(it, body, "")
-		next.note(c.now(), next.Status, next.Result)
-		// A warning (e.g. delivery_unconfirmed) means the reply may not be in
-		// the group; tell the source even if it did not ask for a receipt.
-		err = c.finishWakeLocked(next, "finished", "", strings.TrimSpace(body.Reason) != "")
+		err = c.finishQueueTurnLocked(it, body)
 	}
 	if err != nil {
 		slog.Error("queue report not persisted", "item_id", itemID, "event", event, "error", err)
@@ -705,7 +729,7 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 // eligible item in each lane.
 func (c *queueCenter) step(ctx context.Context) {
 	views := c.views()
-	var launch, stops []*queueItem
+	var launch, stops, takeovers []*queueItem
 	c.mu.Lock()
 	now := c.now()
 	items := make([]*queueItem, 0, len(c.items))
@@ -716,6 +740,13 @@ func (c *queueCenter) step(ctx context.Context) {
 	sessionStops := c.sessionStallsLocked(items, views, now)
 	busy := make(map[string]bool)
 	for _, it := range items {
+		if it.Status == queueStatusCancelled && it.SupersededBy != "" && it.Attempt != "" && views[it.Instance].Reachable {
+			if row, ok := views[it.Instance].session(it.Project, it.SessionKey); ok && row.ItemID == it.ID && row.TurnID != "" {
+				active := it.clone()
+				active.TurnID = row.TurnID
+				takeovers = append(takeovers, active)
+			}
+		}
 		if it.CheckRestart {
 			c.checkRestartAfterDisconnectLocked(it, views[it.Instance])
 		}
@@ -775,6 +806,7 @@ func (c *queueCenter) step(ctx context.Context) {
 				next.Attempt = fmt.Sprintf("%s:resume:%d", next.IdempotencyKey, next.RestartResumes)
 			}
 			next.clearStall()
+			c.prepareDispatchLocked(next)
 			next.note(now, queueStatusRunning, "dispatched")
 			if err := c.commitLocked("dispatched", next); err != nil {
 				slog.Error("queue dispatch not persisted", "item_id", head.ID, "error", err)
@@ -793,6 +825,9 @@ func (c *queueCenter) step(ctx context.Context) {
 	}
 	for _, it := range stops {
 		c.spawn(func() { c.requestAutoStop(ctx, it) })
+	}
+	for _, item := range takeovers {
+		c.spawn(func() { c.stopSupersededTurn(ctx, item) })
 	}
 	for _, stop := range sessionStops {
 		c.spawn(func() { c.requestSessionStop(ctx, stop) })
@@ -846,18 +881,39 @@ func (c *queueCenter) persistFailedItemLocked(it *queueItem, reason string) bool
 }
 
 func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
+	c.mu.Lock()
+	current := c.items[snapshot.ID]
+	if current == nil || current.Status != queueStatusRunning || current.Attempt != snapshot.Attempt {
+		delete(c.inflight, snapshot.ID)
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+
 	req := queueTurnRequest{ItemID: snapshot.ID, Attempt: snapshot.Attempt, Project: snapshot.Project, SessionKey: snapshot.SessionKey,
 		NewSession: snapshot.NewSession, Prompt: snapshot.Prompt, Visible: snapshot.Visible != nil && snapshot.Visible.PostToChat,
 		StallAfter: c.stallAfter}
+	if snapshot.DispatchBody != "" {
+		req.VisiblePrompt = snapshot.Prompt
+		req.Prompt = snapshot.DispatchBody
+	}
 	if snapshot.RestartPending {
 		req.Prompt = "从工作树和 run 现场续做。\n\n" + req.Prompt
 	}
 	report, status, err := c.startTurn(ctx, snapshot.Instance, req)
 
 	c.mu.Lock()
+	it := c.items[snapshot.ID]
+	if it != nil && it.Status == queueStatusCancelled && it.SupersededBy != "" && it.Attempt == snapshot.Attempt && err == nil {
+		delete(c.inflight, snapshot.ID)
+		c.mu.Unlock()
+		stop := it.clone()
+		stop.TurnID = report.TurnID
+		c.stopSupersededTurn(ctx, stop)
+		return
+	}
 	defer c.mu.Unlock()
 	delete(c.inflight, snapshot.ID)
-	it := c.items[snapshot.ID]
 	if it == nil || it.Status != queueStatusRunning || it.StartedAt != nil || it.Attempt != snapshot.Attempt {
 		return
 	}

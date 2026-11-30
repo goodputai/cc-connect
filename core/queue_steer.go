@@ -20,12 +20,17 @@ const (
 var errQueueNotRunning = errors.New("queue item has no running turn; enqueue a new item instead")
 
 type queueSteerRequest struct {
-	Key    string `json:"idempotency_key"`
-	Prompt string `json:"prompt"`
+	Key          string       `json:"idempotency_key"`
+	Prompt       string       `json:"prompt"`
+	Kind         string       `json:"kind,omitempty"`
+	Source       *queueSource `json:"source,omitempty"`
+	Replaces     []string     `json:"replaces,omitempty"`
+	SupersededBy string       `json:"superseded_by,omitempty"`
 }
 
 type queueSteerRecord struct {
 	queueSteerRequest
+	Number  int       `json:"number,omitempty"`
 	Attempt string    `json:"attempt"`
 	TurnID  string    `json:"turn_id"`
 	At      time.Time `json:"at"`

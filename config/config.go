@@ -158,6 +158,9 @@ type QueueCenterConfig struct {
 	StopAfter            string            `toml:"stop_after,omitempty"`
 	StallNotifySession   string            `toml:"stall_notify_session,omitempty"`
 	DisableRestartResume bool              `toml:"disable_restart_resume,omitempty"`
+	DisableAppend        bool              `toml:"disable_append,omitempty"`
+	DisableQueueBrief    bool              `toml:"disable_queue_brief,omitempty"`
+	DisableTakeover      bool              `toml:"disable_takeover,omitempty"`
 }
 
 type QueuePeerConfig struct {

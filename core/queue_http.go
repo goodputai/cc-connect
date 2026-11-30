@@ -31,11 +31,12 @@ type QueuePeerConfig struct {
 }
 
 type QueueCenterConfig struct {
-	Address, Instance     string
-	Peers                 []QueuePeerConfig
-	StallAfter, StopAfter string
-	StallNotifySession    string
-	DisableRestartResume  bool
+	Address, Instance                                 string
+	Peers                                             []QueuePeerConfig
+	StallAfter, StopAfter                             string
+	StallNotifySession                                string
+	DisableRestartResume                              bool
+	DisableAppend, DisableQueueBrief, DisableTakeover bool
 }
 
 type QueueExecutorConfig struct {
@@ -282,6 +283,7 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 	center.stallAfter, center.stopAfter = stallAfter, stopAfter
 	center.stallNotifyInstance, center.stallNotifySession = cfg.Instance, cfg.StallNotifySession
 	center.resumeAfterRestart = !cfg.DisableRestartResume
+	center.disableAppend, center.disableQueueBrief, center.disableTakeover = cfg.DisableAppend, cfg.DisableQueueBrief, cfg.DisableTakeover
 	remotes := make(map[string]*queueRemote, len(fleet.peers))
 	for _, peer := range fleet.peers {
 		remotes[peer.name] = peer
@@ -617,6 +619,7 @@ func (c *queueCenter) register(mux *http.ServeMux) {
 		}
 		apiJSON(w, http.StatusOK, it)
 	})
+	c.registerAppend(mux)
 	mux.HandleFunc("POST /v1/queue/items/{id}/steer", func(w http.ResponseWriter, r *http.Request) {
 		var req queueSteerRequest
 		if !decodeQueueJSON(w, r, &req) {
