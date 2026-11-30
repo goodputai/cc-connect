@@ -235,6 +235,7 @@ type queueCenter struct {
 	dispatchTimeout                                   time.Duration
 	tick                                              time.Duration
 	views                                             func() map[string]queueView
+	probeInboundTarget                                func(*queueSource) (bool, error)
 	startTurn                                         queueStartTurn
 	stopTurn                                          func(context.Context, string, queueStopRequest) error
 	steerTurn                                         func(context.Context, string, queueSteerTurnRequest) (int, error)
@@ -360,6 +361,25 @@ func queueTargetValid(src *queueSource) bool {
 	return src != nil && src.Instance != "" && src.Project != "" && src.SessionKey != ""
 }
 
+var errQueueSessionNotFound = errors.New("session not found")
+
+func (c *queueCenter) checkEnqueueTarget(it *queueItem) (int, error) {
+	code, err := c.checkTarget(it.Executor)
+	if !errors.Is(err, errQueueSessionNotFound) || !strings.HasPrefix(it.IdempotencyKey, "bot:") || c.probeInboundTarget == nil {
+		return code, err
+	}
+	// The executor registers a bot's lane before enqueueing. Confirm against
+	// its live session list if the center has not polled since registration.
+	found, probeErr := c.probeInboundTarget(it.Executor)
+	if probeErr != nil {
+		return http.StatusServiceUnavailable, fmt.Errorf("inbound executor session lookup: %w", probeErr)
+	}
+	if found {
+		return http.StatusOK, nil
+	}
+	return code, err
+}
+
 func (c *queueCenter) checkTarget(src *queueSource) (int, error) {
 	halted, err := c.halt(src.SessionKey)
 	if err != nil {
@@ -376,7 +396,7 @@ func (c *queueCenter) checkTarget(src *queueSource) (int, error) {
 		return http.StatusServiceUnavailable, errors.New("executor has never been reachable")
 	case view.Reachable:
 		if _, ok := view.session(src.Project, src.SessionKey); !ok {
-			return http.StatusNotFound, errors.New("session not found")
+			return http.StatusNotFound, errQueueSessionNotFound
 		}
 	}
 	return http.StatusOK, nil
@@ -426,7 +446,7 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		return dup, http.StatusOK, nil
 	}
 	if it.Executor != nil {
-		if code, err := c.checkTarget(it.Executor); err != nil {
+		if code, err := c.checkEnqueueTarget(it); err != nil {
 			return queueEnqueueResponse{}, code, err
 		}
 	}

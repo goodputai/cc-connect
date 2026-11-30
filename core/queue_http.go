@@ -288,6 +288,20 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 	for _, peer := range fleet.peers {
 		remotes[peer.name] = peer
 	}
+	center.probeInboundTarget = func(target *queueSource) (bool, error) {
+		peer := remotes[target.Instance]
+		if peer == nil {
+			return false, nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), queueHTTPTimeout)
+		defer cancel()
+		sessions, _, err := peer.fetchSessions(ctx)
+		if err != nil {
+			return false, err
+		}
+		_, found := (queueView{Sessions: sessions}).session(target.Project, target.SessionKey)
+		return found, nil
+	}
 	center.views = func() map[string]queueView {
 		now := time.Now()
 		views := map[string]queueView{cfg.Instance: {Known: true, Reachable: true, FetchedAt: &now, Sessions: s.queueSessions(cfg.Instance), ProcessStartedAt: processStartedAt}}

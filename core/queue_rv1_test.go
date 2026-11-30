@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -249,5 +250,66 @@ func TestQueueReceiptRejectedDuringAppendContinuationDoesNotWake(t *testing.T) {
 	if got.Status != queueStatusQueued || got.RetryHeld || !notes || e.status(peer) != queueStatusQueued || len(e.completions()) != 0 {
 		t.Fatalf("invalid sibling receipt interrupted continuation: state=%s held=%t note=%t peer=%s wakes=%d",
 			got.Status, got.RetryHeld, notes, e.status(peer), len(e.completions()))
+	}
+}
+
+func TestQueueBotIngressChecksLiveSessionOnSnapshotMiss(t *testing.T) {
+	const coldKey = "test:cold:owner"
+	for _, tc := range []struct {
+		name      string
+		key       string
+		found     bool
+		err       error
+		want      int
+		wantProbe bool
+	}{
+		{"live session found", "bot:found", true, nil, http.StatusCreated, true},
+		{"live session absent", "bot:missing", false, nil, http.StatusNotFound, true},
+		{"executor network failure", "bot:unreachable", false, errors.New("executor transport unavailable"), http.StatusServiceUnavailable, true},
+		{"ordinary order uses snapshot", "manual", true, nil, http.StatusNotFound, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newQCEnv(t, t.TempDir())
+			probes := 0
+			e.c.probeInboundTarget = func(target *queueSource) (bool, error) {
+				probes++
+				if target.Instance != qcLocal || target.Project != qcProject || target.SessionKey != coldKey {
+					t.Fatalf("wrong live probe target: %+v", target)
+				}
+				return tc.found, tc.err
+			}
+			body, err := json.Marshal(queueEnqueueRequest{
+				IdempotencyKey: tc.key, Instance: qcLocal, Project: qcProject,
+				SessionKey: coldKey, Prompt: "first message in a cold session",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mux := http.NewServeMux()
+			e.c.register(mux)
+			post := func() *httptest.ResponseRecorder {
+				result := httptest.NewRecorder()
+				mux.ServeHTTP(result, httptest.NewRequest(http.MethodPost, "/v1/queue/items", strings.NewReader(string(body))))
+				return result
+			}
+			result := post()
+			if result.Code != tc.want {
+				t.Fatalf("cold session enqueue HTTP %d, want %d: %s", result.Code, tc.want, result.Body)
+			}
+			if tc.want == http.StatusCreated {
+				var created queueEnqueueResponse
+				if err := json.Unmarshal(result.Body.Bytes(), &created); err != nil || !validQueueItemID(created.ID) {
+					t.Fatalf("invalid new item response: %s (decode error %v)", result.Body, err)
+				}
+				retry := post()
+				var duplicate queueEnqueueResponse
+				if err := json.Unmarshal(retry.Body.Bytes(), &duplicate); err != nil || retry.Code != http.StatusOK || duplicate.ID != created.ID {
+					t.Fatalf("retry returned HTTP %d with %s (decode error %v)", retry.Code, retry.Body, err)
+				}
+			}
+			if (tc.wantProbe && probes != 1) || (!tc.wantProbe && probes != 0) {
+				t.Fatalf("live session probes = %d, want one probe = %t", probes, tc.wantProbe)
+			}
+		})
 	}
 }
