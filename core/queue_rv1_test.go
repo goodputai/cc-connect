@@ -223,3 +223,31 @@ func TestQueueTakeoverStopConflictsAreBoundedAndWakeSource(t *testing.T) {
 		t.Fatalf("center restart cleared the retry cap: calls=%d", calls)
 	}
 }
+
+func TestQueueReceiptRejectedDuringAppendContinuationDoesNotWake(t *testing.T) {
+	e := newQCEnv(t, t.TempDir())
+	ctx := context.Background()
+	id := e.mustEnqueue("primary", withSourceNoWake, func(r *queueEnqueueRequest) { r.Line, r.Batch = "A", "b" })
+	peer := e.mustEnqueue("outside", func(r *queueEnqueueRequest) { r.Line, r.Batch = "B", "b" })
+	e.c.step(ctx)
+	if _, _, err := e.c.appendOrder(ctx, id, queueAppendMatch{queueSteerRequest: queueSteerRequest{
+		Key: "unread", Prompt: "another instruction", Source: w6Source(),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.c.report(id, "finished", queueTurnReport{
+		Status:       queueReportDone,
+		QueueReceipt: &queueTurnReceipt{Items: []queueTurnAction{{ID: peer, Action: "done", Reason: "outside line"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := e.c.lookup(id)
+	notes := false
+	for _, entry := range got.History {
+		notes = notes || strings.Contains(entry.Note, "queue receipt rejected")
+	}
+	if got.Status != queueStatusQueued || got.RetryHeld || !notes || e.status(peer) != queueStatusQueued || len(e.completions()) != 0 {
+		t.Fatalf("invalid sibling receipt interrupted continuation: state=%s held=%t note=%t peer=%s wakes=%d",
+			got.Status, got.RetryHeld, notes, e.status(peer), len(e.completions()))
+	}
+}

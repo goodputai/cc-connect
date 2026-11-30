@@ -155,6 +155,7 @@ func (c *queueCenter) continueAfterAppendLocked(it *queueItem, body queueTurnRep
 	next.clearStall()
 	required := it.appendCount()
 	held := it.AppendRetryFor == required
+	wakeSource := held
 	next.LastError, next.AppendRetryFor = "", required
 	if held {
 		next.RetryHeld = true
@@ -176,6 +177,7 @@ func (c *queueCenter) continueAfterAppendLocked(it *queueItem, body queueTurnRep
 			// confirmed sibling outcomes are still settled once, now.
 			if current := resolved[0]; current.SupersededBy != "" {
 				next.Reason = "上轮建议由 " + current.SupersededBy + " 取代：" + current.Reason
+				wakeSource = true
 			}
 			changes = append(changes, resolved[1:]...)
 			for _, sibling := range resolved[1:] {
@@ -183,7 +185,7 @@ func (c *queueCenter) continueAfterAppendLocked(it *queueItem, body queueTurnRep
 			}
 		}
 	}
-	if held || next.Reason != "" {
+	if wakeSource {
 		wakes = append(wakes, c.prepareWakeLocked(next, next.Source, ":append:"+it.Attempt, wakes))
 	}
 	changes, wakes = c.queueCancellationEffectsLocked(changes, wakes, views)
