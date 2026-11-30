@@ -34,6 +34,7 @@ type QueueCenterConfig struct {
 	Address, Instance     string
 	Peers                 []QueuePeerConfig
 	StallAfter, StopAfter string
+	StallNotifySession    string
 }
 
 type QueueExecutorConfig struct {
@@ -276,6 +277,7 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 		return err
 	}
 	center.stallAfter, center.stopAfter = stallAfter, stopAfter
+	center.stallNotifyInstance, center.stallNotifySession = cfg.Instance, cfg.StallNotifySession
 	remotes := make(map[string]*queueRemote, len(fleet.peers))
 	for _, peer := range fleet.peers {
 		remotes[peer.name] = peer
@@ -308,6 +310,17 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 			return errors.New("instance not found")
 		}
 		return remote.stopTurn(ctx, req)
+	}
+	center.stopSession = func(ctx context.Context, instance string, req queueSessionStopRequest) error {
+		if instance == cfg.Instance {
+			_, err := s.queueTurns.stopSession(ctx, req)
+			return err
+		}
+		remote := remotes[instance]
+		if remote == nil {
+			return errors.New("instance not found")
+		}
+		return remote.stopSession(ctx, req)
 	}
 	center.steerTurn = func(ctx context.Context, instance string, req queueSteerTurnRequest) (int, error) {
 		if instance == cfg.Instance {
@@ -385,6 +398,18 @@ func (s *APIServer) StartQueueExecutor(cfg QueueExecutorConfig) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /x/sessions", func(w http.ResponseWriter, r *http.Request) {
 		queueJSONMaybeGzip(w, r, s.queueSessions(cfg.Instance))
+	})
+	mux.HandleFunc("POST /x/sessions/stop", func(w http.ResponseWriter, r *http.Request) {
+		var req queueSessionStopRequest
+		if !decodeQueueJSON(w, r, &req) {
+			return
+		}
+		status, err := s.queueTurns.stopSession(r.Context(), req)
+		if err != nil {
+			queueHTTPError(w, status, err)
+			return
+		}
+		apiJSON(w, status, map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("POST /x/turns", func(w http.ResponseWriter, r *http.Request) {
 		s.queueTurns.serveTurns(w, r)

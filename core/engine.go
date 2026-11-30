@@ -753,6 +753,10 @@ func (s *interactiveState) isStopped() bool {
 func (s *interactiveState) markStopped() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.markStoppedLocked()
+}
+
+func (s *interactiveState) markStoppedLocked() {
 	if s.stopped {
 		return
 	}
@@ -6399,6 +6403,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				as := state.agentSession // capture under lock to avoid race with cleanup
 				state.mu.Unlock()
 
+				turnStart = time.Now()
+				state.mu.Lock()
+				session.setQueueTurn(turnStart, queued.userID, "", e.queueStallThreshold())
+				state.queueTurn = nil
+				state.mu.Unlock()
+				queueTurn = nil
+
 				nextSend := make(chan error, 1)
 				go func() {
 					if as == nil {
@@ -6422,12 +6433,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				textParts = nil
 				segmentStart = 0
 				toolCount = 0
-				turnStart = time.Now()
-				session.setQueueTurn(turnStart, queued.userID, "", e.queueStallThreshold())
-				queueTurn = nil
-				state.mu.Lock()
-				state.queueTurn = nil
-				state.mu.Unlock()
+
 				firstEventLogged = false
 				waitStart = time.Now()
 				// Reassign the local replyCtx parameter to the queued message's
@@ -6820,6 +6826,10 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 
 		session.AddHistory("user", queued.content)
 
+		started := time.Now()
+		state.mu.Lock()
+		session.setQueueTurn(started, queued.userID, "", e.queueStallThreshold())
+		state.mu.Unlock()
 		sendDone := make(chan error, 1)
 		go func() {
 			if as == nil {
@@ -6839,8 +6849,6 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 
 		slog.Info("processing queued message", "session", sessionKey)
-		started := time.Now()
-		session.setQueueTurn(started, queued.userID, "", e.queueStallThreshold())
 		e.processInteractiveEvents(state, session, sessions, sessionKey, queued.messageID, started, stopTyping, sendDone, queued.replyCtx)
 		if e.finishScheduledRotation(state, session, sessions, sessionKey, state.workspaceDir, queued.msgSessionKey) {
 			session.Unlock()
@@ -11010,9 +11018,15 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 }
 
 func (e *Engine) stopInteractiveSessionMatching(sessionKey string, notifyQueued bool, match func(*interactiveState) bool, closed func()) bool {
+	return e.stopMatchedInteractiveSession(sessionKey, notifyQueued, match, closed, false)
+}
+
+func (e *Engine) stopMatchedInteractiveSession(sessionKey string, notifyQueued bool, match func(*interactiveState) bool, closed func(), closeOnly bool) bool {
 	done := e.beginRotationLifecycle(e.rotationMessageKey(sessionKey))
 	defer done()
-	e.cancelScheduledRotation(sessionKey, "stopped by user")
+	if !closeOnly {
+		e.cancelScheduledRotation(sessionKey, "stopped by user")
+	}
 	e.interactiveMu.Lock()
 	state, ok := e.interactiveStates[sessionKey]
 	if !ok || state == nil {
@@ -11043,7 +11057,7 @@ func (e *Engine) stopInteractiveSessionMatching(sessionKey string, notifyQueued 
 	// If the agent session supports graceful turn cancellation (e.g. ACP),
 	// send a cancel notification and keep the session alive for the next
 	// user message, rather than killing the process and destroying state.
-	if canceller, ok := agentSession.(AgentSessionCanceller); ok && agentSession != nil {
+	if canceller, ok := agentSession.(AgentSessionCanceller); ok && agentSession != nil && !closeOnly {
 		// Keep the state in the map so the next message reuses this session.
 		// Don't markStopped — the session is still usable.
 		// Don't delete from interactiveStates — keep it alive.
@@ -11111,6 +11125,9 @@ normalCleanup:
 	finishTopicClose := e.trackTopicClose(sessionKey)
 	delete(e.interactiveStates, sessionKey)
 	e.interactiveMu.Unlock()
+	if closeOnly {
+		e.cancelScheduledRotation(sessionKey, "stopped by queue")
+	}
 
 	if pending != nil {
 		pending.resolve()

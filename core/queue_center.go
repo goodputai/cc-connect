@@ -214,21 +214,25 @@ func (e queueReportGone) Error() string {
 }
 
 type queueCenter struct {
-	dir             string
-	now             func() time.Time
-	turnTimeout     time.Duration
-	dispatchTimeout time.Duration
-	tick            time.Duration
-	views           func() map[string]queueView
-	startTurn       queueStartTurn
-	stopTurn        func(context.Context, string, queueStopRequest) error
-	steerTurn       func(context.Context, string, queueSteerTurnRequest) (int, error)
-	stallAfter      time.Duration
-	stopAfter       time.Duration
-	halt            func(string) (bool, error)
-	notify          func(sessionKey, text string)
-	spawn           func(func())
-	kick            chan struct{}
+	dir                 string
+	now                 func() time.Time
+	turnTimeout         time.Duration
+	dispatchTimeout     time.Duration
+	tick                time.Duration
+	views               func() map[string]queueView
+	startTurn           queueStartTurn
+	stopTurn            func(context.Context, string, queueStopRequest) error
+	steerTurn           func(context.Context, string, queueSteerTurnRequest) (int, error)
+	stopSession         func(context.Context, string, queueSessionStopRequest) error
+	stallNotifyInstance string
+	stallNotifySession  string
+	sessionStalls       map[string]queueSessionStall
+	stallAfter          time.Duration
+	stopAfter           time.Duration
+	halt                func(string) (bool, error)
+	notify              func(sessionKey, text string)
+	spawn               func(func())
+	kick                chan struct{}
 
 	mu       sync.Mutex
 	seq      int64
@@ -257,6 +261,7 @@ func newQueueCenter(dir string) (*queueCenter, error) {
 		keys:            make(map[string]string),
 		wakes:           make(map[string][]time.Time),
 		inflight:        make(map[string]bool),
+		sessionStalls:   make(map[string]queueSessionStall),
 	}
 	if err := c.loadStore(); err != nil {
 		return nil, fmt.Errorf("load queue store: %w", err)
@@ -695,6 +700,7 @@ func (c *queueCenter) step(ctx context.Context) {
 		items = append(items, it)
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Seq < items[j].Seq })
+	sessionStops := c.sessionStallsLocked(items, views, now)
 	busy := make(map[string]bool)
 	for _, it := range items {
 		if it.Status != queueStatusRunning || it.Executor == nil || it.DispatchedAt == nil {
@@ -763,6 +769,9 @@ func (c *queueCenter) step(ctx context.Context) {
 	}
 	for _, it := range stops {
 		c.spawn(func() { c.requestAutoStop(ctx, it) })
+	}
+	for _, stop := range sessionStops {
+		c.spawn(func() { c.requestSessionStop(ctx, stop) })
 	}
 }
 

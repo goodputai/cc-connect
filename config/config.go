@@ -151,11 +151,12 @@ type QueueConfig struct {
 
 // QueueCenterConfig enables the private center API when Address is set.
 type QueueCenterConfig struct {
-	Address    string            `toml:"address,omitempty"`
-	Instance   string            `toml:"instance,omitempty"`
-	Peers      []QueuePeerConfig `toml:"peers,omitempty"`
-	StallAfter string            `toml:"stall_after,omitempty"`
-	StopAfter  string            `toml:"stop_after,omitempty"`
+	Address            string            `toml:"address,omitempty"`
+	Instance           string            `toml:"instance,omitempty"`
+	Peers              []QueuePeerConfig `toml:"peers,omitempty"`
+	StallAfter         string            `toml:"stall_after,omitempty"`
+	StopAfter          string            `toml:"stop_after,omitempty"`
+	StallNotifySession string            `toml:"stall_notify_session,omitempty"`
 }
 
 type QueuePeerConfig struct {

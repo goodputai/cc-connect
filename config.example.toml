@@ -411,6 +411,7 @@ level = "info" # debug, info, warn, error
 # startup default.
 #
 # [queue_center]
+# stall_notify_session = "" # local session key used when a stalled turn has no recent dispatch source
 # stall_after = "10m"
 # stop_after = "30m"
 # address = "10.126.126.2:9830"
