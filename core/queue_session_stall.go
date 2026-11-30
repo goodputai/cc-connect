@@ -44,7 +44,7 @@ func (c *queueCenter) sessionStallsLocked(items []*queueItem, views map[string]q
 		if queueTargetValid(it.Source) {
 			latest[lane] = it.Source // items are ordered by sequence
 		}
-		if it.Status == queueStatusQueued && it.Executor != nil {
+		if c.queueItemDispatchableLocked(it) {
 			waiting[lane] = true
 		}
 	}

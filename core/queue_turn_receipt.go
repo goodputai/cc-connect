@@ -107,7 +107,7 @@ func (c *queueCenter) prepareDispatchLocked(it *queueItem) {
 			it.DispatchQueue = append(it.DispatchQueue, queueBrief{
 				ID: pending.ID, Revision: pending.Revision, Source: source,
 				Line: pending.Line, Batch: pending.batchName(), Summary: queueSummary(summary),
-				Appends: len(pending.Steers),
+				Appends: pending.appendCount(),
 			})
 		}
 	}
@@ -224,9 +224,8 @@ func (c *queueCenter) finishQueueTurnLocked(it *queueItem, body queueTurnReport,
 			next.assign(&queueSource{Instance: it.Instance, Project: it.Project, SessionKey: it.SessionKey})
 		}
 		next.ReadThrough = readThrough
-		next.Result, next.LastError = queueResultBlocked, err.Error()
 		next.note(c.now(), next.Status, "queue receipt rejected: "+err.Error())
-		return c.finishWakeLocked(next, "queue receipt rejected", suffix, true)
+		return c.finishWakeLocked(next, "queue receipt rejected", suffix, force)
 	}
 	if len(receipt.Items) == 0 {
 		return c.finishWakeLocked(next, "finished", suffix, force)
@@ -269,7 +268,7 @@ func (c *queueCenter) applyQueueReceiptLocked(active, next *queueItem, receipt q
 	for _, outcome := range receipt.Items {
 		target := available(outcome.ID)
 		reason := strings.TrimSpace(outcome.Reason)
-		if target == nil || seen[outcome.ID] || active.Line == "" || reason == "" {
+		if target == nil || seen[outcome.ID] || reason == "" {
 			return nil, fmt.Errorf("order %q is unavailable, outside the line, repeated, or missing a reason", outcome.ID)
 		}
 		seen[outcome.ID] = true
@@ -280,9 +279,11 @@ func (c *queueCenter) applyQueueReceiptLocked(active, next *queueItem, receipt q
 		}
 		switch outcome.Action {
 		case "done":
-			if active.batchName() == "" || active.batchName() != target.batchName() || outcome.By != "" ||
-				!c.dependenciesDoneLocked(target.WaitsOn) ||
-				(target.ID != active.ID && outcome.ReadThrough != target.appendCount()) {
+			if outcome.By != "" || !c.dependenciesDoneLocked(target.WaitsOn) {
+				return nil, fmt.Errorf("order %q is not eligible for done", target.ID)
+			}
+			if target.ID != active.ID && (active.batchName() == "" || active.batchName() != target.batchName() ||
+				outcome.ReadThrough != target.appendCount()) {
 				return nil, fmt.Errorf("order %q must be in the same batch, eligible, and confirm its appends", target.ID)
 			}
 			if target.ID != active.ID {

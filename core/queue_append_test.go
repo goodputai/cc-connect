@@ -111,13 +111,14 @@ func TestQueueTakeoverWinsAgainstInFlightDispatch(t *testing.T) {
 	e := newQCEnv(t, t.TempDir())
 	ctx := context.Background()
 	id := e.mustEnqueue("in-flight")
+	replacement := e.mustEnqueue("replacement")
 	originalStart := e.c.startTurn
 	var stop queueStopRequest
 	e.c.stopTurn = func(_ context.Context, _ string, req queueStopRequest) error { stop = req; return nil }
 	e.c.startTurn = func(ctx context.Context, instance string, req queueTurnRequest) (queueTurnReport, int, error) {
 		m := queueAppendMatch{queueSteerRequest: queueSteerRequest{
 			Key: "take", Prompt: "external run already active", Kind: queueAppendTakeover,
-			SupersededBy: "s5r3", Source: w6Source(),
+			SupersededBy: replacement, Source: w6Source(),
 		}}
 		if _, _, err := e.c.appendOrder(ctx, id, m); err != nil {
 			t.Fatal(err)
@@ -126,7 +127,7 @@ func TestQueueTakeoverWinsAgainstInFlightDispatch(t *testing.T) {
 	}
 	e.c.step(ctx)
 	item := e.c.lookup(id)
-	if item.Status != queueStatusCancelled || item.SupersededBy != "s5r3" || !stop.Takeover ||
+	if item.Status != queueStatusCancelled || item.SupersededBy != replacement || !stop.Takeover ||
 		stop.ItemID != id || stop.Attempt != e.sent[0].Attempt || stop.TurnID == "" {
 		t.Fatalf("takeover did not win: %+v, stop %+v", item, stop)
 	}
@@ -242,12 +243,13 @@ func TestQueueReceiptSettlesSiblingAfterLateFinishOrAppendContinuation(t *testin
 func TestQueueTakeoverWakesDependencyWithOnlyOwner(t *testing.T) {
 	e := newQCEnv(t, t.TempDir())
 	id := e.mustEnqueue("old")
+	replacement := e.mustEnqueue("replacement")
 	dep := e.mustEnqueue("dependent", func(r *queueEnqueueRequest) {
 		r.WaitsOn, r.Owner = &queueWaits{IDs: []string{id}}, qcSrcKey
 	})
 	req := queueAppendMatch{queueSteerRequest: queueSteerRequest{
 		Key: "handoff", Prompt: "external executor already running", Source: w6Source(),
-		Kind: queueAppendTakeover, SupersededBy: "replacement-run",
+		Kind: queueAppendTakeover, SupersededBy: replacement,
 	}}
 	if _, _, err := e.c.appendOrder(context.Background(), id, req); err != nil {
 		t.Fatal(err)

@@ -113,6 +113,8 @@ type queueItem struct {
 	History               []queueEvent       `json:"history,omitempty"`
 	Steers                []queueSteerRecord `json:"steers,omitempty"`
 	Batch                 string             `json:"batch,omitempty"`
+	TakeoverStopFailures  int                `json:"takeover_stop_failures,omitempty"`
+	TakeoverStopAccepted  bool               `json:"takeover_stop_accepted,omitempty"`
 	SupersededBy          string             `json:"superseded_by,omitempty"`
 	ReadThrough           int                `json:"read_through,omitempty"`
 	AppendRetryFor        int                `json:"append_retry_for,omitempty"`
@@ -250,13 +252,14 @@ type queueCenter struct {
 	spawn                                             func(func())
 	kick                                              chan struct{}
 
-	mu       sync.Mutex
-	seq      int64
-	items    map[string]*queueItem
-	events   map[string][]queueItemEvent
-	keys     map[string]string
-	wakes    map[string][]time.Time
-	inflight map[string]bool
+	mu            sync.Mutex
+	seq           int64
+	items         map[string]*queueItem
+	events        map[string][]queueItemEvent
+	keys          map[string]string
+	wakes         map[string][]time.Time
+	inflight      map[string]bool
+	takeoverStops map[string]bool
 }
 
 func newQueueCenter(dir string) (*queueCenter, error) {
@@ -721,6 +724,13 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 	return http.StatusOK, nil
 }
 
+// queueItemDispatchableLocked reports whether an assigned queued item can
+// advance once its executor slot is idle. Lane reachability and stop markers
+// are checked separately by callers.
+func (c *queueCenter) queueItemDispatchableLocked(it *queueItem) bool {
+	return it.Status == queueStatusQueued && it.Executor != nil && !it.RetryHeld && c.dependenciesDoneLocked(it.WaitsOn)
+}
+
 // step runs timeouts and lost-finish checks before dispatching the first
 // eligible item in each lane.
 func (c *queueCenter) step(ctx context.Context) {
@@ -736,7 +746,7 @@ func (c *queueCenter) step(ctx context.Context) {
 	sessionStops := c.sessionStallsLocked(items, views, now)
 	busy := make(map[string]bool)
 	for _, it := range items {
-		if it.Status == queueStatusCancelled && it.SupersededBy != "" && it.Attempt != "" && views[it.Instance].Reachable {
+		if takeoverStopNeeded(it) && views[it.Instance].Reachable {
 			if row, ok := views[it.Instance].session(it.Project, it.SessionKey); ok && row.ItemID == it.ID && row.TurnID != "" {
 				active := it.clone()
 				active.TurnID = row.TurnID
@@ -791,7 +801,7 @@ func (c *queueCenter) step(ctx context.Context) {
 			continue
 		}
 		for _, head := range c.laneOrderLocked(lane) {
-			if head.RetryHeld || !c.dependenciesDoneLocked(head.WaitsOn) {
+			if !c.queueItemDispatchableLocked(head) {
 				continue
 			}
 			next := head.clone()

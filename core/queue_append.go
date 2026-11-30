@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"reflect"
 	"slices"
@@ -152,6 +153,15 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 			c.mu.Unlock()
 			return queueAppendResponse{}, http.StatusBadRequest, errors.New("an order cannot take over itself")
 		}
+		replacement := c.items[req.SupersededBy]
+		if replacement == nil || replacement.Kind != queueKindOrder {
+			c.mu.Unlock()
+			return queueAppendResponse{}, http.StatusNotFound, errors.New("takeover replacement order not found")
+		}
+		if replacement.lane() != it.lane() {
+			c.mu.Unlock()
+			return queueAppendResponse{}, http.StatusConflict, errors.New("takeover replacement must belong to the same executor lane")
+		}
 		c.markSuperseded(next, req.SupersededBy, req.Prompt)
 	}
 	next.Steers = append(next.Steers, rec)
@@ -265,21 +275,69 @@ func (c *queueCenter) markSuperseded(item *queueItem, by, reason string) {
 	item.Status, item.SupersededBy, item.Reason = queueStatusCancelled, by, reason
 	item.Result, item.LastError, item.FinishedAt = "", "", &now
 	item.RestartPending, item.CheckRestart = false, false
+	item.TakeoverStopFailures, item.TakeoverStopAccepted = 0, false
 	item.clearStall()
 	item.note(now, item.Status, "superseded_by "+by+": "+reason)
 }
 
+const takeoverStopRetryLimit = 3
+
+func takeoverStopNeeded(it *queueItem) bool {
+	return it != nil && it.Status == queueStatusCancelled && it.SupersededBy != "" &&
+		it.Attempt != "" && !it.TakeoverStopAccepted && it.TakeoverStopFailures < takeoverStopRetryLimit
+}
+
 func (c *queueCenter) stopSupersededTurn(ctx context.Context, it *queueItem) {
-	if c.stopTurn == nil || it.Attempt == "" || it.TurnID == "" {
+	if c.stopTurn == nil || it.Attempt == "" || it.TurnID == "" || ctx.Err() != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, queueHTTPTimeout)
-	defer cancel()
-	// The executor matches the attempt and turn even for takeover. Activity
-	// on that exact turn is not a reason to decline an explicit stop.
-	_ = c.stopTurn(ctx, it.Instance, queueStopRequest{
+	c.mu.Lock()
+	current := c.items[it.ID]
+	if !takeoverStopNeeded(current) || current.Attempt != it.Attempt || c.takeoverStops[it.ID] {
+		c.mu.Unlock()
+		return
+	}
+	if c.takeoverStops == nil {
+		c.takeoverStops = make(map[string]bool)
+	}
+	c.takeoverStops[it.ID] = true
+	c.mu.Unlock()
+
+	stopCtx, cancel := context.WithTimeout(ctx, queueHTTPTimeout)
+	err := c.stopTurn(stopCtx, it.Instance, queueStopRequest{
 		ItemID: it.ID, Attempt: it.Attempt, TurnID: it.TurnID, Takeover: true,
 	})
+	cancel()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.takeoverStops, it.ID)
+	current = c.items[it.ID]
+	if !takeoverStopNeeded(current) || current.Attempt != it.Attempt || (err != nil && ctx.Err() != nil) {
+		return
+	}
+	next := current.clone()
+	note := "takeover stop accepted"
+	var wakes []queuePendingWake
+	if err == nil {
+		next.TakeoverStopAccepted = true
+	} else {
+		next.TakeoverStopFailures++
+		note = fmt.Sprintf("takeover stop failed (%d/%d): %v", next.TakeoverStopFailures, takeoverStopRetryLimit, err)
+		if next.TakeoverStopFailures == takeoverStopRetryLimit {
+			next.LastError = "接手停止未获执行端确认，已达重试上限，请人工核对原回合"
+			note += ", retry limit reached"
+			wakes = append(wakes, c.prepareWakeLocked(next, next.Source, ":takeover-stop-failed:"+it.Attempt, nil))
+		}
+	}
+	next.note(c.now(), next.Status, note)
+	if storeErr := c.commitWakesLocked(note, []*queueItem{next}, wakes); storeErr != nil {
+		slog.Warn("queue takeover stop outcome not persisted", "item_id", it.ID, "error", storeErr)
+		return
+	}
+	if next.TakeoverStopFailures == takeoverStopRetryLimit {
+		slog.Warn("queue takeover stop retry limit reached", "item_id", it.ID, "turn_id", it.TurnID, "error", err)
+	}
 }
 
 func (c *queueCenter) restoreSuperseded(id string, source queueSource, reason string) (int, error) {
@@ -304,6 +362,8 @@ func (c *queueCenter) restoreSuperseded(id string, source queueSource, reason st
 	}
 	next := it.clone()
 	next.Status, next.SupersededBy, next.Reason = queueStatusQueued, "", ""
+	next.LastError = ""
+	next.TakeoverStopFailures, next.TakeoverStopAccepted = 0, false
 	next.DispatchedAt, next.StartedAt, next.ExecutionStartedAt, next.FinishedAt = nil, nil, nil, nil
 	next.Attempt, next.TurnID = "", ""
 	next.RetryHeld = false

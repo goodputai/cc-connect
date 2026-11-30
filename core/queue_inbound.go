@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -25,6 +26,7 @@ type queueInboundOrder struct {
 	MessageID string              `json:"message_id"`
 	Request   queueEnqueueRequest `json:"request"`
 	QueueID   string              `json:"queue_id,omitempty"`
+	Failure   string              `json:"failure,omitempty"`
 }
 
 type queueBotInbox struct {
@@ -81,10 +83,12 @@ func (q *queueBotInbox) accept(msg *Message) error {
 	}
 	id := fmt.Sprintf("bot:%x", sha256.Sum256([]byte(msg.Platform+"\x00"+msg.SessionKey+"\x00"+msg.MessageID)))
 	filename := filepath.Join(q.dir, strings.TrimPrefix(id, "bot:")+".json")
-	if _, err := os.Stat(filename); err == nil {
-		return nil
-	} else if !os.IsNotExist(err) {
-		return err
+	for _, path := range []string{filename, q.failedPath(filename)} {
+		if _, err := os.Stat(path); err == nil {
+			return nil
+		} else if !os.IsNotExist(err) {
+			return err
+		}
 	}
 	prompt := strings.TrimSpace(strings.Join([]string{msg.ExtraContent, msg.Content}, "\n"))
 	files := append([]FileAttachment(nil), msg.Files...)
@@ -176,7 +180,7 @@ func (q *queueBotInbox) deliver(ctx context.Context, path string) error {
 		return fmt.Errorf("queue inbound order lacks executor")
 	}
 	key := order.Request.Executor.SessionKey
-	if order.QueueID == "" {
+	if order.QueueID == "" && order.Failure == "" {
 		// An accepted platform message can be the first activity in this lane.
 		// Publish its session in /x/sessions before asking the center to enqueue.
 		_, manager := q.engine.sessionContextForKey(key)
@@ -186,20 +190,37 @@ func (q *queueBotInbox) deliver(ctx context.Context, path string) error {
 			return err
 		}
 		defer res.Body.Close()
-		if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusCreated {
+		switch {
+		case res.StatusCode == http.StatusOK || res.StatusCode == http.StatusCreated:
+			var reply queueEnqueueResponse
+			if err := json.NewDecoder(res.Body).Decode(&reply); err != nil {
+				return err
+			}
+			if !validQueueItemID(reply.ID) {
+				return fmt.Errorf("center returned no queue item ID")
+			}
+			order.QueueID = reply.ID
+		case res.StatusCode >= 400 && res.StatusCode < 500 && res.StatusCode != http.StatusTooManyRequests:
+			payload, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+			reason := strings.TrimSpace(string(payload))
+			var rejection struct{ Error string }
+			if json.Unmarshal(payload, &rejection) == nil {
+				reason = strings.TrimSpace(rejection.Error)
+			}
+			if reason == "" {
+				reason = http.StatusText(res.StatusCode)
+			}
+			order.Failure = fmt.Sprintf("HTTP %d %s", res.StatusCode, reason)
+		default:
 			return fmt.Errorf("center enqueue HTTP %d", res.StatusCode)
 		}
-		var reply queueEnqueueResponse
-		if err := json.NewDecoder(res.Body).Decode(&reply); err != nil {
-			return err
-		}
-		if !validQueueItemID(reply.ID) {
-			return fmt.Errorf("center returned no queue item ID")
-		}
-		order.QueueID = reply.ID
 		if err := writeQueueInbound(path, order); err != nil {
 			return err
 		}
+	}
+	text := "已转入队列 " + order.QueueID
+	if order.Failure != "" {
+		text = "队列拒绝接收这条消息：" + order.Failure
 	}
 	for _, p := range q.engine.platforms {
 		if p.Name() != order.Platform {
@@ -213,10 +234,25 @@ func (q *queueBotInbox) deliver(ctx context.Context, path string) error {
 		if err != nil {
 			return err
 		}
-		if err := p.Reply(ctx, replyCtx, "已转入队列 "+order.QueueID); err != nil {
+		if err := p.Reply(ctx, replyCtx, text); err != nil {
 			return err
 		}
-		return os.Remove(path)
+		if order.Failure == "" {
+			return os.Remove(path)
+		}
+		failed := q.failedPath(path)
+		if err := os.MkdirAll(filepath.Dir(failed), 0700); err != nil {
+			return err
+		}
+		if err := os.Rename(path, failed); err != nil {
+			return err
+		}
+		slog.Warn("queue inbound order permanently rejected", "message_id", order.MessageID, "file", failed, "reason", order.Failure)
+		return nil
 	}
 	return fmt.Errorf("queue inbound source platform unavailable")
+}
+
+func (q *queueBotInbox) failedPath(path string) string {
+	return filepath.Join(q.dir, "failed", filepath.Base(path))
 }
