@@ -6279,7 +6279,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if safeRotation {
 					queueTurn.finish("done", "", baseResponse)
 				} else {
-					queueTurn.finish("failed", "delivery_unconfirmed", baseResponse)
+					// The agent finished the turn; only the platform acknowledgement
+					// is missing (e.g. Feishu rate limit). Requeueing would orphan it.
+					queueTurn.finish("done", "delivery_unconfirmed", baseResponse)
 				}
 				queueTurn = nil
 			}
