@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 )
 
 // Inject results.
@@ -59,6 +60,10 @@ func (e *Engine) InjectToBusySession(sessionKey, prompt string) (string, error) 
 	if !foregroundBusy && !agentTurnRunning(state.agentSession) {
 		state.mu.Unlock()
 		return InjectIdle, nil
+	}
+	if session.queueTurnStalled(time.Now()) {
+		state.mu.Unlock()
+		return "", errQueueStalled
 	}
 	status, err := injectIntoStateLocked(state, prompt, "", nil, nil)
 	state.mu.Unlock()
@@ -116,8 +121,8 @@ func sendForegroundMessage(state *interactiveState, as AgentSession, prompt, mes
 // turn without adding a queued turn or waiting for an extra result. Callers
 // retain the normal queue/retry path whenever delivery is unavailable or fails.
 func (e *Engine) injectUserMessageForBusySession(p Platform, msg *Message, key string, session *Session, sessions *SessionManager) bool {
-	if msg.ModeOverride != "" {
-		return false // per-turn permission overrides need their own turn
+	if msg.ModeOverride != "" || session.queueTurnStalled(time.Now()) {
+		return false // keep deferred inputs out of a different or stalled turn
 	}
 	e.interactiveMu.Lock()
 	state := e.interactiveStates[key]

@@ -405,6 +405,27 @@ level = "info" # debug, info, warn, error
 # cors_origins = ["http://localhost:3000"]  # Allowed CORS origins / 允许的 CORS 来源
 
 # =============================================================================
+# Queue center and executor listeners (off when address is empty).
+# Configure one role per process. The center stall_after is authoritative: an
+# executor project adopts it from its first queue turn; its own stall_after is only the
+# startup default.
+#
+# [queue_center]
+# stall_after = "10m"
+# stop_after = "30m"
+# address = "10.126.126.2:9830"
+# instance = "vps"
+# [[queue_center.peers]]
+# name = "henry"
+# url = "http://10.126.126.60:9831"
+#
+# [queue_executor]
+# stall_after = "10m"
+# address = "127.0.0.1:9831"
+# instance = "henry"
+# center_url = "http://127.0.0.1:9830"
+
+# =============================================================================
 # Hooks (Event Triggers / 事件钩子)
 # =============================================================================
 # Execute shell commands or send HTTP requests when lifecycle events occur.

@@ -107,6 +107,8 @@ type Config struct {
 	Relay              RelayConfig             `toml:"relay"`               // bot-to-bot relay behavior
 	Cron               CronConfig              `toml:"cron"`
 	Queue              QueueConfig             `toml:"queue"`
+	QueueCenter        QueueCenterConfig       `toml:"queue_center"`
+	QueueExecutor      QueueExecutorConfig     `toml:"queue_executor"`
 	Webhook            WebhookConfig           `toml:"webhook"`
 	Bridge             BridgeConfig            `toml:"bridge"`
 	Management         ManagementConfig        `toml:"management"`
@@ -145,6 +147,28 @@ type CronConfig struct {
 // QueueConfig controls the per-session message queue.
 type QueueConfig struct {
 	MaxDepth *int `toml:"max_depth"` // max queued messages per session; default 5
+}
+
+// QueueCenterConfig enables the private center API when Address is set.
+type QueueCenterConfig struct {
+	Address    string            `toml:"address,omitempty"`
+	Instance   string            `toml:"instance,omitempty"`
+	Peers      []QueuePeerConfig `toml:"peers,omitempty"`
+	StallAfter string            `toml:"stall_after,omitempty"`
+	StopAfter  string            `toml:"stop_after,omitempty"`
+}
+
+type QueuePeerConfig struct {
+	Name string `toml:"name"`
+	URL  string `toml:"url"`
+}
+
+// QueueExecutorConfig enables the private executor API when Address is set.
+type QueueExecutorConfig struct {
+	Address    string `toml:"address,omitempty"`
+	Instance   string `toml:"instance,omitempty"`
+	CenterURL  string `toml:"center_url,omitempty"`
+	StallAfter string `toml:"stall_after,omitempty"`
 }
 
 // WebhookConfig controls the external HTTP webhook endpoint.
@@ -499,6 +523,9 @@ type ProjectConfig struct {
 	// AgentSessionIdleTimeoutMins 在指定分钟数后关闭空闲的 live agent 进程，
 	// 同时保留已保存的 session ID，便于下一条消息继续恢复。0 或 nil 表示禁用。
 	AgentSessionIdleTimeoutMins *int `toml:"agent_session_idle_timeout_mins,omitempty"`
+	// RotationAlertCommand is run (argv, no shell) when a session switch
+	// (cc-connect session new) fails; see core.Engine.SetRotationAlertCommand.
+	RotationAlertCommand []string `toml:"rotation_alert_command,omitempty"`
 	// RunAsUser, when set, causes the agent command for this project to be
 	// spawned under a different Unix user via `sudo -n -iu <user> --`. This
 	// provides OS-level file-system isolation from the supervisor user who
@@ -1014,6 +1041,9 @@ func (c *Config) validate() error {
 }
 
 func (c *Config) validateInternal(permissive bool) error {
+	if c.QueueCenter.Address != "" && c.QueueExecutor.Address != "" {
+		return fmt.Errorf("config: queue_center and queue_executor cannot both listen")
+	}
 	if err := validateDisplayConfig("display", &c.Display); err != nil {
 		return err
 	}

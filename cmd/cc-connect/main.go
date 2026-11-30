@@ -215,6 +215,7 @@ var topLevelCommandHandlers = map[string]func([]string){
 	},
 	"provider":  runProviderCommand,
 	"send":      runSend,
+	"queue":     runQueue,
 	"inject":    runInject,
 	"cron":      runCron,
 	"timer":     runTimer,
@@ -435,6 +436,7 @@ func main() {
 		engine.SetReplyFooterEnabled(showFooter)
 		engine.SetAttachmentSendEnabled(cfg.AttachmentSend != "off")
 		engine.SetFilterExternalSessions(proj.FilterExternalSessions != nil && *proj.FilterExternalSessions)
+		engine.SetRotationAlertCommand(proj.RotationAlertCommand)
 		engine.SetBaseWorkDir(workDir)
 		engine.SetProjectStateStore(projectState)
 		engine.SetDataDir(cfg.DataDir)
@@ -1305,6 +1307,10 @@ func main() {
 		if timerSched != nil {
 			apiSrv.SetTimerScheduler(timerSched)
 		}
+		if err := startQueueHTTP(apiSrv, cfg); err != nil {
+			slog.Error("configured queue listener unavailable", "error", err)
+			os.Exit(1)
+		}
 		apiSrv.Start()
 	}
 
@@ -1388,6 +1394,28 @@ func main() {
 	}
 
 	slog.Info("bye")
+}
+
+func startQueueHTTP(api *core.APIServer, cfg *config.Config) error {
+	center := cfg.QueueCenter
+	if center.Address != "" {
+		peers := make([]core.QueuePeerConfig, 0, len(center.Peers))
+		for _, peer := range center.Peers {
+			peers = append(peers, core.QueuePeerConfig{Name: peer.Name, URL: peer.URL})
+		}
+		return api.StartQueueCenter(core.QueueCenterConfig{
+			Address: center.Address, Instance: center.Instance, Peers: peers,
+			StallAfter: center.StallAfter, StopAfter: center.StopAfter,
+		}, cfg.DataDir)
+	}
+	executor := cfg.QueueExecutor
+	if executor.Address != "" {
+		return api.StartQueueExecutor(core.QueueExecutorConfig{
+			Address: executor.Address, Instance: executor.Instance,
+			CenterURL: executor.CenterURL, StallAfter: executor.StallAfter,
+		})
+	}
+	return nil
 }
 
 func runTopLevelCommand(args []string) bool {
@@ -1645,6 +1673,7 @@ Commands:
     logs             View daemon logs (-f to follow, -n N for last N lines)
 
   send               Send a message to an active session via internal API
+  queue              Add, move, list and inspect queue items
                      (-m <text> | --stdin, -p <project>, -s <session>)
 
   cron               Manage scheduled tasks
