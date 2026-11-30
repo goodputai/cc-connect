@@ -309,6 +309,16 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 		}
 		return remote.stopTurn(ctx, req)
 	}
+	center.steerTurn = func(ctx context.Context, instance string, req queueSteerTurnRequest) (int, error) {
+		if instance == cfg.Instance {
+			return s.queueTurns.steer(ctx, req)
+		}
+		remote := remotes[instance]
+		if remote == nil {
+			return http.StatusBadGateway, errors.New("instance not found")
+		}
+		return remote.steerTurn(ctx, req)
+	}
 	center.notify = s.queueNotify
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/fleet", func(w http.ResponseWriter, r *http.Request) {
@@ -378,6 +388,19 @@ func (s *APIServer) StartQueueExecutor(cfg QueueExecutorConfig) error {
 	})
 	mux.HandleFunc("POST /x/turns", func(w http.ResponseWriter, r *http.Request) {
 		s.queueTurns.serveTurns(w, r)
+	})
+	mux.HandleFunc("POST /x/turns/{id}/steer", func(w http.ResponseWriter, r *http.Request) {
+		var req queueSteerTurnRequest
+		if !decodeQueueJSON(w, r, &req) {
+			return
+		}
+		req.ItemID = r.PathValue("id")
+		status, err := s.queueTurns.steer(r.Context(), req)
+		if err != nil {
+			queueHTTPError(w, status, err)
+			return
+		}
+		apiJSON(w, status, map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("POST /x/turns/{id}/stop", func(w http.ResponseWriter, r *http.Request) {
 		var req queueStopRequest
@@ -549,6 +572,18 @@ func (c *queueCenter) register(mux *http.ServeMux) {
 			return
 		}
 		apiJSON(w, http.StatusOK, it)
+	})
+	mux.HandleFunc("POST /v1/queue/items/{id}/steer", func(w http.ResponseWriter, r *http.Request) {
+		var req queueSteerRequest
+		if !decodeQueueJSON(w, r, &req) {
+			return
+		}
+		record, status, err := c.steer(r.Context(), r.PathValue("id"), req)
+		if err != nil {
+			fail(w, status, err)
+			return
+		}
+		apiJSON(w, status, record)
 	})
 	mux.HandleFunc("POST /v1/queue/items/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

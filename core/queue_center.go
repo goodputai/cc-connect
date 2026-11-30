@@ -88,25 +88,26 @@ type queueItem struct {
 	StopRequestedAt    *time.Time    `json:"stop_requested_at,omitempty"`
 	// A transport failure can be reported before the deadline; a rejected stale
 	// request instead waits for a fresh event before it can be retried.
-	StopFailed       bool         `json:"stop_failed,omitempty"`
-	StopRecheckAfter *time.Time   `json:"stop_recheck_after,omitempty"`
-	Result           string       `json:"result"`
-	Follows          string       `json:"follows,omitempty"`
-	ResolvedBy       string       `json:"resolved_by"`
-	Status           string       `json:"state"`
-	Reason           string       `json:"reason,omitempty"`
-	Seq              int64        `json:"seq"`
-	Revision         uint64       `json:"revision"`
-	CreatedAt        time.Time    `json:"created_at"`
-	DispatchedAt     *time.Time   `json:"dispatched_at,omitempty"`
-	StartedAt        *time.Time   `json:"started_at,omitempty"`
-	FinishedAt       *time.Time   `json:"finished_at,omitempty"`
-	TurnID           string       `json:"turn_id,omitempty"`
-	Attempt          string       `json:"attempt,omitempty"`
-	Tail             string       `json:"tail,omitempty"`
-	ReplyMessageID   string       `json:"reply_message_id,omitempty"`
-	WakeChain        string       `json:"wake_chain,omitempty"`
-	History          []queueEvent `json:"history,omitempty"`
+	StopFailed       bool               `json:"stop_failed,omitempty"`
+	StopRecheckAfter *time.Time         `json:"stop_recheck_after,omitempty"`
+	Result           string             `json:"result"`
+	Follows          string             `json:"follows,omitempty"`
+	ResolvedBy       string             `json:"resolved_by"`
+	Status           string             `json:"state"`
+	Reason           string             `json:"reason,omitempty"`
+	Seq              int64              `json:"seq"`
+	Revision         uint64             `json:"revision"`
+	CreatedAt        time.Time          `json:"created_at"`
+	DispatchedAt     *time.Time         `json:"dispatched_at,omitempty"`
+	StartedAt        *time.Time         `json:"started_at,omitempty"`
+	FinishedAt       *time.Time         `json:"finished_at,omitempty"`
+	TurnID           string             `json:"turn_id,omitempty"`
+	Attempt          string             `json:"attempt,omitempty"`
+	Tail             string             `json:"tail,omitempty"`
+	ReplyMessageID   string             `json:"reply_message_id,omitempty"`
+	WakeChain        string             `json:"wake_chain,omitempty"`
+	History          []queueEvent       `json:"history,omitempty"`
+	Steers           []queueSteerRecord `json:"steers,omitempty"`
 }
 
 // Keep the M2 response key available to existing clients while both keys
@@ -129,11 +130,12 @@ func (it *queueItem) note(at time.Time, status, note string) {
 }
 
 func (it *queueItem) clone() *queueItem {
-	// All referenced values are treated as immutable. Copy the two slices
+	// All referenced values are treated as immutable. Copy the slices
 	// that a state transition can append to.
 	c := *it
 	c.History = append([]queueEvent(nil), it.History...)
 	c.Evidence = append([]string(nil), it.Evidence...)
+	c.Steers = append([]queueSteerRecord(nil), it.Steers...)
 	return &c
 }
 
@@ -220,6 +222,7 @@ type queueCenter struct {
 	views           func() map[string]queueView
 	startTurn       queueStartTurn
 	stopTurn        func(context.Context, string, queueStopRequest) error
+	steerTurn       func(context.Context, string, queueSteerTurnRequest) (int, error)
 	stallAfter      time.Duration
 	stopAfter       time.Duration
 	halt            func(string) (bool, error)

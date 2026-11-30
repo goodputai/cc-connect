@@ -90,6 +90,7 @@ type queueExecution struct {
 	key         string // guarded by observation.mu
 	runDone     chan struct{}
 	stopDone    chan struct{}
+	steered     map[string]struct{} // guarded by interactiveState.mu
 }
 
 type queueTurnReporter func(context.Context, string, string, queueTurnReport) error
