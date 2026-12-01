@@ -24,7 +24,7 @@ func (c *queueCenter) registerBoard(mux *http.ServeMux) {
 			http.NotFound(w, r)
 			return
 		}
-		apiJSON(w, http.StatusOK, events)
+		queueJSONMaybeGzip(w, r, events)
 	})
 }
 

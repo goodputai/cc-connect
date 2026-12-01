@@ -117,6 +117,8 @@ const dialog = byID("dialog");
 const clock = new Intl.DateTimeFormat("zh-CN", {timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false});
 const dateTime = new Intl.DateTimeFormat("zh-CN", {timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false});
 let controller;
+let lastSuccessfulRefresh = 0;
+let lastRefreshFailed = false;
 let lineKey, laneKey, rankKey, detailKey;
 
 function el(tag, options = {}, ...content) {
@@ -295,7 +297,7 @@ async function loadJSON(path, signal) {
 }
 
 async function loadItems(params, signal) {
-  const query = new URLSearchParams({limit: "1000", terminal_since: params.get("terminal_since")});
+  const query = new URLSearchParams({kind: "order", view: "summary", limit: "1000", terminal_since: params.get("terminal_since")});
   if (params.has("board")) query.set("board", params.get("board"));
   const items = [];
   for (;;) {
@@ -313,34 +315,38 @@ async function updateBoard(params, signal) {
     recent.set("terminal_since", new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString());
     const [items, ranked] = await Promise.all([
       loadItems(recent, signal),
-      loadJSON("/v1/queue/bottleneck?" + recent, signal)
+      loadJSON("/v1/queue/bottleneck?view=summary&" + recent, signal)
     ]);
-    if (signal.aborted) return;
+    if (signal.aborted) return false;
     renderDashboard(items, ranked, params);
     updated.textContent = "更新于 " + clock.format(new Date()) + "（北京时间）";
     updated.classList.remove("error");
+    return true;
   } catch (error) {
-    if (signal.aborted) return;
+    if (signal.aborted) return false;
     updated.textContent = "刷新失败，稍后重试（" + error.message + "）";
     updated.classList.add("error");
+    return false;
   }
 }
 
 async function updateDetail(id, signal) {
-  if (!id) return;
+  if (!id) return true;
   const path = "/v1/queue/items/" + encodeURIComponent(id);
   try {
     const [item, events] = await Promise.all([loadJSON(path, signal), loadJSON(path + "/events", signal)]);
-    if (signal.aborted) return;
+    if (signal.aborted) return false;
     const nextKey = JSON.stringify([item, events]);
     if (detailKey !== nextKey) {
       renderDetail(item, events);
       detailKey = nextKey;
     }
+    return true;
   } catch (error) {
-    if (signal.aborted) return;
+    if (signal.aborted) return false;
     detailKey = null;
     byID("details").textContent = "无法读取此事项（" + error.message + "）";
+    return false;
   }
 }
 
@@ -350,9 +356,15 @@ function refresh(navigate = false) {
   const request = new AbortController();
   controller = request;
   const id = locationParams().get("item");
-  Promise.all([updateBoard(filters(), request.signal), updateDetail(id, request.signal)]).finally(() => {
-    if (controller === request) controller = null;
-  });
+  Promise.all([updateBoard(filters(), request.signal), updateDetail(id, request.signal)])
+    .then(([boardOK, detailOK]) => {
+      if (controller !== request) return;
+      lastRefreshFailed = !boardOK || !detailOK;
+      if (!lastRefreshFailed) lastSuccessfulRefresh = Date.now();
+    })
+    .finally(() => {
+      if (controller === request) controller = null;
+    });
 }
 
 function navigate() {
@@ -391,8 +403,13 @@ dialog.addEventListener("close", () => {
   }
 });
 window.addEventListener("popstate", navigate);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && (lastRefreshFailed || Date.now() - lastSuccessfulRefresh > 5000)) refresh();
+});
 navigate();
-setInterval(refresh, 5000);
+setInterval(() => {
+  if (!document.hidden) refresh();
+}, 20000);
 </script>
 </body>
 </html>
