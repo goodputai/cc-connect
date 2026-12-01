@@ -423,6 +423,12 @@ func main() {
 		}
 
 		engine := core.NewEngine(proj.Name, agent, platforms, sessionFile, lang)
+		if cfg.QueueExecutor.QueueBotMessages {
+			if err := engine.EnableQueueBotIngress(cfg.DataDir, cfg.QueueExecutor.Instance, cfg.QueueExecutor.CenterURL); err != nil {
+				slog.Error("queue bot ingress unavailable", "project", proj.Name, "error", err)
+				os.Exit(1)
+			}
+		}
 		engine.SetGoalModeAlways(proj.GoalMode == "always")
 		// Wire display settings including show_context_indicator and reply_footer
 		// Global [display] config can be overridden by project-level settings
@@ -1406,6 +1412,8 @@ func startQueueHTTP(api *core.APIServer, cfg *config.Config) error {
 		return api.StartQueueCenter(core.QueueCenterConfig{
 			Address: center.Address, Instance: center.Instance, Peers: peers,
 			StallAfter: center.StallAfter, StopAfter: center.StopAfter,
+			StallNotifySession: center.StallNotifySession, DisableRestartResume: center.DisableRestartResume,
+			DisableAppend: center.DisableAppend, DisableQueueBrief: center.DisableQueueBrief, DisableTakeover: center.DisableTakeover,
 		}, cfg.DataDir)
 	}
 	executor := cfg.QueueExecutor

@@ -101,7 +101,7 @@ func TestQueueSessionsGzip(t *testing.T) {
 	client := srv.Client()
 	client.Transport = &recordingTransport{base: client.Transport, encoding: &encoding}
 	p := &queueRemote{"x", srv.URL, client}
-	got, err := p.fetchSessions(context.Background())
+	got, _, err := p.fetchSessions(context.Background())
 	if err != nil || len(got) != 300 || got[0].Instance != "x" {
 		t.Fatalf("fetch: %v %d", err, len(got))
 	}

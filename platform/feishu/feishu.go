@@ -117,6 +117,8 @@ type replyContext struct {
 	requesterID      string
 	requesterName    string
 	requesterIsBot   bool
+	senderIsBot      bool
+	forceSourceReply bool
 	groupChat        bool
 	recordQueueReply func(string)
 }
@@ -1156,6 +1158,9 @@ func (p *Platform) dispatchCoreMessage(msg *core.Message) {
 	if msg == nil || h == nil {
 		return
 	}
+	if rc, ok := msg.ReplyCtx.(replyContext); ok {
+		msg.FromBot = rc.senderIsBot
+	}
 	p.populateWorkspaceChannelKeys(msg)
 	if p.isMessageRecalled(msg.MessageID) {
 		slog.Debug(p.tag()+": recalled message dispatch dropped", "message_id", msg.MessageID)
@@ -1516,6 +1521,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	case st == "user":
 		rctx.requesterID = userID
 	case isBotSenderType(st):
+		rctx.senderIsBot = true
 		if p.mentionBotRequesterOnCompletion {
 			rctx.requesterID = userID
 			rctx.requesterIsBot = true
@@ -3774,7 +3780,7 @@ func (p *Platform) shouldUseThreadOrReplyAPI(rc replyContext) bool {
 	if rc.messageID == "" {
 		return false
 	}
-	return (p.topicOnly && p.shouldReplyInThread(rc)) || !p.noReplyToTrigger
+	return rc.forceSourceReply || (p.topicOnly && p.shouldReplyInThread(rc)) || !p.noReplyToTrigger
 }
 
 func (p *Platform) sendNewMessageToChat(ctx context.Context, rc replyContext, msgType, content string) error {
@@ -4000,6 +4006,21 @@ func stringValue(v *string) string {
 		return ""
 	}
 	return *v
+}
+
+// QueueInboundReplyCtx anchors the queue acknowledgement to the original bot message.
+func (p *Platform) QueueInboundReplyCtx(sessionKey, messageID string) (any, error) {
+	parts := strings.SplitN(sessionKey, ":", 3)
+	if len(parts) != 3 || parts[0] != p.platformName || messageID == "" {
+		return nil, fmt.Errorf("invalid inbound reply anchor")
+	}
+	rc := replyContext{chatID: parts[1], sessionKey: sessionKey, messageID: messageID, forceSourceReply: true}
+	if thread, ok := strings.CutPrefix(parts[2], "thread:"); ok {
+		rc.threadID, rc.groupChat = thread, true
+	} else if root, ok := parseThreadRootID(parts[2]); ok {
+		rc.rootID, rc.groupChat = root, true
+	}
+	return rc, nil
 }
 
 func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {

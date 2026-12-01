@@ -151,11 +151,16 @@ type QueueConfig struct {
 
 // QueueCenterConfig enables the private center API when Address is set.
 type QueueCenterConfig struct {
-	Address    string            `toml:"address,omitempty"`
-	Instance   string            `toml:"instance,omitempty"`
-	Peers      []QueuePeerConfig `toml:"peers,omitempty"`
-	StallAfter string            `toml:"stall_after,omitempty"`
-	StopAfter  string            `toml:"stop_after,omitempty"`
+	Address              string            `toml:"address,omitempty"`
+	Instance             string            `toml:"instance,omitempty"`
+	Peers                []QueuePeerConfig `toml:"peers,omitempty"`
+	StallAfter           string            `toml:"stall_after,omitempty"`
+	StopAfter            string            `toml:"stop_after,omitempty"`
+	StallNotifySession   string            `toml:"stall_notify_session,omitempty"`
+	DisableRestartResume bool              `toml:"disable_restart_resume,omitempty"`
+	DisableAppend        bool              `toml:"disable_append,omitempty"`
+	DisableQueueBrief    bool              `toml:"disable_queue_brief,omitempty"`
+	DisableTakeover      bool              `toml:"disable_takeover,omitempty"`
 }
 
 type QueuePeerConfig struct {
@@ -165,10 +170,11 @@ type QueuePeerConfig struct {
 
 // QueueExecutorConfig enables the private executor API when Address is set.
 type QueueExecutorConfig struct {
-	Address    string `toml:"address,omitempty"`
-	Instance   string `toml:"instance,omitempty"`
-	CenterURL  string `toml:"center_url,omitempty"`
-	StallAfter string `toml:"stall_after,omitempty"`
+	Address          string `toml:"address,omitempty"`
+	Instance         string `toml:"instance,omitempty"`
+	CenterURL        string `toml:"center_url,omitempty"`
+	StallAfter       string `toml:"stall_after,omitempty"`
+	QueueBotMessages bool   `toml:"queue_bot_messages,omitempty"`
 }
 
 // WebhookConfig controls the external HTTP webhook endpoint.
@@ -1043,6 +1049,9 @@ func (c *Config) validate() error {
 func (c *Config) validateInternal(permissive bool) error {
 	if c.QueueCenter.Address != "" && c.QueueExecutor.Address != "" {
 		return fmt.Errorf("config: queue_center and queue_executor cannot both listen")
+	}
+	if c.QueueExecutor.QueueBotMessages && (c.QueueExecutor.Address == "" || c.QueueExecutor.CenterURL == "" || c.QueueExecutor.Instance == "") {
+		return fmt.Errorf("config: queue_executor.queue_bot_messages requires address, center_url and instance")
 	}
 	if err := validateDisplayConfig("display", &c.Display); err != nil {
 		return err

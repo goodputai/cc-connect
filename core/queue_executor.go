@@ -17,25 +17,27 @@ import (
 )
 
 type queueTurnRequest struct {
-	ItemID     string        `json:"item_id"`
-	Attempt    string        `json:"attempt,omitempty"`
-	Project    string        `json:"project"`
-	SessionKey string        `json:"session_key"`
-	NewSession bool          `json:"new_session"`
-	Prompt     string        `json:"prompt"`
-	Visible    bool          `json:"visible,omitempty"`
-	StallAfter time.Duration `json:"stall_after_ns,omitempty"`
+	ItemID         string        `json:"item_id"`
+	Attempt        string        `json:"attempt,omitempty"`
+	Project        string        `json:"project"`
+	SessionKey     string        `json:"session_key"`
+	NewSession     bool          `json:"new_session"`
+	Prompt         string        `json:"prompt"`
+	Visible        bool          `json:"visible,omitempty"`
+	DispatchPrompt string        `json:"dispatch_prompt,omitempty"`
+	StallAfter     time.Duration `json:"stall_after_ns,omitempty"`
 }
 
 type queueTurnReport struct {
-	TurnID         string    `json:"turn_id"`
-	Attempt        string    `json:"attempt,omitempty"`
-	FirstLine      string    `json:"first_line,omitempty"`
-	StartedAt      time.Time `json:"started_at"`
-	Status         string    `json:"status,omitempty"`
-	Reason         string    `json:"reason,omitempty"`
-	Tail           string    `json:"tail,omitempty"`
-	ReplyMessageID string    `json:"reply_message_id,omitempty"`
+	TurnID         string            `json:"turn_id"`
+	Attempt        string            `json:"attempt,omitempty"`
+	FirstLine      string            `json:"first_line,omitempty"`
+	StartedAt      time.Time         `json:"started_at"`
+	Status         string            `json:"status,omitempty"`
+	Reason         string            `json:"reason,omitempty"`
+	Tail           string            `json:"tail,omitempty"`
+	ReplyMessageID string            `json:"reply_message_id,omitempty"`
+	QueueReceipt   *queueTurnReceipt `json:"queue_receipt,omitempty"`
 }
 
 type queueTurnObservation struct {
@@ -72,7 +74,7 @@ func (o *queueTurnObservation) finish(status, reason, content string) {
 			firstLine = ""
 		}
 		o.ended <- queueTurnReport{Status: status, Reason: reason, Tail: finalReplyTail(content),
-			FirstLine: strings.TrimSuffix(firstLine, "\r"), ReplyMessageID: id}
+			FirstLine: strings.TrimSuffix(firstLine, "\r"), ReplyMessageID: id, QueueReceipt: parseQueueReceipt(content)}
 	})
 }
 
@@ -90,6 +92,7 @@ type queueExecution struct {
 	key         string // guarded by observation.mu
 	runDone     chan struct{}
 	stopDone    chan struct{}
+	steered     map[string]struct{} // guarded by interactiveState.mu
 }
 
 type queueTurnReporter func(context.Context, string, string, queueTurnReport) error
@@ -245,9 +248,13 @@ func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager
 	if tracker, ok := platform.(QueueReplyTracking); ok {
 		replyCtx = tracker.WithQueueReplyTracking(replyCtx, observation.recordReplyID)
 	}
+	prompt := req.Prompt
+	if req.DispatchPrompt != "" {
+		prompt = req.DispatchPrompt
+	}
 	msg := &Message{
 		SessionKey: req.SessionKey, Platform: platform.Name(), UserID: "center_queue",
-		Content: req.Prompt, ReplyCtx: replyCtx, queueItemID: req.ItemID, queueTurn: observation,
+		Content: prompt, ReplyCtx: replyCtx, queueItemID: req.ItemID, queueTurn: observation,
 	}
 	engine.processInteractiveMessageWith(platform, msg, session, agent, manager, key, workspace, req.SessionKey)
 }
@@ -320,6 +327,7 @@ type queueStopRequest struct {
 	Attempt     string    `json:"attempt"`
 	TurnID      string    `json:"turn_id"`
 	LastEventAt time.Time `json:"last_event_at"`
+	Takeover    bool      `json:"takeover,omitempty"`
 }
 
 func (x *queueExecutor) stop(ctx context.Context, req queueStopRequest) (int, error) {
@@ -332,7 +340,7 @@ func (x *queueExecutor) stop(ctx context.Context, req queueStopRequest) (int, er
 	}
 	o := entry.observation
 	o.mu.Lock()
-	if o.finished || o.lastEventAt.After(req.LastEventAt) {
+	if o.finished || (!req.Takeover && o.lastEventAt.After(req.LastEventAt)) {
 		o.mu.Unlock()
 		return http.StatusConflict, errQueueTurnChanged
 	}
@@ -349,10 +357,10 @@ func (x *queueExecutor) stop(ctx context.Context, req queueStopRequest) (int, er
 	decision := make(chan error, 1)
 	go func() {
 		ready := false
-		entry.engine.stopInteractiveSessionMatching(key, true, func(state *interactiveState) bool {
+		entry.engine.stopMatchedInteractiveSession(key, true, func(state *interactiveState) bool {
 			o.mu.Lock()
 			defer o.mu.Unlock()
-			if ctx.Err() != nil || state.queueTurn != o || o.finished || o.lastEventAt.After(req.LastEventAt) {
+			if ctx.Err() != nil || state.queueTurn != o || o.finished || (!req.Takeover && o.lastEventAt.After(req.LastEventAt)) {
 				return false
 			}
 			ready = true
@@ -361,9 +369,12 @@ func (x *queueExecutor) stop(ctx context.Context, req queueStopRequest) (int, er
 				return false
 			}
 			o.stopStarted = true
+			if req.Takeover {
+				state.markStoppedLocked()
+			}
 			decision <- nil
 			return true
-		}, func() { close(entry.stopDone) })
+		}, func() { close(entry.stopDone) }, req.Takeover)
 		if !ready {
 			decision <- errQueueTurnChanged
 		}
