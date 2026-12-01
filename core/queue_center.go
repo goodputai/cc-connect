@@ -118,6 +118,10 @@ type queueItem struct {
 	TakeoverStopFailures  int                  `json:"takeover_stop_failures,omitempty"`
 	TakeoverStopAccepted  bool                 `json:"takeover_stop_accepted,omitempty"`
 	SupersededBy          string               `json:"superseded_by,omitempty"`
+	PreemptedBy           string               `json:"preempted_by,omitempty"`
+	PreemptStopAttempt    string               `json:"preempt_stop_attempt,omitempty"`
+	PreemptStopTurnID     string               `json:"preempt_stop_turn_id,omitempty"`
+	PreemptNext           bool                 `json:"preempt_next,omitempty"` // computed for board list responses
 	ReadThrough           int                  `json:"read_through,omitempty"`
 	AppendRetryFor        int                  `json:"append_retry_for,omitempty"`
 	DispatchQueue         []queueBrief         `json:"dispatch_queue,omitempty"`
@@ -312,16 +316,43 @@ func (c *queueCenter) lookup(id string) *queueItem {
 
 func (c *queueCenter) laneOrderLocked(lane string) []*queueItem {
 	var queued []*queueItem
+	replacementPriority := make(map[string]string)
 	for _, it := range c.items {
 		if it.Status == queueStatusQueued && it.Executor != nil && it.lane() == lane {
 			queued = append(queued, it)
+			if id := c.preemptReplacementLocked(it); id != "" {
+				priority := c.items[id].Priority
+				if old := replacementPriority[id]; old != "" {
+					priority = old
+				}
+				if it.Priority < priority {
+					priority = it.Priority
+				}
+				replacementPriority[id] = priority
+			}
 		}
 	}
+	// Per-item keys form a strict ordering even with several replacements.
 	sort.Slice(queued, func(i, j int) bool {
-		if a, b := queued[i].Priority, queued[j].Priority; a != b {
-			return a < b
+		a, b := queued[i], queued[j]
+		inheritA, inheritB := replacementPriority[a.ID], replacementPriority[b.ID]
+		priorityA, priorityB := a.Priority, b.Priority
+		if inheritA != "" {
+			priorityA = inheritA
 		}
-		return queued[i].Seq < queued[j].Seq
+		if inheritB != "" {
+			priorityB = inheritB
+		}
+		if priorityA != priorityB {
+			return priorityA < priorityB
+		}
+		if (inheritA != "") != (inheritB != "") {
+			return inheritA != ""
+		}
+		if a.Priority != b.Priority {
+			return a.Priority < b.Priority
+		}
+		return a.Seq < b.Seq
 	})
 	return queued
 }
@@ -774,7 +805,12 @@ func (c *queueCenter) queueItemDispatchableLocked(it *queueItem) bool {
 // eligible item in each lane.
 func (c *queueCenter) step(ctx context.Context) {
 	views := c.views()
-	var launch, stops, takeovers []*queueItem
+	var launch, stops []*queueItem
+	type claimedStop struct {
+		instance string
+		request  queueStopRequest
+	}
+	var takeovers []claimedStop
 	c.mu.Lock()
 	now := c.now()
 	items := make([]*queueItem, 0, len(c.items))
@@ -785,12 +821,14 @@ func (c *queueCenter) step(ctx context.Context) {
 	sessionStops := c.sessionStallsLocked(items, views, now)
 	busy := make(map[string]bool)
 	for _, it := range items {
-		if takeoverStopNeeded(it) && views[it.Instance].Reachable {
-			if row, ok := views[it.Instance].session(it.Project, it.SessionKey); ok && row.ItemID == it.ID && row.TurnID != "" {
-				active := it.clone()
-				active.TurnID = row.TurnID
-				takeovers = append(takeovers, active)
+		if active := c.takeoverStopFromViewLocked(it, views[it.Instance]); active != nil {
+			if req, ok := c.claimTakeoverStopLocked(active); ok {
+				takeovers = append(takeovers, claimedStop{active.Instance, req})
 			}
+		}
+		if it.PreemptStopAttempt != "" && (c.inflight[it.ID] || c.takeoverStops[it.ID]) {
+			// Do not dispatch while the old start or stop RPC can still update this receipt.
+			busy[it.lane()] = true
 		}
 		if it.CheckRestart {
 			c.checkRestartAfterDisconnectLocked(it, views[it.Instance])
@@ -844,6 +882,7 @@ func (c *queueCenter) step(ctx context.Context) {
 				continue
 			}
 			next := head.clone()
+			next.clearCompletionPreempt()
 			next.Status, next.DispatchedAt, next.WaitsSince = queueStatusRunning, &now, nil
 			next.StartedAt, next.ExecutionStartedAt, next.TurnID = nil, nil, ""
 			next.Attempt = rand.Text()
@@ -871,8 +910,8 @@ func (c *queueCenter) step(ctx context.Context) {
 	for _, it := range stops {
 		c.spawn(func() { c.requestAutoStop(ctx, it) })
 	}
-	for _, item := range takeovers {
-		c.spawn(func() { c.stopSupersededTurn(ctx, item) })
+	for _, stop := range takeovers {
+		c.spawn(func() { c.stopSupersededTurn(ctx, stop.instance, stop.request) })
 	}
 	for _, stop := range sessionStops {
 		c.spawn(func() { c.requestSessionStop(ctx, stop) })
@@ -956,12 +995,38 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 
 	c.mu.Lock()
 	it := c.items[snapshot.ID]
-	if it != nil && it.Status == queueStatusCancelled && it.SupersededBy != "" && it.Attempt == snapshot.Attempt && err == nil {
+	if it != nil && it.PreemptStopAttempt != "" && it.PreemptStopAttempt == snapshot.Attempt {
+		var stop queueStopRequest
+		var claimed bool
+		if err == nil {
+			it = c.recordPreemptStopTurnLocked(it, report.TurnID)
+			stop, claimed = c.claimTakeoverStopLocked(it)
+		} else if status >= http.StatusBadRequest && status < http.StatusInternalServerError && it.PreemptStopTurnID == "" {
+			// Explicit rejection confirms there is no old turn to stop.
+			// Keep the attempt on an ambiguous transport or server error for fleet reconciliation.
+			next := it.clone()
+			next.PreemptStopAttempt = ""
+			if storeErr := c.commitLocked("preempted start rejected", next); storeErr != nil {
+				slog.Warn("queue preempted start rejection not persisted", "item_id", it.ID, "error", storeErr)
+			}
+		}
 		delete(c.inflight, snapshot.ID)
 		c.mu.Unlock()
+		if claimed {
+			c.stopSupersededTurn(ctx, it.Instance, stop)
+		}
+		c.signal()
+		return
+	}
+	if it != nil && it.Status == queueStatusCancelled && it.SupersededBy != "" && it.Attempt == snapshot.Attempt && err == nil {
 		stop := it.clone()
 		stop.TurnID = report.TurnID
-		c.stopSupersededTurn(ctx, stop)
+		req, claimed := c.claimTakeoverStopLocked(stop)
+		delete(c.inflight, snapshot.ID)
+		c.mu.Unlock()
+		if claimed {
+			c.stopSupersededTurn(ctx, stop.Instance, req)
+		}
 		return
 	}
 	defer c.mu.Unlock()
