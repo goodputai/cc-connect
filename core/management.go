@@ -145,10 +145,10 @@ type GlobalProviderInfo struct {
 		Model string `json:"model"`
 		Alias string `json:"alias,omitempty"`
 	} `json:"models,omitempty"`
-	Endpoints       map[string]string              `json:"endpoints,omitempty"`
-	AgentModels     map[string]string              `json:"agent_models,omitempty"`
-	AgentModelLists map[string][]GlobalModelEntry   `json:"agent_model_lists,omitempty"`
-	Codex           *GlobalCodexConfig              `json:"codex,omitempty"`
+	Endpoints       map[string]string             `json:"endpoints,omitempty"`
+	AgentModels     map[string]string             `json:"agent_models,omitempty"`
+	AgentModelLists map[string][]GlobalModelEntry `json:"agent_model_lists,omitempty"`
+	Codex           *GlobalCodexConfig            `json:"codex,omitempty"`
 }
 
 // GlobalModelEntry is a model entry inside AgentModelLists.
@@ -1536,22 +1536,7 @@ func (m *ManagementServer) handleCron(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		job := &CronJob{
-			ID:          GenerateCronID(),
-			Project:     project,
-			SessionKey:  req.SessionKey,
-			CronExpr:    req.CronExpr,
-			Prompt:      req.Prompt,
-			Exec:        req.Exec,
-			WorkDir:     req.WorkDir,
-			Description: req.Description,
-			Enabled:     true,
-			Silent:      req.Silent,
-			SessionMode: NormalizeCronSessionMode(req.SessionMode),
-			Mode:        req.Mode,
-			TimeoutMins: req.TimeoutMins,
-			CreatedAt:   time.Now(),
-		}
+		job := req.newJob(project, req.SessionKey)
 		if err := m.cronScheduler.AddJob(job); err != nil {
 			mgmtError(w, http.StatusBadRequest, err.Error())
 			return
@@ -1606,6 +1591,21 @@ func (m *ManagementServer) handleCronByID(w http.ResponseWriter, r *http.Request
 		if err := json.NewDecoder(r.Body).Decode(&updates); err != nil {
 			mgmtError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 			return
+		}
+		queueOptions := make(map[string]any, 2)
+		for _, field := range []string{"queue_dispatch", "queue_board_snapshot"} {
+			if value, ok := updates[field]; ok {
+				queueOptions[field] = value
+				delete(updates, field)
+			}
+		}
+		// These two fields depend on each other. Validate and persist the
+		// resulting pair together regardless of the order of JSON keys.
+		if len(queueOptions) != 0 {
+			if err := m.cronScheduler.Store().updateFields(id, queueOptions); err != nil {
+				mgmtError(w, http.StatusBadRequest, err.Error())
+				return
+			}
 		}
 		for field, value := range updates {
 			if err := m.cronScheduler.UpdateJob(id, field, value); err != nil {
@@ -1913,10 +1913,10 @@ func (m *ManagementServer) handleCCSwitchProviders(w http.ResponseWriter, r *htt
 // applying per-agent-type overrides for base_url, model, and models.
 func resolveGlobalProviderForAgent(g GlobalProviderInfo, agentType string) ProviderConfig {
 	pc := ProviderConfig{
-		Name:   g.Name,
-		APIKey: g.APIKey,
+		Name:    g.Name,
+		APIKey:  g.APIKey,
 		BaseURL: g.BaseURL,
-		Model:  g.Model,
+		Model:   g.Model,
 	}
 	if ep, ok := g.Endpoints[agentType]; ok && ep != "" {
 		pc.BaseURL = ep

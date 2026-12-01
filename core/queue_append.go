@@ -273,6 +273,7 @@ func formatQueueAppend(rec queueSteerRecord, receipt bool) string {
 func (c *queueCenter) markSuperseded(item *queueItem, by, reason string) {
 	now := c.now()
 	item.Status, item.SupersededBy, item.Reason = queueStatusCancelled, by, reason
+	item.CoalescedCompletions = nil
 	item.Result, item.LastError, item.FinishedAt = "", "", &now
 	item.RestartPending, item.CheckRestart = false, false
 	item.TakeoverStopFailures, item.TakeoverStopAccepted = 0, false

@@ -3,6 +3,7 @@ package core
 import (
 	_ "embed"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -35,7 +36,14 @@ type queueItemEvent struct {
 }
 
 func (c *queueCenter) indexEvent(event queueStoreEvent, it *queueItem) {
-	c.events[it.ID] = append(c.events[it.ID], queueItemEvent{event.At, it.Status, event.Note, it.Revision})
+	note := event.Note
+	if len(it.History) > 0 {
+		tail := it.History[len(it.History)-1]
+		if len(event.Changes) > 1 && it.Status == queueStatusDone && strings.HasPrefix(tail.Note, "coalesced with ") {
+			note = tail.Note
+		}
+	}
+	c.events[it.ID] = append(c.events[it.ID], queueItemEvent{event.At, it.Status, note, it.Revision})
 }
 
 func (c *queueCenter) itemEvents(id string) ([]queueItemEvent, bool) {

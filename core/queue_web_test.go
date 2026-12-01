@@ -36,7 +36,6 @@ func TestQueueBoardReadsAndWritesWithoutToken(t *testing.T) {
 		{"PUT", "/board", "", "", http.StatusMethodNotAllowed},
 		{"DELETE", itemPath, "", "", http.StatusMethodNotAllowed},
 		{"GET", "/board/", "", "", http.StatusNotFound},
-		{"GET", "/board/../v1/queue/items", "", "", http.StatusTemporaryRedirect},
 		{"PATCH", itemPath + "/events", patch, "", http.StatusMethodNotAllowed},
 		{"POST", "/v1/queue/items", `{"idempotency_key":"anonymous","title":"anonymous write"}`, `"id":"q_`, http.StatusCreated},
 		{"PATCH", itemPath, patch, "operator appended this", http.StatusOK},
@@ -56,6 +55,18 @@ func TestQueueBoardReadsAndWritesWithoutToken(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("canonical path redirect", func(t *testing.T) {
+		res := httptest.NewRecorder()
+		mux.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/board/../v1/queue/items", nil))
+		// ServeMux uses 301 in Go 1.25 and 307 in Go 1.26 for path cleaning.
+		if res.Code != http.StatusMovedPermanently && res.Code != http.StatusTemporaryRedirect {
+			t.Fatalf("expected a path-cleaning redirect, got HTTP %d", res.Code)
+		}
+		if got := res.Header().Get("Location"); got != "/v1/queue/items" {
+			t.Fatalf("redirect Location = %q, want /v1/queue/items", got)
+		}
+	})
 }
 
 func TestQueueBoardEventsReplayedFromJournal(t *testing.T) {

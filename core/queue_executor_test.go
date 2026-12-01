@@ -187,3 +187,43 @@ func TestQueueStopFallsBackToCloseWhenCancelFails(t *testing.T) {
 		t.Fatal("interactive state kept after fallback close")
 	}
 }
+
+func TestQueueExecutorMuteSuppressesPromptAndReply(t *testing.T) {
+	engine, platform, agent := qxEnv(t)
+	const key = "test:chat:commander"
+	engine.ReceiveMessage(platform, &Message{Platform: "test", SessionKey: key, MessageID: "MAIN", Content: "MAIN",
+		UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"}})
+	tfNext(t, agent, "MAIN").s.finish("MAIN-DONE")
+	qxIdle(t, engine, key)
+	platform.clearSent()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reports := make(chan queueTurnReport, 1)
+	api := &APIServer{engines: map[string]*Engine{"test": engine}}
+	executor := newQueueExecutor(api, ctx, func(_ context.Context, _, event string, body queueTurnReport) error {
+		if event == "finished" {
+			reports <- body
+		}
+		return nil
+	})
+	executor.halt = func(string) (bool, error) { return false, nil }
+	// Mute wins even if an HTTP caller explicitly asks for a prompt copy.
+	req := queueTurnRequest{ItemID: "q_mute", Project: "test", SessionKey: key, Prompt: "MUTED-PROMPT", Mute: true, Visible: true}
+	if _, code, err := executor.accept(req); code != http.StatusAccepted || err != nil {
+		t.Fatalf("accept muted turn = HTTP %d %v", code, err)
+	}
+	tfNext(t, agent, req.Prompt).s.finish("MUTED-REPLY")
+	select {
+	case report := <-reports:
+		if report.Status != queueReportDone || !strings.Contains(report.Tail, "MUTED-REPLY") {
+			t.Fatalf("muted turn result: %+v", report)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("muted turn never reported completion")
+	}
+	qxIdle(t, engine, key)
+	if got := platform.getSent(); len(got) != 0 {
+		t.Fatalf("muted turn posted to chat: %q", got)
+	}
+}

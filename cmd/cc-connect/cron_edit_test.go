@@ -1,6 +1,9 @@
 package main
 
 import (
+	"io"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -23,13 +26,16 @@ func TestParseCronEditValue(t *testing.T) {
 		want      any
 		wantError bool
 	}{
-		// Bool fields — all three must round-trip as bool, not string.
+		// Boolean fields must round-trip as JSON booleans.
 		{"enabled true", "enabled", "true", true, false},
 		{"enabled false", "enabled", "false", false, false},
 		{"mute true", "mute", "true", true, false},
 		{"silent true (regression)", "silent", "true", true, false},
 		{"silent false (regression)", "silent", "false", false, false},
 		{"silent invalid", "silent", "yes please", nil, true},
+		{"queue dispatch true", "queue_dispatch", "true", true, false},
+		{"queue dispatch false", "queue_dispatch", "false", false, false},
+		{"queue dispatch invalid", "queue_dispatch", "maybe", nil, true},
 
 		// Numeric field.
 		{"timeout_mins zero", "timeout_mins", "0", 0, false},
@@ -40,6 +46,8 @@ func TestParseCronEditValue(t *testing.T) {
 		{"cron_expr string", "cron_expr", "0 6 * * *", "0 6 * * *", false},
 		{"description string", "description", "Daily standup", "Daily standup", false},
 		{"session_mode string", "session_mode", "reuse", "reuse", false},
+		{"queue board snapshot", "queue_board_snapshot", "A", "A", false},
+		{"clear queue board snapshot", "queue_board_snapshot", "", "", false},
 		{"unknown field defaults to string", "made_up_field", "anything", "anything", false},
 	}
 
@@ -60,5 +68,29 @@ func TestParseCronEditValue(t *testing.T) {
 					tt.field, tt.input, got, got, tt.want, tt.want)
 			}
 		})
+	}
+}
+
+func TestCronEditUsageListsBoardSnapshotAsString(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	stdout := os.Stdout
+	os.Stdout = writer
+	defer func() { os.Stdout = stdout }()
+	printCronEditUsage()
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, fields, found := strings.Cut(string(raw), "Editable Fields (string):")
+	textFields, _, _ := strings.Cut(fields, "Editable Fields (bool:")
+	if !found || !strings.Contains(textFields, "queue_board_snapshot") || strings.Contains(textFields, "queue_dispatch") {
+		t.Fatalf("snapshot is not listed as a string field:\n%s", raw)
 	}
 }

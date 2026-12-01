@@ -375,6 +375,7 @@ type Engine struct {
 	display               DisplayCfg
 	injectSender          bool
 	queueBotInbox         *queueBotInbox
+	cronQueue             atomic.Pointer[cronQueueDispatch]
 	attachmentSendEnabled bool
 	startedAt             time.Time
 
@@ -1485,12 +1486,25 @@ func (e *Engine) ActiveSessionKeys() []string {
 // It finds the platform that owns the session key, reconstructs a reply context,
 // and processes the message as if the user sent it.
 func (e *Engine) ExecuteCronJob(job *CronJob) error {
+	return e.executeCronJobAt(job, time.Now())
+}
+
+func (e *Engine) executeCronJobAt(job *CronJob, triggeredAt time.Time) error {
 	e.hooks.Emit(HookEvent{
 		Event:      HookEventCronTriggered,
 		SessionKey: job.SessionKey,
 		Content:    job.Prompt,
 		Extra:      map[string]any{"job_id": job.ID, "job_description": job.Description},
 	})
+
+	if job.QueueDispatch {
+		if err := validateCronQueue(job); err != nil {
+			return err
+		}
+		if handled, err := e.tryQueueCron(job, triggeredAt); handled || err != nil {
+			return err
+		}
+	}
 
 	sessionKey := job.SessionKey
 	platformName := ""
@@ -1586,16 +1600,7 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		return e.executeCronShell(effectivePlatform, replyCtx, job)
 	}
 
-	content := job.Prompt
-	if strings.HasPrefix(content, "/") {
-		parts := strings.Fields(content)
-		if len(parts) > 0 {
-			cmd := strings.ToLower(strings.TrimPrefix(parts[0], "/"))
-			if skill := e.skills.Resolve(cmd); skill != nil {
-				content = BuildSkillInvocationPrompt(skill, parts[1:])
-			}
-		}
-	}
+	content := e.cronAgentPrompt(job.Prompt)
 
 	msg := &Message{
 		SessionKey:   sessionKey,

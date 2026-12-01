@@ -3010,3 +3010,43 @@ func TestMgmt_SetupWeixinPoll_RejectsMalformedAPIURL(t *testing.T) {
 		}
 	}
 }
+
+func TestMgmt_CronQueueOptionsRoundTrip(t *testing.T) {
+	mgmt, ts, e := testManagementServer(t, "tok")
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := NewCronScheduler(store)
+	scheduler.RegisterEngine("test-project", e)
+	mgmt.SetCronScheduler(scheduler)
+
+	endpoint := ts.URL + "/api/v1/cron"
+	result := mgmtPost(t, endpoint, "tok", map[string]any{
+		"project": "test-project", "session_key": "test:chan:user", "cron_expr": "0 9 * * *", "prompt": "patrol",
+		"queue_dispatch": true, "queue_board_snapshot": "A",
+	})
+	var job CronJob
+	if !result.OK || json.Unmarshal(result.Data, &job) != nil || !job.QueueDispatch || job.QueueBoardSnapshot != "A" {
+		t.Fatalf("create cron queue options: %+v", result)
+	}
+	for _, fields := range []map[string]any{
+		{"queue_dispatch": false, "queue_board_snapshot": ""},
+		{"queue_dispatch": true, "queue_board_snapshot": "B"},
+	} {
+		result = mgmtPatch(t, endpoint+"/"+job.ID, "tok", fields)
+		if !result.OK {
+			t.Fatalf("paired edit: %+v", result)
+		}
+	}
+	result = mgmtPatch(t, endpoint+"/"+job.ID, "tok", map[string]any{"queue_dispatch": false, "queue_board_snapshot": "A"})
+	if result.OK {
+		t.Fatal("accepted snapshot on a non-queue cron")
+	}
+	result = mgmtGet(t, endpoint, "tok")
+	var data struct{ Jobs []CronJob }
+	if !result.OK || json.Unmarshal(result.Data, &data) != nil || len(data.Jobs) != 1 ||
+		!data.Jobs[0].QueueDispatch || data.Jobs[0].QueueBoardSnapshot != "B" {
+		t.Fatalf("list after rejected update: %+v", result)
+	}
+}

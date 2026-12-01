@@ -190,6 +190,7 @@ func (c *queueCenter) completeAutoStopLocked(it *queueItem, views map[string]que
 		quiet = queueQuietReason(*it.StopRequestedAt, *it.LastEventAt)
 	}
 	next.Status, next.DispatchedAt, next.StartedAt = queueStatusQueued, nil, nil
+	next.CoalescedCompletions = nil
 	next.Attempts++
 	next.RetryHeld = next.Attempts >= queueAutoStopLimit
 	next.LastError = quiet + "，已自动停止并重派"

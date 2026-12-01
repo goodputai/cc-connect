@@ -48,6 +48,7 @@ type queueSource struct {
 
 type queueVisible struct {
 	PostToChat bool `json:"post_to_chat"`
+	Mute       bool `json:"mute,omitempty"`
 }
 
 type queueEvent struct {
@@ -73,6 +74,7 @@ type queueItem struct {
 	Title              string        `json:"title,omitempty"`
 	Line               string        `json:"line,omitempty"`
 	Board              string        `json:"board,omitempty"`
+	BoardSnapshot      string        `json:"board_snapshot,omitempty"`
 	Owner              string        `json:"owner,omitempty"`
 	RegisteredBy       string        `json:"by,omitempty"`
 	SourceRef          string        `json:"source_ref,omitempty"`
@@ -88,39 +90,41 @@ type queueItem struct {
 	StopRequestedAt    *time.Time    `json:"stop_requested_at,omitempty"`
 	// A transport failure can be reported before the deadline; a rejected stale
 	// request instead waits for a fresh event before it can be retried.
-	StopFailed            bool               `json:"stop_failed,omitempty"`
-	StopRecheckAfter      *time.Time         `json:"stop_recheck_after,omitempty"`
-	Result                string             `json:"result"`
-	Follows               string             `json:"follows,omitempty"`
-	ResolvedBy            string             `json:"resolved_by"`
-	Status                string             `json:"state"`
-	Reason                string             `json:"reason,omitempty"`
-	Seq                   int64              `json:"seq"`
-	Revision              uint64             `json:"revision"`
-	CreatedAt             time.Time          `json:"created_at"`
-	DispatchedAt          *time.Time         `json:"dispatched_at,omitempty"`
-	StartedAt             *time.Time         `json:"started_at,omitempty"`
-	ExecutionStartedAt    *time.Time         `json:"execution_started_at,omitempty"`
-	RestartResumes        int                `json:"restart_resumes,omitempty"`
-	RestartPending        bool               `json:"restart_pending,omitempty"`
-	CheckRestart          bool               `json:"check_restart,omitempty"`
-	FinishedAt            *time.Time         `json:"finished_at,omitempty"`
-	TurnID                string             `json:"turn_id,omitempty"`
-	Attempt               string             `json:"attempt,omitempty"`
-	Tail                  string             `json:"tail,omitempty"`
-	ReplyMessageID        string             `json:"reply_message_id,omitempty"`
-	WakeChain             string             `json:"wake_chain,omitempty"`
-	History               []queueEvent       `json:"history,omitempty"`
-	Steers                []queueSteerRecord `json:"steers,omitempty"`
-	Batch                 string             `json:"batch,omitempty"`
-	TakeoverStopFailures  int                `json:"takeover_stop_failures,omitempty"`
-	TakeoverStopAccepted  bool               `json:"takeover_stop_accepted,omitempty"`
-	SupersededBy          string             `json:"superseded_by,omitempty"`
-	ReadThrough           int                `json:"read_through,omitempty"`
-	AppendRetryFor        int                `json:"append_retry_for,omitempty"`
-	DispatchQueue         []queueBrief       `json:"dispatch_queue,omitempty"`
-	DispatchAppendThrough int                `json:"dispatch_append_through,omitempty"`
-	DispatchBody          string             `json:"dispatch_body,omitempty"`
+	StopFailed            bool                 `json:"stop_failed,omitempty"`
+	StopRecheckAfter      *time.Time           `json:"stop_recheck_after,omitempty"`
+	Result                string               `json:"result"`
+	Follows               string               `json:"follows,omitempty"`
+	ResolvedBy            string               `json:"resolved_by"`
+	Status                string               `json:"state"`
+	Reason                string               `json:"reason,omitempty"`
+	Seq                   int64                `json:"seq"`
+	Revision              uint64               `json:"revision"`
+	CreatedAt             time.Time            `json:"created_at"`
+	DispatchedAt          *time.Time           `json:"dispatched_at,omitempty"`
+	StartedAt             *time.Time           `json:"started_at,omitempty"`
+	ExecutionStartedAt    *time.Time           `json:"execution_started_at,omitempty"`
+	RestartResumes        int                  `json:"restart_resumes,omitempty"`
+	RestartPending        bool                 `json:"restart_pending,omitempty"`
+	CheckRestart          bool                 `json:"check_restart,omitempty"`
+	FinishedAt            *time.Time           `json:"finished_at,omitempty"`
+	TurnID                string               `json:"turn_id,omitempty"`
+	Attempt               string               `json:"attempt,omitempty"`
+	Tail                  string               `json:"tail,omitempty"`
+	ReplyMessageID        string               `json:"reply_message_id,omitempty"`
+	WakeChain             string               `json:"wake_chain,omitempty"`
+	History               []queueEvent         `json:"history,omitempty"`
+	Steers                []queueSteerRecord   `json:"steers,omitempty"`
+	Batch                 string               `json:"batch,omitempty"`
+	TakeoverStopFailures  int                  `json:"takeover_stop_failures,omitempty"`
+	TakeoverStopAccepted  bool                 `json:"takeover_stop_accepted,omitempty"`
+	SupersededBy          string               `json:"superseded_by,omitempty"`
+	ReadThrough           int                  `json:"read_through,omitempty"`
+	AppendRetryFor        int                  `json:"append_retry_for,omitempty"`
+	DispatchQueue         []queueBrief         `json:"dispatch_queue,omitempty"`
+	DispatchAppendThrough int                  `json:"dispatch_append_through,omitempty"`
+	DispatchBody          string               `json:"dispatch_body,omitempty"`
+	CoalescedCompletions  []queueCompletionRef `json:"coalesced_completions,omitempty"`
+	CronCoveredThrough    string               `json:"cron_covered_through,omitempty"`
 }
 
 // Keep the M2 response key available to existing clients while both keys
@@ -171,6 +175,7 @@ type queueEnqueueRequest struct {
 	Source             *queueSource  `json:"source"`
 	WakeSourceOnFinish bool          `json:"wake_source_on_finish"`
 	Board              *queueBoard   `json:"board"`
+	BoardSnapshot      string        `json:"board_snapshot,omitempty"`
 	Visible            *queueVisible `json:"visible"`
 	Title              string        `json:"title"`
 	Line               string        `json:"line"`
@@ -365,10 +370,11 @@ var errQueueSessionNotFound = errors.New("session not found")
 
 func (c *queueCenter) checkEnqueueTarget(it *queueItem) (int, error) {
 	code, err := c.checkTarget(it.Executor)
-	if !errors.Is(err, errQueueSessionNotFound) || !strings.HasPrefix(it.IdempotencyKey, "bot:") || c.probeInboundTarget == nil {
+	if !errors.Is(err, errQueueSessionNotFound) || c.probeInboundTarget == nil ||
+		(!strings.HasPrefix(it.IdempotencyKey, "bot:") && cronQueuePrefix(it.IdempotencyKey) == "") {
 		return code, err
 	}
-	// The executor registers a bot's lane before enqueueing. Confirm against
+	// The executor registers the bot or cron lane before enqueueing. Confirm against
 	// its live session list if the center has not polled since registration.
 	found, probeErr := c.probeInboundTarget(it.Executor)
 	if probeErr != nil {
@@ -413,7 +419,7 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		Source: req.Source, WakeSourceOnFinish: req.WakeSourceOnFinish, Visible: req.Visible,
 		Title: req.Title, Line: req.Line, Batch: strings.TrimSpace(req.Batch), Due: req.Due, Owner: req.Owner, RegisteredBy: req.RegisteredBy,
 		SourceRef: req.SourceRef, WaitsOn: req.WaitsOn, Evidence: queueEvidence(nil, req.Evidence, ""),
-		Follows: req.Follows,
+		Follows: req.Follows, BoardSnapshot: req.BoardSnapshot,
 	}
 	it.applyBoard(req.Board)
 	if it.Batch == "" {
@@ -456,8 +462,19 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 	if dup, ok := c.duplicateLocked(req.IdempotencyKey, views); ok {
 		return dup, http.StatusOK, nil
 	}
-	if it.Executor != nil && len(c.laneOrderLocked(it.lane())) >= queueLaneLimit {
-		return queueEnqueueResponse{}, http.StatusTooManyRequests, errors.New("session queue is full")
+	if it.Executor != nil {
+		lane := c.laneOrderLocked(it.lane())
+		if prefix := cronQueuePrefix(it.IdempotencyKey); prefix != "" {
+			if reused, err := c.reuseCronLocked(it, lane, prefix); err != nil {
+				slog.Error("cron: queue deduplication not persisted", "error", err)
+				return queueEnqueueResponse{}, http.StatusServiceUnavailable, errors.New("queue state not persisted")
+			} else if reused != nil {
+				return c.enqueueResponseLocked(reused, views), http.StatusOK, nil
+			}
+		}
+		if len(lane) >= queueLaneLimit {
+			return queueEnqueueResponse{}, http.StatusTooManyRequests, errors.New("session queue is full")
+		}
 	}
 	c.prepareLocked(it)
 	if err := c.validateWaitsLocked(it.ID, it.WaitsOn); err != nil {
@@ -573,7 +590,8 @@ func (c *queueCenter) finishWakeLocked(it *queueItem, note, keySuffix string, fo
 		}
 		wakes = append(wakes, c.prepareWakeLocked(it, it.Source, suffix+keySuffix, nil))
 	}
-	return c.commitWakesLocked(note, []*queueItem{it}, wakes)
+	changes := c.finishCoalescedLocked(it, []*queueItem{it})
+	return c.commitWakesLocked(note, changes, wakes)
 }
 
 func queueCompletionPrompt(it *queueItem) string {
@@ -650,6 +668,7 @@ func (c *queueCenter) doneItem(it *queueItem, body queueTurnReport, evidencePref
 	}
 	next.Evidence = append(next.Evidence, evidencePrefix+next.Tail)
 	if w := strings.TrimSpace(body.Reason); w != "" {
+		next.CoalescedCompletions = nil
 		next.Evidence = append(next.Evidence, "警告："+w)
 	}
 	return next
@@ -671,6 +690,7 @@ func (c *queueCenter) markStartedLocked(it *queueItem, turnID string, started ti
 func (c *queueCenter) failedItem(it *queueItem, reason string) *queueItem {
 	next := it.clone()
 	next.Status, next.LastError, next.Reason = queueStatusQueued, reason, ""
+	next.CoalescedCompletions = nil
 	next.Executor, next.FinishedAt = nil, nil
 	next.CheckRestart, next.RestartPending = false, false
 	next.clearStall()
@@ -860,7 +880,8 @@ func (c *queueCenter) step(ctx context.Context) {
 }
 
 func (c *queueCenter) checkRunningLocked(it *queueItem, view queueView, now time.Time) bool {
-	if c.resumeAfterRestart && it.Kind == queueKindOrder && queueExecutionRestarted(it, view) {
+	resumable := c.resumeAfterRestart && (it.Kind == queueKindOrder || it.Kind == queueKindCompletion)
+	if resumable && queueExecutionRestarted(it, view) {
 		return c.resumeRestartLocked(it)
 	}
 	if it.StopRequestedAt != nil && !it.StopFailed {
@@ -885,7 +906,7 @@ func (c *queueCenter) checkRunningLocked(it *queueItem, view queueView, now time
 			reason = "lost-finish: executor unreachable"
 		}
 	}
-	if reason == "lost-finish: executor unreachable" && c.resumeAfterRestart && it.Kind == queueKindOrder {
+	if reason == "lost-finish: executor unreachable" && resumable {
 		next := c.failedItem(it, reason)
 		next.CheckRestart = true
 		return c.persistFailedItemLocked(next, reason)
@@ -917,14 +938,18 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 
 	req := queueTurnRequest{ItemID: snapshot.ID, Attempt: snapshot.Attempt, Project: snapshot.Project, SessionKey: snapshot.SessionKey,
 		NewSession: snapshot.NewSession, Prompt: snapshot.Prompt, Visible: snapshot.Visible != nil && snapshot.Visible.PostToChat,
-		StallAfter: c.stallAfter}
+		StallAfter: c.stallAfter, Mute: snapshot.Visible != nil && snapshot.Visible.Mute}
 	if snapshot.DispatchBody != "" {
 		req.DispatchPrompt = snapshot.DispatchBody
 	}
 	if snapshot.RestartPending {
-		req.Prompt = "从工作树和 run 现场续做。\n\n" + req.Prompt
+		prefix := "从工作树和 run 现场续做。\n\n"
+		if snapshot.Kind == queueKindCompletion {
+			prefix = "上次处理回执因服务重启中断，请核对现场后继续处理。\n\n"
+		}
+		req.Prompt = prefix + req.Prompt
 		if req.DispatchPrompt != "" {
-			req.DispatchPrompt = "从工作树和 run 现场续做。\n\n" + req.DispatchPrompt
+			req.DispatchPrompt = prefix + req.DispatchPrompt
 		}
 	}
 	report, status, err := c.startTurn(ctx, snapshot.Instance, req)
@@ -952,6 +977,7 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 	case status == http.StatusConflict || status == http.StatusLocked:
 		next, now := it.clone(), c.now()
 		next.Status, next.DispatchedAt = queueStatusQueued, nil
+		next.CoalescedCompletions = nil
 		next.note(now, queueStatusQueued, fmt.Sprintf("requeued: executor HTTP %d", status))
 		if err := c.commitLocked("executor busy or stopped", next); err != nil {
 			slog.Error("queue requeue not persisted", "item_id", it.ID, "error", err)
