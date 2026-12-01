@@ -822,8 +822,8 @@ func (c *queueCenter) step(ctx context.Context) {
 	busy := make(map[string]bool)
 	for _, it := range items {
 		if active := c.takeoverStopFromViewLocked(it, views[it.Instance]); active != nil {
-			if req, ok := c.claimTakeoverStopLocked(active); ok {
-				takeovers = append(takeovers, claimedStop{active.Instance, req})
+			if instance, req, ok := c.claimTakeoverStopLocked(ctx, active); ok {
+				takeovers = append(takeovers, claimedStop{instance, req})
 			}
 		}
 		if it.PreemptStopAttempt != "" && (c.inflight[it.ID] || c.takeoverStops[it.ID]) {
@@ -911,7 +911,7 @@ func (c *queueCenter) step(ctx context.Context) {
 		c.spawn(func() { c.requestAutoStop(ctx, it) })
 	}
 	for _, stop := range takeovers {
-		c.spawn(func() { c.stopSupersededTurn(ctx, stop.instance, stop.request) })
+		c.spawn(func() { c.runTakeoverStop(ctx, stop.instance, stop.request) })
 	}
 	for _, stop := range sessionStops {
 		c.spawn(func() { c.requestSessionStop(ctx, stop) })
@@ -996,11 +996,12 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 	c.mu.Lock()
 	it := c.items[snapshot.ID]
 	if it != nil && it.PreemptStopAttempt != "" && it.PreemptStopAttempt == snapshot.Attempt {
+		var instance string
 		var stop queueStopRequest
 		var claimed bool
 		if err == nil {
 			it = c.recordPreemptStopTurnLocked(it, report.TurnID)
-			stop, claimed = c.claimTakeoverStopLocked(it)
+			instance, stop, claimed = c.claimTakeoverStopLocked(ctx, it)
 		} else if status >= http.StatusBadRequest && status < http.StatusInternalServerError && it.PreemptStopTurnID == "" {
 			// Explicit rejection confirms there is no old turn to stop.
 			// Keep the attempt on an ambiguous transport or server error for fleet reconciliation.
@@ -1013,7 +1014,7 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 		delete(c.inflight, snapshot.ID)
 		c.mu.Unlock()
 		if claimed {
-			c.stopSupersededTurn(ctx, it.Instance, stop)
+			c.runTakeoverStop(ctx, instance, stop)
 		}
 		c.signal()
 		return
@@ -1021,11 +1022,11 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 	if it != nil && it.Status == queueStatusCancelled && it.SupersededBy != "" && it.Attempt == snapshot.Attempt && err == nil {
 		stop := it.clone()
 		stop.TurnID = report.TurnID
-		req, claimed := c.claimTakeoverStopLocked(stop)
+		instance, req, claimed := c.claimTakeoverStopLocked(ctx, stop)
 		delete(c.inflight, snapshot.ID)
 		c.mu.Unlock()
 		if claimed {
-			c.stopSupersededTurn(ctx, stop.Instance, req)
+			c.runTakeoverStop(ctx, instance, req)
 		}
 		return
 	}

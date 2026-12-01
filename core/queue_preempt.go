@@ -83,7 +83,7 @@ func (c *queueCenter) takeoverStopFromViewLocked(it *queueItem, view queueView) 
 		return nil
 	}
 	if it.Kind == queueKindCompletion {
-		if it.PreemptStopTurnID == "" && c.preemptLaneRunningLocked(it) {
+		if c.preemptLaneRunningLocked(it) {
 			return nil
 		}
 		it = c.recordPreemptStopTurnLocked(it, row.TurnID)

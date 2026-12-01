@@ -138,9 +138,9 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 	if it.Kind == queueKindCompletion && it.Status != queueStatusRunning {
 		c.mu.Unlock()
 		if it.Status == queueStatusQueued {
-			return queueAppendResponse{}, http.StatusConflict, errors.New("待办回执无需抢停，可随新令合并")
+			return queueAppendResponse{}, http.StatusConflict, errors.New("只能抢停进行中的回执，待办回执无需抢停，可随新令合并")
 		}
-		return queueAppendResponse{}, http.StatusConflict, errors.New("回执已结束，无法抢停")
+		return queueAppendResponse{}, http.StatusConflict, fmt.Errorf("只能抢停进行中的回执，当前状态为 %s，不可抢停", it.Status)
 	}
 	if it.Status != queueStatusQueued && it.Status != queueStatusRunning {
 		c.mu.Unlock()
@@ -166,15 +166,15 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 			c.mu.Unlock()
 			return queueAppendResponse{}, http.StatusNotFound, errors.New("takeover replacement order not found")
 		}
-		if replacement.lane() != it.lane() {
+		if replacement.Executor == nil || replacement.lane() != it.lane() {
 			c.mu.Unlock()
-			return queueAppendResponse{}, http.StatusConflict, errors.New("takeover replacement must belong to the same executor lane")
+			return queueAppendResponse{}, http.StatusConflict, errors.New("takeover replacement must be assigned to the same executor lane")
 		}
-		if it.Kind == queueKindCompletion && (replacement.Executor == nil || replacement.Status != queueStatusQueued) {
+		if it.Kind == queueKindCompletion && replacement.Status != queueStatusQueued {
 			c.mu.Unlock()
 			return queueAppendResponse{}, http.StatusConflict, errors.New("回执抢停的替代令必须已分配执行方且处于待办")
 		}
-		if replacement.Executor == nil || (replacement.Status != queueStatusQueued && replacement.Status != queueStatusRunning) {
+		if replacement.Status != queueStatusQueued && replacement.Status != queueStatusRunning {
 			c.mu.Unlock()
 			return queueAppendResponse{}, http.StatusConflict, errors.New("takeover replacement order must be assigned and queued or running")
 		}
@@ -196,10 +196,11 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 	} else {
 		err = c.commitLocked("order appended", next)
 	}
+	var instance string
 	var stop queueStopRequest
 	var claimed bool
 	if err == nil && req.Kind == queueAppendTakeover && it.Status == queueStatusRunning {
-		stop, claimed = c.claimTakeoverStopLocked(next)
+		instance, stop, claimed = c.claimTakeoverStopLocked(ctx, next)
 	}
 	c.mu.Unlock()
 	if err != nil {
@@ -209,7 +210,7 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 	result := queueAppendResponse{it.ID, rec}
 	if req.Kind == queueAppendTakeover {
 		if claimed {
-			c.stopSupersededTurn(ctx, next.Instance, stop)
+			c.runTakeoverStop(ctx, instance, stop)
 		}
 		c.signal()
 		return result, http.StatusOK, nil
@@ -323,26 +324,26 @@ func takeoverStopNeeded(it *queueItem) bool {
 }
 
 // claimTakeoverStopLocked reserves the RPC before dispatch can inspect the lane.
-func (c *queueCenter) claimTakeoverStopLocked(it *queueItem) (queueStopRequest, bool) {
+func (c *queueCenter) claimTakeoverStopLocked(ctx context.Context, it *queueItem) (string, queueStopRequest, bool) {
 	req := queueStopRequest{ItemID: it.ID, Attempt: it.Attempt, TurnID: it.TurnID, Takeover: true}
 	if it.Kind == queueKindCompletion {
 		req.Attempt, req.TurnID = it.PreemptStopAttempt, it.PreemptStopTurnID
 	}
 	current := c.items[it.ID]
-	if c.stopTurn == nil || req.Attempt == "" || req.TurnID == "" ||
+	if ctx.Err() != nil || c.stopTurn == nil || req.Attempt == "" || req.TurnID == "" ||
 		!matchesTakeoverStop(current, req) || c.takeoverStops[it.ID] ||
 		(current.Kind == queueKindCompletion && c.preemptLaneRunningLocked(current)) {
-		return queueStopRequest{}, false
+		return "", queueStopRequest{}, false
 	}
 	if c.takeoverStops == nil {
 		c.takeoverStops = make(map[string]bool)
 	}
 	c.takeoverStops[it.ID] = true
-	return req, true
+	return it.Instance, req, true
 }
 
-// stopSupersededTurn executes an already claimed stop without holding c.mu.
-func (c *queueCenter) stopSupersededTurn(ctx context.Context, instance string, req queueStopRequest) {
+// runTakeoverStop executes an already claimed stop without holding c.mu.
+func (c *queueCenter) runTakeoverStop(ctx context.Context, instance string, req queueStopRequest) {
 	defer func() {
 		c.mu.Lock()
 		delete(c.takeoverStops, req.ItemID)
