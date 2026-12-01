@@ -80,9 +80,17 @@ func (it *queueItem) dispatchLabel(kind string) string {
 	return label
 }
 
+func (record queueSteerRecord) isDispatchAppend() bool {
+	return record.Kind != queueAppendTakeover && record.State != queueSteerRejected
+}
+
+func (it *queueItem) hasActiveSteers() bool {
+	return slices.ContainsFunc(it.Steers, queueSteerRecord.isDispatchAppend)
+}
+
 func (it *queueItem) writeDispatchAppends(text *strings.Builder) {
 	for index, record := range it.Steers {
-		if record.Kind == queueAppendTakeover || record.State == queueSteerRejected {
+		if !record.isDispatchAppend() {
 			continue
 		}
 		if record.Number == 0 {

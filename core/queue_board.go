@@ -337,6 +337,12 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		}
 		changed = append(changed, "state")
 	}
+	keepsQueuedLane := it.Status == queueStatusQueued && next.Status == queueStatusQueued &&
+		it.Executor != nil && next.Executor != nil && it.lane() == next.lane()
+	if keepsQueuedLane && isHighQueuePriority(it.Priority) && !isHighQueuePriority(next.Priority) &&
+		len(c.laneOrderLocked(next.lane())) > queueLaneNormalLimit {
+		return nil, http.StatusTooManyRequests, errors.New("session queue is full")
+	}
 	if reason != "" || len(added) != 0 {
 		next.Evidence = queueEvidence(next.Evidence, added, reason)
 		changed = append(changed, "evidence")

@@ -330,17 +330,17 @@ func queueLaneAdmits(lane []*queueItem, priority string) bool {
 		return true
 	}
 	// Generated completion receipts can exceed the lane limit. Keep room for
-	// urgent work even then.
-	high := 0
+	// urgent work without allowing the receipts to raise the order cap.
+	orders, high := 0, 0
 	for _, pending := range lane {
+		if pending.Kind != queueKindCompletion {
+			orders++
+		}
 		if isHighQueuePriority(pending.Priority) {
 			high++
-			if high == queueLaneReservedHigh {
-				return false
-			}
 		}
 	}
-	return true
+	return orders < queueLaneLimit && high < queueLaneReservedHigh
 }
 
 func (c *queueCenter) laneOrderLocked(lane string) []*queueItem {

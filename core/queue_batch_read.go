@@ -28,7 +28,7 @@ func (it *queueItem) coalescibleNotification() bool {
 func (c *queueCenter) canAutoCoalesceLocked(it, pending *queueItem) bool {
 	return pending.ID != it.ID && c.queueItemDispatchableLocked(pending) &&
 		(pending.Kind == queueKindCompletion ||
-			(pending.coalescibleNotification() && pending.appendCount() == 0 && pending.PreemptedBy == ""))
+			(pending.coalescibleNotification() && !pending.hasActiveSteers() && pending.PreemptedBy == ""))
 }
 
 func (c *queueCenter) prepareCoalescedLocked(it *queueItem, lane []*queueItem, text *strings.Builder) map[string]bool {

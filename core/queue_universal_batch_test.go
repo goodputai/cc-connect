@@ -164,6 +164,56 @@ func TestQueueNotificationCoalesceValidationAndRevision(t *testing.T) {
 	}
 }
 
+func TestQueueNotificationLegacySteerStaysOutOfAutoCoalescing(t *testing.T) {
+	ctx := context.Background()
+	e := newQCEnv(t, t.TempDir())
+	notice := e.mustEnqueue("notice", func(r *queueEnqueueRequest) { r.Coalesce = true })
+	e.c.steerTurn = func(context.Context, string, queueSteerTurnRequest) (int, error) {
+		return http.StatusOK, nil
+	}
+	e.c.step(ctx)
+
+	const steerPrompt = "preserve legacy steer after retry"
+	raw, err := json.Marshal(queueSteerRequest{Key: "legacy", Prompt: steerPrompt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	e.c.register(mux)
+	resp := httptest.NewRecorder()
+	mux.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/v1/queue/items/"+notice+"/steer", bytes.NewReader(raw)))
+	if resp.Code != http.StatusOK {
+		t.Fatalf("legacy steer HTTP %d: %s", resp.Code, resp.Body.String())
+	}
+	if got := e.c.lookup(notice).Steers; len(got) != 1 || got[0].Number != 0 || got[0].State != queueSteerInjected {
+		t.Fatalf("legacy endpoint did not store an unnumbered steer: %+v", got)
+	}
+
+	e.finish(notice, queueReportFailed, "retry")
+	primary := e.mustEnqueue("priority order", func(r *queueEnqueueRequest) { r.Priority = "P1" })
+	executor, err := json.Marshal(&queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, code, err := e.c.patch(notice, queuePatchRequest{Executor: executor}); code != http.StatusOK || err != nil {
+		t.Fatalf("reassign notification HTTP %d: %v", code, err)
+	}
+	e.c.step(ctx)
+	active := e.c.lookup(primary)
+	if len(active.CoalescedCompletions) != 0 || len(active.DispatchQueue) != 1 ||
+		active.DispatchQueue[0].ID != notice || !strings.Contains(active.DispatchBody, steerPrompt) {
+		t.Fatalf("notification with an unnumbered steer should be offered explicitly: %q", active.DispatchBody)
+	}
+	e.finish(primary, queueReportDone, "processed primary only")
+	if e.status(notice) != queueStatusQueued {
+		t.Fatal("notification with an unnumbered steer was closed without a named outcome")
+	}
+	e.c.step(ctx)
+	if got := e.c.lookup(notice); got.Status != queueStatusRunning || !strings.Contains(got.DispatchBody, steerPrompt) {
+		t.Fatalf("notification did not dispatch with its legacy steer: %q, state=%s", got.DispatchBody, got.Status)
+	}
+}
+
 func TestQueuePreemptedCompletionReoffersCoalescedNotification(t *testing.T) {
 	e := newQCEnv(t, t.TempDir())
 	ctx := context.Background()
@@ -215,7 +265,10 @@ func TestQueueBatchOrderBodyBudgetsAndAppends(t *testing.T) {
 						queueSteerRequest: queueSteerRequest{Kind: queueAppendSupplement, Prompt: "rejected append"},
 						State:             queueSteerRejected,
 					})
-					if err := e.c.commitLocked("fixture rejected append", item); err != nil {
+					e.c.mu.Lock()
+					err := e.c.commitLocked("fixture rejected append", item)
+					e.c.mu.Unlock()
+					if err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -262,7 +315,10 @@ func TestQueueBatchReceiptRejectsIneligibleDoneAtomically(t *testing.T) {
 			if name == "retry held" {
 				item := e.c.lookup(last)
 				item.RetryHeld = true
-				if err := e.c.commitLocked("held test order", item); err != nil {
+				e.c.mu.Lock()
+				err := e.c.commitLocked("held test order", item)
+				e.c.mu.Unlock()
+				if err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -378,6 +434,48 @@ func TestQueueReservedHighPriorityPatchAdmission(t *testing.T) {
 		move(fmt.Sprintf("high %d", i), "P0", http.StatusOK)
 	}
 	move("overflow high", "P1", http.StatusTooManyRequests)
+}
+
+func TestQueueReservedHighPriorityRejectsSameLaneDowngrade(t *testing.T) {
+	e := newQCEnv(t, t.TempDir())
+	for i := range 16 {
+		e.mustEnqueue(fmt.Sprintf("ordinary %d", i))
+	}
+	var high string
+	for i := range 4 {
+		high = e.mustEnqueue(fmt.Sprintf("high %d", i), func(r *queueEnqueueRequest) { r.Priority = "P1" })
+	}
+
+	before := e.c.lookup(high)
+	priority := "P2"
+	if _, code, err := e.c.patch(high, queuePatchRequest{Priority: &priority}); code != http.StatusTooManyRequests ||
+		err == nil || err.Error() != "session queue is full" {
+		t.Fatalf("same-lane downgrade in full lane: HTTP %d %v, want 429", code, err)
+	}
+	if got := e.c.lookup(high); got.Priority != "P1" || got.Revision != before.Revision {
+		t.Fatalf("refused downgrade changed the queued order: priority %s, revision %d", got.Priority, got.Revision)
+	}
+}
+
+func TestQueueReservedHighPriorityRejectsOrderCapWithNoUrgentOrders(t *testing.T) {
+	e := newQCEnv(t, t.TempDir())
+	// Seed the order-only queue directly, as if it were restored from an
+	// earlier version that allowed ordinary orders to occupy every slot.
+	for i := range 20 {
+		item := &queueItem{IdempotencyKey: fmt.Sprintf("legacy %d", i), Kind: queueKindOrder, Priority: "P2", Prompt: "ordinary"}
+		item.assign(&queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey})
+		e.c.mu.Lock()
+		e.c.prepareLocked(item)
+		err := e.c.commitLocked("legacy order fixture", item)
+		e.c.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, code := e.enqueue("urgent after 20 orders", func(r *queueEnqueueRequest) { r.Priority = "P1" }); code != http.StatusTooManyRequests {
+		t.Fatalf("21st order in an order-only lane: HTTP %d, want 429", code)
+	}
 }
 
 func TestQueueBatchReceiptLimitIncludesHighSlots(t *testing.T) {
