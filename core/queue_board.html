@@ -232,8 +232,8 @@ function renderDashboard(items, ranked, params) {
   if (laneKey !== nextLaneKey) {
     byID("lanes").replaceChildren(...states.map(state => {
       const column = shown.filter(item => item.state === state).sort((a, b) =>
-        Number(Boolean(b.preempt_next)) - Number(Boolean(a.preempt_next)) ||
-        a.priority.localeCompare(b.priority) || a.seq - b.seq);
+        a.priority.localeCompare(b.priority) ||
+        Number(Boolean(b.preempt_next)) - Number(Boolean(a.preempt_next)) || a.seq - b.seq);
       return el("section", {className: "lane"},
         el("h2", {}, state, el("span", {className: "count"}, String(column.length))),
         el("div", {className: "cards"}, ...(column.length ? column.map(card) : [el("p", {className: "empty"}, "暂无条目")])));

@@ -20,6 +20,9 @@ func (it *queueItem) clearCompletionPreempt() {
 	if it.PreemptedBy == "" {
 		return
 	}
+	if it.LastError == takeoverStopLimitError {
+		it.LastError = ""
+	}
 	it.PreemptedBy, it.PreemptStopAttempt, it.PreemptStopTurnID = "", "", ""
 	it.TakeoverStopAccepted, it.TakeoverStopFailures = false, 0
 }

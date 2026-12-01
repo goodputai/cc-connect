@@ -487,7 +487,8 @@ func (c *queueCenter) list(q map[string][]string) ([]*queueItem, error) {
 			result = append(result, f.listItem(it))
 		}
 	}
-	// Preserve cursor pagination by seq. The board applies the dispatch key when rendering.
+	// Keep seq pagination stable. The board shows declared priority first
+	// across lanes and uses preemption as a tie-breaker.
 	sort.Slice(result, func(i, j int) bool { return result[i].Seq < result[j].Seq })
 	result = result[:min(len(result), f.limit)]
 	for _, it := range result {

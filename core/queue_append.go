@@ -137,7 +137,10 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 	}
 	if it.Kind == queueKindCompletion && it.Status != queueStatusRunning {
 		c.mu.Unlock()
-		return queueAppendResponse{}, http.StatusConflict, errors.New("只能抢停进行中的回执，待办回执无需抢停，可随新令合并")
+		if it.Status == queueStatusQueued {
+			return queueAppendResponse{}, http.StatusConflict, errors.New("待办回执无需抢停，可随新令合并")
+		}
+		return queueAppendResponse{}, http.StatusConflict, errors.New("回执已结束，无法抢停")
 	}
 	if it.Status != queueStatusQueued && it.Status != queueStatusRunning {
 		c.mu.Unlock()
@@ -167,9 +170,13 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 			c.mu.Unlock()
 			return queueAppendResponse{}, http.StatusConflict, errors.New("takeover replacement must belong to the same executor lane")
 		}
-		if replacement.Status != queueStatusQueued && replacement.Status != queueStatusRunning {
+		if it.Kind == queueKindCompletion && (replacement.Executor == nil || replacement.Status != queueStatusQueued) {
 			c.mu.Unlock()
-			return queueAppendResponse{}, http.StatusConflict, errors.New("takeover replacement order must be queued or running")
+			return queueAppendResponse{}, http.StatusConflict, errors.New("回执抢停的替代令必须已分配执行方且处于待办")
+		}
+		if replacement.Executor == nil || (replacement.Status != queueStatusQueued && replacement.Status != queueStatusRunning) {
+			c.mu.Unlock()
+			return queueAppendResponse{}, http.StatusConflict, errors.New("takeover replacement order must be assigned and queued or running")
 		}
 		if it.Kind == queueKindCompletion {
 			c.requeuePreemptedCompletion(next, req.SupersededBy, req.Prompt)
@@ -189,6 +196,11 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 	} else {
 		err = c.commitLocked("order appended", next)
 	}
+	var stop queueStopRequest
+	var claimed bool
+	if err == nil && req.Kind == queueAppendTakeover && it.Status == queueStatusRunning {
+		stop, claimed = c.claimTakeoverStopLocked(next)
+	}
 	c.mu.Unlock()
 	if err != nil {
 		return queueAppendResponse{}, http.StatusServiceUnavailable, err
@@ -196,8 +208,8 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 
 	result := queueAppendResponse{it.ID, rec}
 	if req.Kind == queueAppendTakeover {
-		if it.Status == queueStatusRunning && it.TurnID != "" {
-			c.stopSupersededTurn(ctx, next)
+		if claimed {
+			c.stopSupersededTurn(ctx, next.Instance, stop)
 		}
 		c.signal()
 		return result, http.StatusOK, nil
@@ -298,6 +310,7 @@ func (c *queueCenter) markSuperseded(item *queueItem, by, reason string) {
 }
 
 const takeoverStopRetryLimit = 3
+const takeoverStopLimitError = "接手停止未获执行端确认，已达重试上限，请人工核对原回合"
 
 func takeoverStopNeeded(it *queueItem) bool {
 	if it == nil || it.TakeoverStopAccepted || it.TakeoverStopFailures >= takeoverStopRetryLimit {
@@ -309,35 +322,44 @@ func takeoverStopNeeded(it *queueItem) bool {
 	return it.Status == queueStatusCancelled && it.SupersededBy != "" && it.Attempt != ""
 }
 
-func (c *queueCenter) stopSupersededTurn(ctx context.Context, it *queueItem) {
+// claimTakeoverStopLocked reserves the RPC before dispatch can inspect the lane.
+func (c *queueCenter) claimTakeoverStopLocked(it *queueItem) (queueStopRequest, bool) {
 	req := queueStopRequest{ItemID: it.ID, Attempt: it.Attempt, TurnID: it.TurnID, Takeover: true}
 	if it.Kind == queueKindCompletion {
 		req.Attempt, req.TurnID = it.PreemptStopAttempt, it.PreemptStopTurnID
 	}
-	if c.stopTurn == nil || req.Attempt == "" || req.TurnID == "" || ctx.Err() != nil {
-		return
-	}
-	c.mu.Lock()
 	current := c.items[it.ID]
-	if !matchesTakeoverStop(current, req) || c.takeoverStops[it.ID] ||
+	if c.stopTurn == nil || req.Attempt == "" || req.TurnID == "" ||
+		!matchesTakeoverStop(current, req) || c.takeoverStops[it.ID] ||
 		(current.Kind == queueKindCompletion && c.preemptLaneRunningLocked(current)) {
-		c.mu.Unlock()
-		return
+		return queueStopRequest{}, false
 	}
 	if c.takeoverStops == nil {
 		c.takeoverStops = make(map[string]bool)
 	}
 	c.takeoverStops[it.ID] = true
-	c.mu.Unlock()
+	return req, true
+}
+
+// stopSupersededTurn executes an already claimed stop without holding c.mu.
+func (c *queueCenter) stopSupersededTurn(ctx context.Context, instance string, req queueStopRequest) {
+	defer func() {
+		c.mu.Lock()
+		delete(c.takeoverStops, req.ItemID)
+		c.mu.Unlock()
+		c.signal()
+	}()
+	if ctx.Err() != nil {
+		return
+	}
 
 	stopCtx, cancel := context.WithTimeout(ctx, queueHTTPTimeout)
-	err := c.stopTurn(stopCtx, it.Instance, req)
+	err := c.stopTurn(stopCtx, instance, req)
 	cancel()
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.takeoverStops, it.ID)
-	current = c.items[it.ID]
+	current := c.items[req.ItemID]
 	if !matchesTakeoverStop(current, req) || (err != nil && ctx.Err() != nil) {
 		return
 	}
@@ -351,7 +373,7 @@ func (c *queueCenter) stopSupersededTurn(ctx context.Context, it *queueItem) {
 		next.TakeoverStopFailures++
 		note = fmt.Sprintf("takeover stop failed (%d/%d): %v", next.TakeoverStopFailures, takeoverStopRetryLimit, err)
 		if next.TakeoverStopFailures == takeoverStopRetryLimit {
-			next.LastError = "接手停止未获执行端确认，已达重试上限，请人工核对原回合"
+			next.LastError = takeoverStopLimitError
 			note += ", retry limit reached"
 			if next.Kind == queueKindOrder {
 				wakes = append(wakes, c.prepareWakeLocked(next, next.Source, ":takeover-stop-failed:"+req.Attempt, nil))
@@ -360,11 +382,11 @@ func (c *queueCenter) stopSupersededTurn(ctx context.Context, it *queueItem) {
 	}
 	next.note(c.now(), next.Status, note)
 	if storeErr := c.commitWakesLocked(note, []*queueItem{next}, wakes); storeErr != nil {
-		slog.Warn("queue takeover stop outcome not persisted", "item_id", it.ID, "error", storeErr)
+		slog.Warn("queue takeover stop outcome not persisted", "item_id", req.ItemID, "error", storeErr)
 		return
 	}
 	if next.TakeoverStopFailures == takeoverStopRetryLimit {
-		slog.Warn("queue takeover stop retry limit reached", "item_id", it.ID, "turn_id", req.TurnID, "error", err)
+		slog.Warn("queue takeover stop retry limit reached", "item_id", req.ItemID, "turn_id", req.TurnID, "error", err)
 	}
 }
 
