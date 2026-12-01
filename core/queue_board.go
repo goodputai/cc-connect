@@ -302,6 +302,9 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 			return conflict("only pending items can be reassigned")
 		}
 		next.assign(executor)
+		if executor == nil || next.lane() != it.lane() {
+			next.clearCompletionPreempt()
+		}
 		next.RetryHeld, next.CheckRestart, next.RestartPending = false, false, false
 		if executor != nil {
 			if strings.TrimSpace(next.Prompt) == "" {
@@ -316,6 +319,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	}
 	if req.State != "" && req.State != next.Status {
 		next.Status = req.State
+		next.clearCompletionPreempt()
 		next.CoalescedCompletions = nil
 		next.CheckRestart, next.RestartPending = false, false
 		switch next.Status {
@@ -474,13 +478,22 @@ func (c *queueCenter) list(q map[string][]string) ([]*queueItem, error) {
 	defer c.mu.Unlock()
 	now := c.now()
 	result := make([]*queueItem, 0)
+	preemptNext := make(map[string]bool)
 	for _, it := range c.items {
+		if id := c.preemptReplacementLocked(it); id != "" {
+			preemptNext[id] = true
+		}
 		if f.matches(it, now) {
 			result = append(result, f.listItem(it))
 		}
 	}
+	// Preserve cursor pagination by seq. The board applies the dispatch key when rendering.
 	sort.Slice(result, func(i, j int) bool { return result[i].Seq < result[j].Seq })
-	return result[:min(len(result), f.limit)], nil
+	result = result[:min(len(result), f.limit)]
+	for _, it := range result {
+		it.PreemptNext = preemptNext[it.ID]
+	}
+	return result, nil
 }
 
 type queueBottleneck struct {

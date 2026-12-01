@@ -1,0 +1,423 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func completionTakeover(replacement string) queueAppendMatch {
+	return queueAppendMatch{queueSteerRequest: queueSteerRequest{
+		Key: "takeover", Kind: queueAppendTakeover, SupersededBy: replacement,
+		Source: w6Source(), Prompt: "run the new order",
+	}}
+}
+
+func preemptCompletion(t *testing.T, e *qcEnv, id, replacement string) queueAppendResponse {
+	t.Helper()
+	res, status, err := e.c.appendOrder(context.Background(), id, completionTakeover(replacement))
+	if status != http.StatusOK || err != nil {
+		t.Fatalf("takeover HTTP %d: %v", status, err)
+	}
+	return res
+}
+
+func TestQueueCompletionPreemptCoalescesIntoSamePriorityOrder(t *testing.T) {
+	e := newQCEnv(t, t.TempDir())
+	ctx := context.Background()
+	head := addBatchReadCompletion(t, e, "first", "first receipt")
+	peer := addBatchReadCompletion(t, e, "second", "second receipt")
+	last := addBatchReadCompletion(t, e, "third", "third receipt")
+	e.c.step(ctx)
+	old := e.c.lookup(head)
+	if old.Priority != "P2" || len(old.CoalescedCompletions) != 2 || old.TurnID == "" {
+		t.Fatalf("expected P2 completion with two companions, got %+v", old)
+	}
+	order := e.mustEnqueue("replace", func(req *queueEnqueueRequest) {
+		req.Priority = "P2"
+		req.Board = &queueBoard{Name: "A"}
+	})
+	var stops []queueStopRequest
+	e.c.stopTurn = func(_ context.Context, _ string, req queueStopRequest) error {
+		stops = append(stops, req)
+		return nil
+	}
+	mux := http.NewServeMux()
+	e.c.register(mux)
+	raw, err := json.Marshal(completionTakeover(order).queueSteerRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/queue/items/"+head+"/append", bytes.NewReader(raw))
+	mux.ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("takeover HTTP %d: %s", resp.Code, resp.Body.String())
+	}
+	wantStop := queueStopRequest{ItemID: head, Attempt: old.Attempt, TurnID: old.TurnID, Takeover: true}
+	if !slices.Equal(stops, []queueStopRequest{wantStop}) {
+		t.Fatalf("wrong takeover stop: %+v", stops)
+	}
+	requeued := e.c.lookup(head)
+	if requeued.Status != queueStatusQueued || requeued.PreemptedBy != order ||
+		requeued.Attempt != "" || requeued.TurnID != "" || requeued.DispatchedAt != nil ||
+		requeued.StartedAt != nil || requeued.ExecutionStartedAt != nil || requeued.DispatchBody != "" ||
+		len(requeued.CoalescedCompletions) != 0 || len(requeued.Steers) != 1 ||
+		!requeued.TakeoverStopAccepted || requeued.PreemptStopAttempt != "" || requeued.PreemptStopTurnID != "" {
+		t.Fatalf("old receipt not cleanly requeued: %+v", requeued)
+	}
+	if e.status(peer) != queueStatusQueued || e.status(last) != queueStatusQueued {
+		t.Fatal("the old round settled its companions")
+	}
+	for _, result := range []string{queueReportFailed, queueReportDone} {
+		code, err := e.c.report(head, "finished", queueTurnReport{
+			Status: result, Attempt: old.Attempt, TurnID: old.TurnID, Tail: "late result",
+		})
+		if code != http.StatusOK || err != nil || e.c.lookup(head).Revision != requeued.Revision {
+			t.Fatalf("old %s report modified the requeued receipt: HTTP %d %v", result, code, err)
+		}
+	}
+	board, err := e.c.list(map[string][]string{"board": {"A"}})
+	if err != nil || len(board) != 1 || board[0].ID != order || !board[0].PreemptNext {
+		t.Fatalf("board did not expose replacement rank: %v %v", board, err)
+	}
+
+	e.c.mu.Lock()
+	position := e.c.positionLocked(e.c.items[order])
+	dispatchable := e.c.queueItemDispatchableLocked(e.c.items[head])
+	e.c.mu.Unlock()
+	e.idle(qcProject, qcKey)
+	e.c.step(ctx)
+	if !slices.Equal(e.sentIDs(), []string{head, order}) || position != 1 || !dispatchable {
+		t.Fatalf("same-P2 dispatch = %v; want old receipt %s then replacement %s (position=%d receipt-eligible=%v)",
+			e.sentIDs(), head, order, position, dispatchable)
+	}
+	dispatch := e.c.lookup(order)
+	for _, id := range []string{head, peer, last} {
+		if !strings.Contains(dispatch.DispatchBody, "回执 "+id+"\n") {
+			t.Fatalf("replacement missing %s: %q", id, dispatch.DispatchBody)
+		}
+	}
+	e.finish(order, queueReportDone, "processed the new order and all receipts")
+	for _, id := range []string{head, peer, last} {
+		item := e.c.lookup(id)
+		if item.Status != queueStatusDone || item.Result != queueResultDelivered || item.PreemptedBy != "" ||
+			item.History[len(item.History)-1].Note != "coalesced with "+order {
+			t.Fatalf("receipt %s not atomically delivered: %+v", id, item)
+		}
+	}
+	wal, err := os.ReadFile(e.c.eventsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := strings.Split(strings.TrimSpace(string(wal)), "\n")
+	var finish queueStoreEvent
+	if err := json.Unmarshal([]byte(records[len(records)-1]), &finish); err != nil || len(finish.Changes) != 4 {
+		t.Fatalf("expected one transaction for order and three receipts: %+v, %v", finish.Changes, err)
+	}
+	e.c.step(ctx)
+	if len(e.sentIDs()) != 2 {
+		t.Fatalf("receipt prompted a redundant turn: %v", e.sentIDs())
+	}
+}
+
+func TestQueueCompletionPreemptDoesNotStarve(t *testing.T) {
+	for _, scenario := range []string{"replacement failed", "replacement cancelled", "count cap", "byte cap"} {
+		t.Run(scenario, func(t *testing.T) {
+			e := newQCEnv(t, t.TempDir())
+			ctx := context.Background()
+			prompt := "old receipt"
+			if scenario == "byte cap" {
+				prompt = strings.Repeat("r", queueCoalesceBytes)
+			}
+			head := addBatchReadCompletion(t, e, "old", prompt)
+			e.c.step(ctx)
+			old := e.c.lookup(head)
+			order := e.mustEnqueue("replacement")
+			preemptCompletion(t, e, head, order)
+			if scenario == "count cap" {
+				for i := range queueCoalesceLimit {
+					id := addBatchReadCompletion(t, e, string(rune('a'+i)), "other receipt")
+					priority := "P1"
+					if _, _, err := e.c.patch(id, queuePatchRequest{Priority: &priority}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			e.idle(qcProject, qcKey)
+			switch scenario {
+			case "replacement cancelled":
+				if _, _, err := e.c.patch(order, queuePatchRequest{State: queueStatusCancelled, Reason: "no longer needed"}); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				e.c.step(ctx)
+				if e.status(order) != queueStatusRunning {
+					t.Fatalf("replacement did not dispatch first: %v", e.sentIDs())
+				}
+				status := queueReportDone
+				if scenario == "replacement failed" {
+					status = queueReportFailed
+				}
+				e.finish(order, status, "new turn ended")
+			}
+			if e.status(head) != queueStatusQueued {
+				t.Fatal("omitted receipt must stay queued")
+			}
+			e.c.step(ctx)
+			item := e.c.lookup(head)
+			if item.Status != queueStatusRunning || item.PreemptedBy != "" || item.Attempt == old.Attempt {
+				t.Fatalf("receipt did not resume regular scheduling: %+v", item)
+			}
+			// Even when its ID is running again, the old attempt cannot finish it.
+			_, err := e.c.report(head, "finished", queueTurnReport{Status: queueReportDone, Attempt: old.Attempt, TurnID: old.TurnID, Tail: "old result"})
+			if err != nil || e.c.lookup(head).Revision != item.Revision {
+				t.Fatalf("late report affected fresh attempt: %v", err)
+			}
+		})
+	}
+}
+
+func TestQueueCompletionPreemptRetriesOldStopAfterWALReplay(t *testing.T) {
+	for _, limited := range []bool{false, true} {
+		name := "succeeds"
+		if limited {
+			name = "bounded"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			e := newQCEnv(t, dir)
+			ctx := context.Background()
+			head := addBatchReadCompletion(t, e, "old", "receipt")
+			e.c.step(ctx)
+			old := e.c.lookup(head)
+			order := e.mustEnqueue("replacement")
+			var calls []queueStopRequest
+			stop := func(_ context.Context, _ string, req queueStopRequest) error {
+				calls = append(calls, req)
+				if len(calls) == 1 || limited {
+					return errQueueTurnChanged
+				}
+				return nil
+			}
+			e.c.stopTurn = stop
+			preemptCompletion(t, e, head, order)
+			if err := os.Remove(e.c.itemPath(head)); err != nil {
+				t.Fatal(err)
+			}
+			after := newQCEnv(t, dir)
+			queued := after.c.lookup(head)
+			if queued.Status != queueStatusQueued || queued.PreemptedBy != order ||
+				queued.PreemptStopAttempt != old.Attempt || queued.PreemptStopTurnID != old.TurnID ||
+				queued.TakeoverStopFailures != 1 || queued.TakeoverStopAccepted {
+				t.Fatalf("WAL lost takeover state: %+v", queued)
+			}
+			after.c.stopTurn = stop
+			lane := qcProject + "\x00" + qcKey
+			row := queueSession{Project: qcProject, SessionKey: qcKey, State: "busy", ItemID: head, TurnID: "other-turn"}
+			after.rows[lane] = row
+			after.c.step(ctx)
+			if len(calls) != 1 {
+				t.Fatal("retry was sent to a different turn")
+			}
+			row.TurnID = old.TurnID
+			after.rows[lane] = row
+			for range 6 {
+				after.c.step(ctx)
+			}
+			wantCalls := 2
+			if limited {
+				wantCalls = takeoverStopRetryLimit
+			}
+			wantStop := queueStopRequest{ItemID: head, Attempt: old.Attempt, TurnID: old.TurnID, Takeover: true}
+			if len(calls) != wantCalls {
+				t.Fatalf("stop attempts = %d, want %d", len(calls), wantCalls)
+			}
+			for _, got := range calls {
+				if got != wantStop {
+					t.Fatalf("retried the wrong attempt: %+v", got)
+				}
+			}
+			item := after.c.lookup(head)
+			if item.Status != queueStatusQueued || len(after.c.items) != 2 || item.TakeoverStopAccepted == limited {
+				t.Fatalf("unexpected outcome or wake: %+v", item)
+			}
+			if limited {
+				if item.TakeoverStopFailures != takeoverStopRetryLimit || !strings.Contains(item.History[len(item.History)-1].Note, "retry limit reached") {
+					t.Fatalf("retry exhaustion was not persisted: %+v", item)
+				}
+			} else if item.PreemptStopAttempt != "" || item.PreemptStopTurnID != "" {
+				t.Fatalf("acknowledgement left the old stop pending: %+v", item)
+			}
+			replayed := newQCEnv(t, dir)
+			replayed.rows[lane] = row
+			replayed.c.stopTurn = stop
+			replayed.c.step(ctx)
+			if len(calls) != wantCalls {
+				t.Fatal("restart resumed a stop that was already accepted or exhausted")
+			}
+		})
+	}
+}
+
+func TestQueueCompletionPreemptAdmissionAndIdempotency(t *testing.T) {
+	e := newQCEnv(t, t.TempDir())
+	ctx := context.Background()
+	head := addBatchReadCompletion(t, e, "running", "running receipt")
+	pending := addBatchReadCompletion(t, e, "pending", "pending receipt")
+	done := addBatchReadCompletion(t, e, "done", "done receipt")
+	if _, _, err := e.c.patch(done, queuePatchRequest{State: queueStatusDone, Reason: "handled"}); err != nil {
+		t.Fatal(err)
+	}
+	e.c.step(ctx)
+	order := e.mustEnqueue("replacement")
+	ended := e.mustEnqueue("ended")
+	if _, _, err := e.c.patch(ended, queuePatchRequest{State: queueStatusCancelled, Reason: "ended"}); err != nil {
+		t.Fatal(err)
+	}
+	e.idle(qcProject, "other:session")
+	other := e.mustEnqueue("other lane", func(req *queueEnqueueRequest) { req.SessionKey = "other:session" })
+	check := func(id string, req queueAppendMatch, want int) {
+		t.Helper()
+		if _, got, err := e.c.appendOrder(ctx, id, req); got != want || err == nil {
+			t.Fatalf("%s %s: HTTP %d %v, want %d error", id, req.Kind, got, err, want)
+		}
+	}
+	m := completionTakeover(order)
+	plain := m
+	plain.SupersededBy, plain.Kind = "", queueAppendSupplement
+	check(head, plain, http.StatusNotFound)
+	plain.Kind, plain.Replaces = queueAppendReplace, []string{"original"}
+	check(head, plain, http.StatusNotFound)
+	check(pending, m, http.StatusConflict)
+	check(done, m, http.StatusConflict)
+	check(head, completionTakeover(pending), http.StatusNotFound)
+	check(head, completionTakeover(other), http.StatusConflict)
+	check(head, completionTakeover(ended), http.StatusConflict)
+	m.Executor = *e.c.lookup(head).Executor
+	m.Line, m.Batch = "no order", "disallow match"
+	check("", m, http.StatusNotFound)
+	e.c.disableAppend = true
+	check(head, m, http.StatusConflict)
+	e.c.disableAppend, e.c.disableTakeover = false, true
+	check(head, m, http.StatusConflict)
+	e.c.disableTakeover = false
+	first := preemptCompletion(t, e, head, order)
+	rev := e.c.lookup(head).Revision
+	second := preemptCompletion(t, e, head, order)
+	if first.Number != second.Number || first.Attempt != second.Attempt || e.c.lookup(head).Revision != rev {
+		t.Fatalf("repeated request changed the record: %+v %+v", first, second)
+	}
+	m.Prompt = "different payload"
+	check(head, m, http.StatusConflict)
+}
+
+func TestQueueCompletionPreemptWinsAgainstInFlightDispatch(t *testing.T) {
+	e := newQCEnv(t, t.TempDir())
+	ctx := context.Background()
+	head := addBatchReadCompletion(t, e, "in-flight", "old receipt")
+	order := e.mustEnqueue("replacement")
+	started, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	original := e.c.startTurn
+	e.c.startTurn = func(ctx context.Context, instance string, req queueTurnRequest) (queueTurnReport, int, error) {
+		if req.ItemID == head {
+			close(started)
+			<-release
+		}
+		return original(ctx, instance, req)
+	}
+	var stopped queueStopRequest
+	e.c.stopTurn = func(_ context.Context, _ string, req queueStopRequest) error { stopped = req; return nil }
+	go func() {
+		defer close(finished)
+		e.c.step(ctx)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		<-finished
+	})
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("start RPC not observed")
+	}
+	prior := e.c.lookup(head)
+	preemptCompletion(t, e, head, order)
+	e.c.step(ctx) // The fleet still appears idle during the old start RPC.
+	if len(e.sentIDs()) != 0 {
+		t.Fatalf("replacement dispatched before the old start resolved: %v", e.sentIDs())
+	}
+	close(release)
+	<-finished
+	if stopped.ItemID != head || stopped.Attempt != prior.Attempt || stopped.TurnID == "" || !stopped.Takeover {
+		t.Fatalf("in-flight turn was not stopped after its acknowledgement: %+v", stopped)
+	}
+	if !e.c.lookup(head).TakeoverStopAccepted {
+		t.Fatal("in-flight stop acknowledgement was not persisted")
+	}
+}
+
+func TestQueueCompletionPreemptOrdersInterleavedReplacements(t *testing.T) {
+	e := newQCEnv(t, t.TempDir())
+	a := addBatchReadCompletion(t, e, "a", "receipt A")
+	oa := e.mustEnqueue("order A")
+	b := addBatchReadCompletion(t, e, "b", "receipt B")
+	higher := e.mustEnqueue("other", func(req *queueEnqueueRequest) { req.Priority = "P1" })
+	ob := e.mustEnqueue("order B")
+	e.c.mu.Lock()
+	for _, pair := range [][2]string{{a, oa}, {b, ob}} {
+		item := e.c.items[pair[0]].clone()
+		item.PreemptedBy = pair[1]
+		if err := e.c.commitLocked("fixture displaced receipt", item); err != nil {
+			e.c.mu.Unlock()
+			t.Fatal(err)
+		}
+	}
+	var ids []string
+	for _, item := range e.c.laneOrderLocked(e.c.items[a].lane()) {
+		ids = append(ids, item.ID)
+	}
+	e.c.mu.Unlock()
+	if !slices.Equal(ids, []string{oa, ob, higher, a, b}) {
+		t.Fatalf("interleaved replacement order = %v, want %v", ids, []string{oa, ob, higher, a, b})
+	}
+}
+
+func TestQueueCompletionPreemptLateStopCannotInvalidateOfferedReceipt(t *testing.T) {
+	e := newQCEnv(t, t.TempDir())
+	ctx := context.Background()
+	head := addBatchReadCompletion(t, e, "stop pending", "receipt")
+	e.c.step(ctx)
+	order := e.mustEnqueue("replacement")
+	preemptCompletion(t, e, head, order) // The stop transport is temporarily unavailable.
+	pending := e.c.lookup(head)
+	e.idle(qcProject, qcKey)
+	e.c.step(ctx)
+	if e.status(order) != queueStatusRunning || len(e.c.lookup(order).CoalescedCompletions) != 1 {
+		t.Fatal("the replacement should offer the requeued receipt")
+	}
+	calls := 0
+	e.c.stopTurn = func(context.Context, string, queueStopRequest) error {
+		calls++
+		return nil
+	}
+	e.c.stopSupersededTurn(ctx, pending)
+	if calls != 0 || e.c.lookup(head).Revision != pending.Revision {
+		t.Fatal("old stop modified a receipt already offered by a running turn")
+	}
+	e.finish(order, queueReportDone, "receipt was read")
+	if e.status(head) != queueStatusDone {
+		t.Fatal("offered receipt did not settle with the replacement")
+	}
+}

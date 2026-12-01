@@ -118,6 +118,10 @@ type queueItem struct {
 	TakeoverStopFailures  int                  `json:"takeover_stop_failures,omitempty"`
 	TakeoverStopAccepted  bool                 `json:"takeover_stop_accepted,omitempty"`
 	SupersededBy          string               `json:"superseded_by,omitempty"`
+	PreemptedBy           string               `json:"preempted_by,omitempty"`
+	PreemptStopAttempt    string               `json:"preempt_stop_attempt,omitempty"`
+	PreemptStopTurnID     string               `json:"preempt_stop_turn_id,omitempty"`
+	PreemptNext           bool                 `json:"preempt_next,omitempty"` // computed for board list responses
 	ReadThrough           int                  `json:"read_through,omitempty"`
 	AppendRetryFor        int                  `json:"append_retry_for,omitempty"`
 	DispatchQueue         []queueBrief         `json:"dispatch_queue,omitempty"`
@@ -312,12 +316,20 @@ func (c *queueCenter) lookup(id string) *queueItem {
 
 func (c *queueCenter) laneOrderLocked(lane string) []*queueItem {
 	var queued []*queueItem
+	preemptNext := make(map[string]bool)
 	for _, it := range c.items {
 		if it.Status == queueStatusQueued && it.Executor != nil && it.lane() == lane {
 			queued = append(queued, it)
+			if id := c.preemptReplacementLocked(it); id != "" {
+				preemptNext[id] = true
+			}
 		}
 	}
+	// Per-item keys form a strict ordering even with several replacements.
 	sort.Slice(queued, func(i, j int) bool {
+		if a, b := preemptNext[queued[i].ID], preemptNext[queued[j].ID]; a != b {
+			return a
+		}
 		if a, b := queued[i].Priority, queued[j].Priority; a != b {
 			return a < b
 		}
@@ -785,12 +797,12 @@ func (c *queueCenter) step(ctx context.Context) {
 	sessionStops := c.sessionStallsLocked(items, views, now)
 	busy := make(map[string]bool)
 	for _, it := range items {
-		if takeoverStopNeeded(it) && views[it.Instance].Reachable {
-			if row, ok := views[it.Instance].session(it.Project, it.SessionKey); ok && row.ItemID == it.ID && row.TurnID != "" {
-				active := it.clone()
-				active.TurnID = row.TurnID
-				takeovers = append(takeovers, active)
-			}
+		if active := c.takeoverStopFromViewLocked(it, views[it.Instance]); active != nil {
+			takeovers = append(takeovers, active)
+		}
+		if it.PreemptStopAttempt != "" && (c.inflight[it.ID] || c.takeoverStops[it.ID]) {
+			// Do not dispatch while the old start or stop RPC can still update this receipt.
+			busy[it.lane()] = true
 		}
 		if it.CheckRestart {
 			c.checkRestartAfterDisconnectLocked(it, views[it.Instance])
@@ -844,6 +856,7 @@ func (c *queueCenter) step(ctx context.Context) {
 				continue
 			}
 			next := head.clone()
+			next.clearCompletionPreempt()
 			next.Status, next.DispatchedAt, next.WaitsSince = queueStatusRunning, &now, nil
 			next.StartedAt, next.ExecutionStartedAt, next.TurnID = nil, nil, ""
 			next.Attempt = rand.Text()
@@ -956,6 +969,14 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 
 	c.mu.Lock()
 	it := c.items[snapshot.ID]
+	if err == nil && it != nil && it.PreemptStopAttempt != "" && it.PreemptStopAttempt == snapshot.Attempt {
+		stop := c.recordPreemptStopTurnLocked(it, report.TurnID)
+		delete(c.inflight, snapshot.ID)
+		c.mu.Unlock()
+		c.stopSupersededTurn(ctx, stop)
+		c.signal()
+		return
+	}
 	if it != nil && it.Status == queueStatusCancelled && it.SupersededBy != "" && it.Attempt == snapshot.Attempt && err == nil {
 		delete(c.inflight, snapshot.ID)
 		c.mu.Unlock()

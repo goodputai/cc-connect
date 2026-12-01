@@ -56,6 +56,7 @@ func (c *queueCenter) finishCoalescedLocked(it *queueItem, changes []*queueItem)
 			continue
 		}
 		next := current.clone()
+		next.clearCompletionPreempt()
 		next.Status, next.Result, next.FinishedAt = queueStatusDone, queueResultDelivered, it.FinishedAt
 		next.LastError, next.Reason = "", ""
 		next.note(*it.FinishedAt, next.Status, "coalesced with "+it.ID)

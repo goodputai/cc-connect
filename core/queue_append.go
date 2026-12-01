@@ -118,6 +118,7 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 	if req.Kind == queueAppendTakeover {
 		views = c.views()
 	}
+	m.queueSteerRequest = req
 	c.mu.Lock()
 	it, status, err := c.findAppendTargetLocked(id, m, req.Key)
 	if err != nil {
@@ -133,6 +134,10 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 			return queueAppendResponse{}, http.StatusConflict, errors.New("append key already used for a different request")
 		}
 		return queueAppendResponse{it.ID, record}, http.StatusOK, nil
+	}
+	if it.Kind == queueKindCompletion && it.Status != queueStatusRunning {
+		c.mu.Unlock()
+		return queueAppendResponse{}, http.StatusConflict, errors.New("只能抢停进行中的回执，待办回执无需抢停，可随新令合并")
 	}
 	if it.Status != queueStatusQueued && it.Status != queueStatusRunning {
 		c.mu.Unlock()
@@ -162,11 +167,21 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 			c.mu.Unlock()
 			return queueAppendResponse{}, http.StatusConflict, errors.New("takeover replacement must belong to the same executor lane")
 		}
-		c.markSuperseded(next, req.SupersededBy, req.Prompt)
+		if replacement.Status != queueStatusQueued && replacement.Status != queueStatusRunning {
+			c.mu.Unlock()
+			return queueAppendResponse{}, http.StatusConflict, errors.New("takeover replacement order must be queued or running")
+		}
+		if it.Kind == queueKindCompletion {
+			c.requeuePreemptedCompletion(next, req.SupersededBy, req.Prompt)
+		} else {
+			c.markSuperseded(next, req.SupersededBy, req.Prompt)
+		}
 	}
 	next.Steers = append(next.Steers, rec)
 	next.note(c.now(), next.Status, fmt.Sprintf("append #%d %s by %s", rec.Number, req.Kind, req.Source.SessionKey))
-	if req.Kind == queueAppendTakeover {
+	if it.Kind == queueKindCompletion {
+		err = c.commitLocked("completion preempted", next)
+	} else if req.Kind == queueAppendTakeover {
 		changes, wakes := c.queueCancellationEffectsLocked([]*queueItem{next}, []queuePendingWake{
 			c.prepareWakeLocked(next, next.Source, ":takeover:"+fmt.Sprint(rec.Number), nil),
 		}, views)
@@ -182,7 +197,7 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 	result := queueAppendResponse{it.ID, rec}
 	if req.Kind == queueAppendTakeover {
 		if it.Status == queueStatusRunning && it.TurnID != "" {
-			c.stopSupersededTurn(ctx, it)
+			c.stopSupersededTurn(ctx, next)
 		}
 		c.signal()
 		return result, http.StatusOK, nil
@@ -215,7 +230,8 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 
 func (c *queueCenter) findAppendTargetLocked(id string, m queueAppendMatch, key string) (*queueItem, int, error) {
 	if id != "" {
-		if it := c.items[id]; it != nil && it.Kind == queueKindOrder {
+		if it := c.items[id]; it != nil && (it.Kind == queueKindOrder ||
+			(it.Kind == queueKindCompletion && m.Kind == queueAppendTakeover)) {
 			return it, http.StatusOK, nil
 		}
 		return nil, http.StatusNotFound, errors.New("queue order not found")
@@ -284,17 +300,27 @@ func (c *queueCenter) markSuperseded(item *queueItem, by, reason string) {
 const takeoverStopRetryLimit = 3
 
 func takeoverStopNeeded(it *queueItem) bool {
-	return it != nil && it.Status == queueStatusCancelled && it.SupersededBy != "" &&
-		it.Attempt != "" && !it.TakeoverStopAccepted && it.TakeoverStopFailures < takeoverStopRetryLimit
+	if it == nil || it.TakeoverStopAccepted || it.TakeoverStopFailures >= takeoverStopRetryLimit {
+		return false
+	}
+	if it.Kind == queueKindCompletion {
+		return it.Status == queueStatusQueued && it.PreemptStopAttempt != "" && it.PreemptStopTurnID != ""
+	}
+	return it.Status == queueStatusCancelled && it.SupersededBy != "" && it.Attempt != ""
 }
 
 func (c *queueCenter) stopSupersededTurn(ctx context.Context, it *queueItem) {
-	if c.stopTurn == nil || it.Attempt == "" || it.TurnID == "" || ctx.Err() != nil {
+	req := queueStopRequest{ItemID: it.ID, Attempt: it.Attempt, TurnID: it.TurnID, Takeover: true}
+	if it.Kind == queueKindCompletion {
+		req.Attempt, req.TurnID = it.PreemptStopAttempt, it.PreemptStopTurnID
+	}
+	if c.stopTurn == nil || req.Attempt == "" || req.TurnID == "" || ctx.Err() != nil {
 		return
 	}
 	c.mu.Lock()
 	current := c.items[it.ID]
-	if !takeoverStopNeeded(current) || current.Attempt != it.Attempt || c.takeoverStops[it.ID] {
+	if !matchesTakeoverStop(current, req) || c.takeoverStops[it.ID] ||
+		(current.Kind == queueKindCompletion && c.preemptLaneRunningLocked(current)) {
 		c.mu.Unlock()
 		return
 	}
@@ -305,16 +331,14 @@ func (c *queueCenter) stopSupersededTurn(ctx context.Context, it *queueItem) {
 	c.mu.Unlock()
 
 	stopCtx, cancel := context.WithTimeout(ctx, queueHTTPTimeout)
-	err := c.stopTurn(stopCtx, it.Instance, queueStopRequest{
-		ItemID: it.ID, Attempt: it.Attempt, TurnID: it.TurnID, Takeover: true,
-	})
+	err := c.stopTurn(stopCtx, it.Instance, req)
 	cancel()
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.takeoverStops, it.ID)
 	current = c.items[it.ID]
-	if !takeoverStopNeeded(current) || current.Attempt != it.Attempt || (err != nil && ctx.Err() != nil) {
+	if !matchesTakeoverStop(current, req) || (err != nil && ctx.Err() != nil) {
 		return
 	}
 	next := current.clone()
@@ -322,13 +346,16 @@ func (c *queueCenter) stopSupersededTurn(ctx context.Context, it *queueItem) {
 	var wakes []queuePendingWake
 	if err == nil {
 		next.TakeoverStopAccepted = true
+		next.PreemptStopAttempt, next.PreemptStopTurnID = "", ""
 	} else {
 		next.TakeoverStopFailures++
 		note = fmt.Sprintf("takeover stop failed (%d/%d): %v", next.TakeoverStopFailures, takeoverStopRetryLimit, err)
 		if next.TakeoverStopFailures == takeoverStopRetryLimit {
 			next.LastError = "接手停止未获执行端确认，已达重试上限，请人工核对原回合"
 			note += ", retry limit reached"
-			wakes = append(wakes, c.prepareWakeLocked(next, next.Source, ":takeover-stop-failed:"+it.Attempt, nil))
+			if next.Kind == queueKindOrder {
+				wakes = append(wakes, c.prepareWakeLocked(next, next.Source, ":takeover-stop-failed:"+req.Attempt, nil))
+			}
 		}
 	}
 	next.note(c.now(), next.Status, note)
@@ -337,7 +364,7 @@ func (c *queueCenter) stopSupersededTurn(ctx context.Context, it *queueItem) {
 		return
 	}
 	if next.TakeoverStopFailures == takeoverStopRetryLimit {
-		slog.Warn("queue takeover stop retry limit reached", "item_id", it.ID, "turn_id", it.TurnID, "error", err)
+		slog.Warn("queue takeover stop retry limit reached", "item_id", it.ID, "turn_id", req.TurnID, "error", err)
 	}
 }
 
