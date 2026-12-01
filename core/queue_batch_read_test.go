@@ -82,9 +82,14 @@ func TestQueueCoalescedFailureKeepsReceipts(t *testing.T) {
 				replacement = e.mustEnqueue("successor")
 			}
 			peer := addBatchReadCompletion(t, e, "failure", "仍须交付")
+			notice := e.mustEnqueue("notice", func(r *queueEnqueueRequest) { r.Coalesce = true })
 			e.c.step(ctx)
 			active := e.c.lookup(head)
-			if want := name != "feature disabled"; (len(active.CoalescedCompletions) == 1) != want {
+			wantRefs := 2
+			if name == "feature disabled" {
+				wantRefs = 0
+			}
+			if len(active.CoalescedCompletions) != wantRefs {
 				t.Fatalf("initial refs: %+v", active.CoalescedCompletions)
 			}
 			body := queueTurnReport{Status: queueReportDone, Tail: "有效交付"}
@@ -122,16 +127,17 @@ func TestQueueCoalescedFailureKeepsReceipts(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if e.status(peer) != queueStatusQueued || len(e.c.lookup(head).CoalescedCompletions) != 0 {
+			if e.status(peer) != queueStatusQueued || e.status(notice) != queueStatusQueued ||
+				len(e.c.lookup(head).CoalescedCompletions) != 0 {
 				t.Fatal("companion receipt disappeared or stale refs were retained")
 			}
 			e.idle(qcProject, qcKey)
 			e.c.step(ctx)
 			current := e.c.lookup(peer)
 			if current.Status == queueStatusQueued {
-				if name != "append continuation" || len(e.c.lookup(head).CoalescedCompletions) != 1 {
+				if name != "append continuation" || len(e.c.lookup(head).CoalescedCompletions) != 2 {
 					// A takeover replacement also runs ahead of the receipt and consumes it.
-					if name != "takeover" || len(e.c.lookup(replacement).CoalescedCompletions) != 1 {
+					if name != "takeover" || len(e.c.lookup(replacement).CoalescedCompletions) != 2 {
 						t.Fatalf("receipt did not become dispatchable again: %+v", e.sent)
 					}
 				}

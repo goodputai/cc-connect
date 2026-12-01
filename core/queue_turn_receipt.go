@@ -11,14 +11,21 @@ import (
 
 var queueBatchHeader = regexp.MustCompile(`^【批次\s*([A-Za-z0-9][A-Za-z0-9_.-]{0,79})\s*[｜|】]`)
 
+const (
+	queueBatchOrderLimit  = 8
+	queueBatchOrderBytes  = 16 * 1024
+	queueTurnReceiptLimit = queueLaneLimit + queueLaneReservedHigh + 1
+)
+
 type queueBrief struct {
-	ID       string `json:"id"`
-	Revision uint64 `json:"revision"`
-	Source   string `json:"source"`
-	Line     string `json:"line"`
-	Batch    string `json:"batch"`
-	Summary  string `json:"summary"`
-	Appends  int    `json:"appends"`
+	ID         string `json:"id"`
+	Revision   uint64 `json:"revision"`
+	Source     string `json:"source"`
+	Line       string `json:"line"`
+	Batch      string `json:"batch"`
+	Summary    string `json:"summary"`
+	Appends    int    `json:"appends"`
+	NewSession bool   `json:"new_session,omitempty"`
 }
 
 type queueTurnReceipt struct {
@@ -58,28 +65,59 @@ func queueSummary(text string) string {
 	return string(runes)
 }
 
+func (it *queueItem) dispatchLabel(kind string) string {
+	label := kind + " " + it.ID
+	var scope []string
+	if it.Line != "" {
+		scope = append(scope, "工作线 "+it.Line)
+	}
+	if batch := it.batchName(); batch != "" {
+		scope = append(scope, "批次 "+batch)
+	}
+	if len(scope) != 0 {
+		label += "（" + strings.Join(scope, "｜") + "）"
+	}
+	return label
+}
+
+func (it *queueItem) writeDispatchAppends(text *strings.Builder) {
+	for index, record := range it.Steers {
+		if record.Kind == queueAppendTakeover || record.State == queueSteerRejected {
+			continue
+		}
+		if record.Number == 0 {
+			record.Number, record.Kind = index+1, queueAppendSupplement
+		}
+		fmt.Fprintf(text, "\n\n%s", formatQueueAppend(record, false))
+	}
+}
+
 func (c *queueCenter) prepareDispatchLocked(it *queueItem) {
 	it.DispatchQueue = nil
 	it.DispatchAppendThrough = 0
 	it.DispatchBody = ""
 	it.CoalescedCompletions = nil
-	var text strings.Builder
+	var text, coalesced strings.Builder
+	var lane []*queueItem
+	var coalescedIDs map[string]bool
+	if !c.disableQueueBrief {
+		lane = c.laneOrderLocked(it.lane())
+		coalescedIDs = c.prepareCoalescedLocked(it, lane, &coalesced)
+	}
 	text.WriteString(it.Prompt)
 	if it.Kind == queueKindOrder {
-		c.prepareOrderDispatchLocked(it, &text)
+		c.prepareOrderDispatchLocked(it, lane, coalescedIDs, &text)
 	}
-	if !c.disableQueueBrief {
-		c.prepareCoalescedLocked(it, &text)
-		if it.BoardSnapshot != "" {
-			c.writeBoardSnapshotLocked(it, &text)
-		}
+	text.WriteString(coalesced.String())
+	if !c.disableQueueBrief && it.BoardSnapshot != "" {
+		c.writeBoardSnapshotLocked(it, &text)
 	}
 	if text.Len() > len(it.Prompt) {
 		it.DispatchBody = text.String()
 	}
 }
 
-func (c *queueCenter) prepareOrderDispatchLocked(it *queueItem, text *strings.Builder) {
+func (c *queueCenter) prepareOrderDispatchLocked(it *queueItem, lane []*queueItem, coalescedIDs map[string]bool, text *strings.Builder) {
 	if it.AppendRetryFor > 0 {
 		fmt.Fprintf(text, "\n\n这是同一令的续轮。当前已确认读过第 %d 条追加，从现场继续处理未确认的追加，避免重做已经完成的操作。", it.ReadThrough)
 	}
@@ -87,48 +125,60 @@ func (c *queueCenter) prepareOrderDispatchLocked(it *queueItem, text *strings.Bu
 		fmt.Fprintf(text, "\n\n上轮结项建议待复核：%s", it.Reason)
 	}
 	if !c.disableAppend {
-		for index, record := range it.Steers {
-			if record.Kind == queueAppendTakeover || record.State == queueSteerRejected {
-				continue
-			}
-			if record.Number == 0 {
-				record.Number, record.Kind = index+1, queueAppendSupplement
-			}
-			fmt.Fprintf(text, "\n\n%s", formatQueueAppend(record, false))
+		it.writeDispatchAppends(text)
+		it.DispatchAppendThrough = it.appendCount()
+	}
+
+	var bodies strings.Builder
+	included := 0
+	for _, pending := range lane {
+		if pending.ID == it.ID || pending.Kind != queueKindOrder || coalescedIDs[pending.ID] {
+			continue
 		}
-		if count := it.appendCount(); count != 0 {
-			it.DispatchAppendThrough = count
-			fmt.Fprintf(text, "\n\n完成时用独立一行 【队列处理】{\"read_through\":%d} 回报确已阅读的最新追加序号。", count)
+		source := pending.SourceRef
+		if source == "" {
+			source = pending.RegisteredBy
+		}
+		if queueTargetValid(pending.Source) {
+			source = pending.Source.Project + "/" + pending.Source.SessionKey
+		}
+		summary := pending.Title
+		if summary == "" {
+			summary = pending.Prompt
+		}
+		count := pending.appendCount()
+		it.DispatchQueue = append(it.DispatchQueue, queueBrief{
+			ID: pending.ID, Revision: pending.Revision, Source: source,
+			Line: pending.Line, Batch: pending.batchName(), Summary: queueSummary(summary),
+			Appends: count, NewSession: pending.NewSession,
+		})
+		if included == queueBatchOrderLimit || pending.NewSession || !c.queueItemDispatchableLocked(pending) ||
+			bodies.Len()+len(pending.Prompt) > queueBatchOrderBytes-256 {
+			continue
+		}
+		var entry strings.Builder
+		fmt.Fprintf(&entry, "\n\n%s｜追加 %d 条\n%s", pending.dispatchLabel("待办令"), count, pending.Prompt)
+		pending.writeDispatchAppends(&entry)
+		if bodies.Len()+entry.Len() <= queueBatchOrderBytes-256 {
+			bodies.WriteString(entry.String())
+			included++
 		}
 	}
-	if !c.disableQueueBrief {
-		for _, pending := range c.laneOrderLocked(it.lane()) {
-			if pending.ID == it.ID || pending.Kind != queueKindOrder {
-				continue
-			}
-			source := pending.SourceRef
-			if source == "" {
-				source = pending.RegisteredBy
-			}
-			if queueTargetValid(pending.Source) {
-				source = pending.Source.Project + "/" + pending.Source.SessionKey
-			}
-			summary := pending.Title
-			if summary == "" {
-				summary = pending.Prompt
-			}
-			it.DispatchQueue = append(it.DispatchQueue, queueBrief{
-				ID: pending.ID, Revision: pending.Revision, Source: source,
-				Line: pending.Line, Batch: pending.batchName(), Summary: queueSummary(summary),
-				Appends: pending.appendCount(),
-			})
+	if len(it.DispatchQueue) == 0 {
+		if it.DispatchAppendThrough != 0 {
+			fmt.Fprintf(text, "\n\n完成时用独立一行 【队列处理】{\"read_through\":%d} 回报确已阅读的最新追加序号。", it.DispatchAppendThrough)
 		}
+		return
 	}
-	if len(it.DispatchQueue) != 0 {
-		brief, _ := json.Marshal(it.DispatchQueue)
-		fmt.Fprintf(text, "\n\n【本会话全部待办｜当前令 %s｜工作线 %s｜批次 %s】\n%s\n", it.ID, it.Line, it.batchName(), brief)
-		text.WriteString("待办摘要仅供核对。可通过 GET /v1/queue/items/{id} 查看原令与追加。同线同批才能合并。同线较新的令可以取代旧令，必须说明依据。其余待办留在队列。\n" +
-			"在最终回复用独立一行 【队列处理】{\"read_through\":0,\"items\":[{\"id\":\"实际令号\",\"action\":\"done\",\"reason\":\"完成证据\",\"read_through\":0}]} 逐条回报实际处理。判取代用 action=superseded，另填 superseded_by 和 reason。")
+	brief, _ := json.Marshal(it.DispatchQueue)
+	fmt.Fprintf(text, "\n\n【本会话全部待办｜当前令 %s｜工作线 %s｜批次 %s】\n%s\n", it.ID, it.Line, it.batchName(), brief)
+	text.WriteString("同泳道待办可跨工作线、跨批次一并办理，要求开新会话的令除外。可通过 GET /v1/queue/items/{id} 查看未内联的原令与追加。\n" +
+		"请在最终回复用独立一行逐条回报本轮实际完成的令号、完成证据及已读追加序号。未处理的待办请勿写入 items，它们会留在队列。\n" +
+		"仅同工作线内较新的令可取代旧令，使用 action=superseded 并填写 superseded_by 和 reason。")
+	fmt.Fprintf(text, "\n【队列处理】{\"read_through\":%d,\"items\":[{\"id\":\"实际令号\",\"action\":\"done\",\"reason\":\"完成证据\",\"read_through\":0}]}",
+		it.DispatchAppendThrough)
+	if included > 0 {
+		fmt.Fprintf(text, "\n\n【本会话可顺手合并处理的待办正文｜共 %d 条】%s", included, bodies.String())
 	}
 }
 
@@ -143,7 +193,7 @@ func parseQueueReceipt(content string) *queueTurnReceipt {
 			return &queueTurnReceipt{Invalid: true}
 		}
 		var receipt queueTurnReceipt
-		if json.Unmarshal([]byte(wire), &receipt) != nil || len(receipt.Items) > queueLaneLimit+1 ||
+		if json.Unmarshal([]byte(wire), &receipt) != nil || len(receipt.Items) > queueTurnReceiptLimit ||
 			receipt.ReadThrough < 0 || !strings.HasPrefix(strings.TrimSpace(wire), "{") {
 			return &queueTurnReceipt{Invalid: true}
 		}
@@ -245,6 +295,12 @@ func (c *queueCenter) finishQueueTurnLocked(it *queueItem, body queueTurnReport,
 	}
 	var wakes []queuePendingWake
 	for _, item := range changes {
+		// A receipt for a sibling alone does not opt the primary order
+		// into a wake. Explicit outcomes still notify their own sources.
+		if item.ID == it.ID && !force && !item.WakeSourceOnFinish &&
+			!slices.ContainsFunc(receipt.Items, func(action queueTurnAction) bool { return action.ID == it.ID }) {
+			continue
+		}
 		wakes = append(wakes, c.prepareWakeLocked(item, item.Source, ":receipt:"+it.ID+":"+it.Attempt, wakes))
 	}
 	changes, wakes = c.queueCancellationEffectsLocked(changes, wakes, views)
@@ -254,7 +310,7 @@ func (c *queueCenter) finishQueueTurnLocked(it *queueItem, body queueTurnReport,
 
 func (c *queueCenter) applyQueueReceiptLocked(active, next *queueItem, receipt queueTurnReceipt) ([]*queueItem, error) {
 	if receipt.Invalid || receipt.ReadThrough < 0 || receipt.ReadThrough > active.appendOfferedThrough(false) ||
-		len(receipt.Items) > queueLaneLimit+1 {
+		len(receipt.Items) > queueTurnReceiptLimit {
 		return nil, errors.New("invalid queue receipt")
 	}
 	if len(receipt.Items) != 0 && next.Result == queueResultBlocked {
@@ -270,8 +326,7 @@ func (c *queueCenter) applyQueueReceiptLocked(active, next *queueItem, receipt q
 		}
 		item := c.items[id]
 		if revision, ok := offered[id]; !ok || item == nil || item.Revision != revision ||
-			item.Status != queueStatusQueued || item.RetryHeld || item.lane() != active.lane() ||
-			item.Line == "" || item.Line != active.Line {
+			item.Status != queueStatusQueued || item.RetryHeld || item.lane() != active.lane() {
 			return nil
 		}
 		return item
@@ -283,7 +338,7 @@ func (c *queueCenter) applyQueueReceiptLocked(active, next *queueItem, receipt q
 		target := available(outcome.ID)
 		reason := strings.TrimSpace(outcome.Reason)
 		if target == nil || seen[outcome.ID] || reason == "" {
-			return nil, fmt.Errorf("order %q is unavailable, outside the line, repeated, or missing a reason", outcome.ID)
+			return nil, fmt.Errorf("order %q is unavailable in the offered lane, repeated, or missing a reason", outcome.ID)
 		}
 		seen[outcome.ID] = true
 		changed := next
@@ -296,9 +351,8 @@ func (c *queueCenter) applyQueueReceiptLocked(active, next *queueItem, receipt q
 			if outcome.By != "" || !c.dependenciesDoneLocked(target.WaitsOn) {
 				return nil, fmt.Errorf("order %q is not eligible for done", target.ID)
 			}
-			if target.ID != active.ID && (active.batchName() == "" || active.batchName() != target.batchName() ||
-				outcome.ReadThrough != target.appendCount()) {
-				return nil, fmt.Errorf("order %q must be in the same batch, eligible, and confirm its appends", target.ID)
+			if target.ID != active.ID && (target.NewSession || outcome.ReadThrough != target.appendCount()) {
+				return nil, fmt.Errorf("order %q needs to run in this session and confirm its appends", target.ID)
 			}
 			if target.ID != active.ID {
 				done := c.doneItem(target, queueTurnReport{Tail: reason}, "")
@@ -308,7 +362,7 @@ func (c *queueCenter) applyQueueReceiptLocked(active, next *queueItem, receipt q
 			}
 		case "superseded":
 			replacement := available(outcome.By)
-			if replacement == nil || replacement.Seq <= target.Seq ||
+			if replacement == nil || target.Line == "" || replacement.Line != target.Line || replacement.Seq <= target.Seq ||
 				slices.Contains(replacement.WaitsOn.dependencies(), target.ID) {
 				return nil, fmt.Errorf("order %q needs a later order from the same line", target.ID)
 			}

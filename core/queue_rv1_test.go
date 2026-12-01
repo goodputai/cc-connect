@@ -54,11 +54,11 @@ func TestQueueDirectStallStopsOnlyForDispatchableOrder(t *testing.T) {
 func TestQueueReceiptRejectedKeepsCurrentCompletion(t *testing.T) {
 	e := newQCEnv(t, t.TempDir())
 	id := e.mustEnqueue("primary", withSourceNoWake, func(r *queueEnqueueRequest) { r.Line, r.Batch = "A", "b" })
-	peer := e.mustEnqueue("outside", func(r *queueEnqueueRequest) { r.Line, r.Batch = "B", "b" })
+	peer := e.mustEnqueue("outside", func(r *queueEnqueueRequest) { r.Line, r.Batch, r.NewSession = "B", "b", true })
 	e.c.step(context.Background())
 	if _, err := e.c.report(id, "finished", queueTurnReport{
 		Status: queueReportDone, Tail: "finished primary",
-		QueueReceipt: &queueTurnReceipt{Items: []queueTurnAction{{ID: peer, Action: "done", Reason: "outside the line"}}},
+		QueueReceipt: &queueTurnReceipt{Items: []queueTurnAction{{ID: peer, Action: "done", Reason: "requires a new session"}}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +230,7 @@ func TestQueueReceiptRejectedDuringAppendContinuationDoesNotWake(t *testing.T) {
 	e := newQCEnv(t, t.TempDir())
 	ctx := context.Background()
 	id := e.mustEnqueue("primary", withSourceNoWake, func(r *queueEnqueueRequest) { r.Line, r.Batch = "A", "b" })
-	peer := e.mustEnqueue("outside", func(r *queueEnqueueRequest) { r.Line, r.Batch = "B", "b" })
+	peer := e.mustEnqueue("outside", func(r *queueEnqueueRequest) { r.Line, r.Batch, r.NewSession = "B", "b", true })
 	e.c.step(ctx)
 	if _, _, err := e.c.appendOrder(ctx, id, queueAppendMatch{queueSteerRequest: queueSteerRequest{
 		Key: "unread", Prompt: "another instruction", Source: w6Source(),
@@ -240,7 +240,7 @@ func TestQueueReceiptRejectedDuringAppendContinuationDoesNotWake(t *testing.T) {
 	if _, err := e.c.report(id, "finished", queueTurnReport{
 		Status:       queueReportDone,
 		Tail:         "current turn finished",
-		QueueReceipt: &queueTurnReceipt{Items: []queueTurnAction{{ID: peer, Action: "done", Reason: "outside line"}}},
+		QueueReceipt: &queueTurnReceipt{Items: []queueTurnAction{{ID: peer, Action: "done", Reason: "requires a new session"}}},
 	}); err != nil {
 		t.Fatal(err)
 	}

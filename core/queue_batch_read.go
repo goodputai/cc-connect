@@ -21,37 +21,65 @@ type queueCompletionRef struct {
 	Revision uint64 `json:"revision"`
 }
 
-func (c *queueCenter) prepareCoalescedLocked(it *queueItem, text *strings.Builder) {
+func (it *queueItem) coalescibleNotification() bool {
+	return it.Kind == queueKindOrder && it.Coalesce && !it.NewSession && !it.WakeSourceOnFinish
+}
+
+func (c *queueCenter) canAutoCoalesceLocked(it, pending *queueItem) bool {
+	return pending.ID != it.ID && c.queueItemDispatchableLocked(pending) &&
+		(pending.Kind == queueKindCompletion ||
+			(pending.coalescibleNotification() && pending.appendCount() == 0 && pending.PreemptedBy == ""))
+}
+
+func (c *queueCenter) prepareCoalescedLocked(it *queueItem, lane []*queueItem, text *strings.Builder) map[string]bool {
 	var body strings.Builder
-	for _, pending := range c.laneOrderLocked(it.lane()) {
-		if pending.ID == it.ID || pending.Kind != queueKindCompletion || !c.queueItemDispatchableLocked(pending) {
+	ids := make(map[string]bool)
+	hasNotification := false
+	for _, pending := range lane {
+		if !c.canAutoCoalesceLocked(it, pending) {
 			continue
 		}
 		// Reserve space for the section heading and preserve a prefix of the
-		// lane. A large next receipt can still dispatch on its own turn.
-		entry := fmt.Sprintf("\n\n回执 %s\n%s", pending.ID, pending.Prompt)
+		// lane. A large next item can still dispatch on its own turn.
+		label := "回执 " + pending.ID
+		if pending.Kind == queueKindOrder {
+			label = pending.dispatchLabel("通知令")
+		}
+		entry := fmt.Sprintf("\n\n%s\n%s", label, pending.Prompt)
 		if len(it.CoalescedCompletions) == queueCoalesceLimit || body.Len()+len(entry) > queueCoalesceBytes-256 {
 			break
 		}
 		body.WriteString(entry)
+		ids[pending.ID] = true
+		hasNotification = hasNotification || pending.Kind == queueKindOrder
 		it.CoalescedCompletions = append(it.CoalescedCompletions, queueCompletionRef{pending.ID, pending.Revision})
 	}
-	if len(it.CoalescedCompletions) != 0 {
-		fmt.Fprintf(text, "\n\n【本会话积压回执批量合并｜共 %d 条】\n请在本轮一并阅读处理以下回执。%s", len(it.CoalescedCompletions), body.String())
+	if len(ids) != 0 {
+		title := "本会话积压回执批量合并"
+		if hasNotification {
+			title = "本会话积压回执与通知批量合并"
+		}
+		fmt.Fprintf(text, "\n\n【%s｜共 %d 条】\n请在本轮一并阅读处理，正常交付时系统自动结项，无需写进【队列处理】。%s", title, len(ids), body.String())
 	}
+	return ids
 }
 
-// Append read receipts to the same WAL transaction as the primary result.
-// The dispatched revision is the proof of which exact text the agent saw.
+// The dispatched revision records which text was read. Settle all eligible
+// items in the same WAL transaction as the primary result.
 func (c *queueCenter) finishCoalescedLocked(it *queueItem, changes []*queueItem) []*queueItem {
 	offered := it.CoalescedCompletions
 	it.CoalescedCompletions = nil
-	if it.Status != queueStatusDone || it.Result != queueResultDelivered {
+	if len(offered) == 0 || it.Status != queueStatusDone || it.Result != queueResultDelivered {
 		return changes
+	}
+	settled := make(map[string]bool, len(changes)+len(offered))
+	for _, changed := range changes {
+		settled[changed.ID] = true
 	}
 	for _, ref := range offered {
 		current := c.items[ref.ID]
-		if current == nil || current.ID == it.ID || current.Kind != queueKindCompletion ||
+		if current == nil || current.ID == it.ID || settled[ref.ID] ||
+			(current.Kind != queueKindCompletion && !current.coalescibleNotification()) ||
 			current.Status != queueStatusQueued || current.Revision != ref.Revision || current.lane() != it.lane() {
 			continue
 		}
@@ -61,6 +89,7 @@ func (c *queueCenter) finishCoalescedLocked(it *queueItem, changes []*queueItem)
 		next.LastError, next.Reason = "", ""
 		next.note(*it.FinishedAt, next.Status, "coalesced with "+it.ID)
 		changes = append(changes, next)
+		settled[ref.ID] = true
 	}
 	return changes
 }

@@ -15,12 +15,14 @@ import (
 )
 
 const (
-	queueLaneLimit       = 20
-	queueTurnTimeout     = time.Hour
-	queueDispatchTimeout = 5 * time.Minute
-	queueWakeLimit       = 12
-	queueWakeWindow      = time.Hour
-	queueExecutorGrace   = 5 * time.Minute // 11-30 user: one slow poll must not fail running turns
+	queueLaneLimit        = 20
+	queueLaneReservedHigh = 4
+	queueLaneNormalLimit  = queueLaneLimit - queueLaneReservedHigh
+	queueTurnTimeout      = time.Hour
+	queueDispatchTimeout  = 5 * time.Minute
+	queueWakeLimit        = 12
+	queueWakeWindow       = time.Hour
+	queueExecutorGrace    = 5 * time.Minute // 11-30 user: one slow poll must not fail running turns
 
 	queueStatusQueued    = "待办"
 	queueStatusRunning   = "进行中"
@@ -70,6 +72,7 @@ type queueItem struct {
 	Prompt             string        `json:"prompt"`
 	Source             *queueSource  `json:"source,omitempty"`
 	WakeSourceOnFinish bool          `json:"wake_source_on_finish"`
+	Coalesce           bool          `json:"coalesce,omitempty"`
 	Visible            *queueVisible `json:"visible,omitempty"`
 	Title              string        `json:"title,omitempty"`
 	Line               string        `json:"line,omitempty"`
@@ -178,6 +181,7 @@ type queueEnqueueRequest struct {
 	Prompt             string        `json:"prompt"`
 	Source             *queueSource  `json:"source"`
 	WakeSourceOnFinish bool          `json:"wake_source_on_finish"`
+	Coalesce           bool          `json:"coalesce,omitempty"`
 	Board              *queueBoard   `json:"board"`
 	BoardSnapshot      string        `json:"board_snapshot,omitempty"`
 	Visible            *queueVisible `json:"visible"`
@@ -314,6 +318,31 @@ func (c *queueCenter) lookup(id string) *queueItem {
 	return nil
 }
 
+func isHighQueuePriority(priority string) bool {
+	return priority == "P0" || priority == "P1"
+}
+
+func queueLaneAdmits(lane []*queueItem, priority string) bool {
+	if !isHighQueuePriority(priority) {
+		return len(lane) < queueLaneNormalLimit
+	}
+	if len(lane) < queueLaneLimit {
+		return true
+	}
+	// Generated completion receipts can exceed the lane limit. Keep room for
+	// urgent work even then.
+	high := 0
+	for _, pending := range lane {
+		if isHighQueuePriority(pending.Priority) {
+			high++
+			if high == queueLaneReservedHigh {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (c *queueCenter) laneOrderLocked(lane string) []*queueItem {
 	var queued []*queueItem
 	replacementPriority := make(map[string]string)
@@ -446,8 +475,8 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 	}
 	it := &queueItem{
 		IdempotencyKey: req.IdempotencyKey, Kind: queueKindOrder,
-		NewSession: req.NewSession, Priority: req.Priority, Prompt: req.Prompt,
-		Source: req.Source, WakeSourceOnFinish: req.WakeSourceOnFinish, Visible: req.Visible,
+		NewSession: req.NewSession, Priority: queuePriority(req.Priority), Prompt: req.Prompt,
+		Source: req.Source, WakeSourceOnFinish: req.WakeSourceOnFinish, Coalesce: req.Coalesce, Visible: req.Visible,
 		Title: req.Title, Line: req.Line, Batch: strings.TrimSpace(req.Batch), Due: req.Due, Owner: req.Owner, RegisteredBy: req.RegisteredBy,
 		SourceRef: req.SourceRef, WaitsOn: req.WaitsOn, Evidence: queueEvidence(nil, req.Evidence, ""),
 		Follows: req.Follows, BoardSnapshot: req.BoardSnapshot,
@@ -468,6 +497,10 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		return queueEnqueueResponse{}, http.StatusBadRequest, errors.New("executor instance, project, session_key and prompt are required")
 	case it.Executor == nil && strings.TrimSpace(it.Title) == "":
 		return queueEnqueueResponse{}, http.StatusBadRequest, errors.New("unassigned items require a title")
+	case req.Coalesce && req.WakeSourceOnFinish:
+		return queueEnqueueResponse{}, http.StatusBadRequest, errors.New("coalesce order cannot wake source on finish")
+	case req.Coalesce && req.NewSession:
+		return queueEnqueueResponse{}, http.StatusBadRequest, errors.New("coalesce order cannot require new_session")
 	case req.WakeSourceOnFinish && !queueTargetValid(req.Source):
 		return queueEnqueueResponse{}, http.StatusBadRequest, errors.New("wake_source_on_finish needs source instance, project and session_key")
 	}
@@ -503,7 +536,7 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 				return c.enqueueResponseLocked(reused, views), http.StatusOK, nil
 			}
 		}
-		if len(lane) >= queueLaneLimit {
+		if !queueLaneAdmits(lane, it.Priority) {
 			return queueEnqueueResponse{}, http.StatusTooManyRequests, errors.New("session queue is full")
 		}
 	}
