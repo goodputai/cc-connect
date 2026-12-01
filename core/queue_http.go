@@ -1,6 +1,7 @@
 package core
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -373,7 +374,7 @@ func (s *APIServer) StartQueueExecutor(cfg QueueExecutorConfig) error {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /x/sessions", func(w http.ResponseWriter, r *http.Request) {
-		apiJSON(w, http.StatusOK, s.queueSessions(cfg.Instance))
+		queueJSONMaybeGzip(w, r, s.queueSessions(cfg.Instance))
 	})
 	mux.HandleFunc("POST /x/turns", func(w http.ResponseWriter, r *http.Request) {
 		s.queueTurns.serveTurns(w, r)
@@ -587,4 +588,25 @@ func (c *queueCenter) register(mux *http.ServeMux) {
 		}
 		apiJSON(w, status, map[string]bool{"ok": true})
 	})
+}
+
+// queueJSONMaybeGzip compresses large session listings (hundreds of rows over a
+// slow overlay link). Go clients send Accept-Encoding: gzip and decode it
+// transparently; old clients without it get plain JSON.
+func queueJSONMaybeGzip(w http.ResponseWriter, r *http.Request, v any) {
+	if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		apiJSON(w, http.StatusOK, v)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Encoding", "gzip")
+	w.Header().Add("Vary", "Accept-Encoding")
+	w.WriteHeader(http.StatusOK)
+	zw := gzip.NewWriter(w)
+	if err := json.NewEncoder(zw).Encode(v); err != nil {
+		slog.Error("queue: write gzip JSON failed", "error", err)
+	}
+	if err := zw.Close(); err != nil {
+		slog.Error("queue: close gzip writer failed", "error", err)
+	}
 }

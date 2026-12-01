@@ -20,7 +20,7 @@ const (
 	queueDispatchTimeout = 5 * time.Minute
 	queueWakeLimit       = 12
 	queueWakeWindow      = time.Hour
-	queueExecutorGrace   = 2 * queuePollInterval
+	queueExecutorGrace   = 5 * time.Minute // 11-30 user: one slow poll must not fail running turns
 
 	queueStatusQueued    = "待办"
 	queueStatusRunning   = "进行中"
@@ -507,14 +507,21 @@ func (c *queueCenter) commitWakesLocked(note string, changes []*queueItem, wakes
 }
 
 func (c *queueCenter) finishLocked(it *queueItem, note string) error {
+	return c.finishWakeLocked(it, note, "", false)
+}
+
+// finishWakeLocked commits a terminal state. keySuffix separates a second
+// receipt for the same attempt; force wakes the source regardless of
+// WakeSourceOnFinish (late finish, done with a warning).
+func (c *queueCenter) finishWakeLocked(it *queueItem, note, keySuffix string, force bool) error {
 	var wakes []queuePendingWake
-	if it.Result == queueResultBlocked || (it.Status == queueStatusQueued && it.LastError != "") ||
+	if force || it.Result == queueResultBlocked || (it.Status == queueStatusQueued && it.LastError != "") ||
 		(it.Result == queueResultDelivered && it.WakeSourceOnFinish) {
 		suffix := ""
 		if it.Attempt != "" {
 			suffix = ":" + it.Attempt
 		}
-		wakes = append(wakes, c.prepareWakeLocked(it, it.Source, suffix, nil))
+		wakes = append(wakes, c.prepareWakeLocked(it, it.Source, suffix+keySuffix, nil))
 	}
 	return c.commitWakesLocked(note, []*queueItem{it}, wakes)
 }
@@ -529,6 +536,9 @@ func queueCompletionPrompt(it *queueItem) string {
 		fmt.Fprintf(&b, "，原因 %s", it.LastError)
 	}
 	b.WriteString("。\n")
+	if strings.HasPrefix(it.LastError, "lost-finish") {
+		b.WriteString("注意：这是队列与执行端失联超时的判定，执行端可能仍在跑这一轮。先看目标会话是否还在忙，在忙就不要重派；它结束时队列会照收结果并再发一条完成回执。\n")
+	}
 	fmt.Fprintf(&b, "目标：%s / %s / %s\n", it.Instance, it.Project, it.SessionKey)
 	if it.Line != "" || it.Title != "" {
 		fmt.Fprintf(&b, "看板：%s / %s\n", it.Line, it.Title)
@@ -536,11 +546,59 @@ func queueCompletionPrompt(it *queueItem) string {
 	if it.Result == queueResultBlocked && it.WaitsOn != nil {
 		fmt.Fprintf(&b, "等待：%s\n", it.WaitsOn.Text)
 	}
+	if n := len(it.Evidence); n > 0 && strings.HasPrefix(it.Evidence[n-1], "警告：") {
+		fmt.Fprintf(&b, "%s（回复可能没有发进群，先核对群里是否有这条回复）\n", it.Evidence[n-1])
+	}
 	if it.Tail != "" {
 		fmt.Fprintf(&b, "回复末段：\n%s\n", it.Tail)
 	}
 	fmt.Fprintf(&b, "详情：GET /v1/queue/items/%s", it.ID)
 	return b.String()
+}
+
+// lateAfterLostFinish reports whether a done report belongs to the attempt that
+// the center already gave up on as lost. The executor was only slow or
+// unreachable for a while; the turn really finished, so its result counts.
+func lateAfterLostFinish(it *queueItem, body queueTurnReport) bool {
+	return it.Status == queueStatusQueued && it.Executor == nil && strings.HasPrefix(it.LastError, "lost-finish") &&
+		body.Attempt != "" && body.Attempt == it.Attempt && (it.TurnID == "" || body.TurnID == "" || body.TurnID == it.TurnID)
+}
+
+func (c *queueCenter) acceptLateDoneLocked(it *queueItem, body queueTurnReport) (int, error) {
+	next := c.doneItem(it, body, "迟到的完成报告（先前误判 "+it.LastError+"）：")
+	next.Executor = &queueSource{Instance: it.Instance, Project: it.Project, SessionKey: it.SessionKey}
+	next.note(c.now(), next.Status, "late finish after "+it.LastError)
+	// The lost-finish receipt promised a second one, so wake unconditionally.
+	if err := c.finishWakeLocked(next, "late finished", ":late", true); err != nil {
+		slog.Error("queue late report not persisted", "item_id", it.ID, "error", err)
+		return http.StatusServiceUnavailable, errors.New("report not persisted")
+	}
+	return http.StatusOK, nil
+}
+
+// doneItem builds the done (or blocked) state from an executor report.
+func (c *queueCenter) doneItem(it *queueItem, body queueTurnReport, evidencePrefix string) *queueItem {
+	next, now := it.clone(), c.now()
+	next.Status, next.Result, next.FinishedAt = queueStatusDone, queueResultDelivered, &now
+	if body.TurnID != "" {
+		next.TurnID = body.TurnID
+	}
+	next.LastError, next.Reason = "", ""
+	next.clearStall()
+	next.Tail, next.ReplyMessageID = finalReplyTail(body.Tail), body.ReplyMessageID
+	next.WaitsOn, next.WaitsSince = nil, nil
+	if waiting, blocked := strings.CutPrefix(body.FirstLine, "【阻塞】"); blocked {
+		next.Result, next.WaitsOn, next.WaitsSince = queueResultBlocked, &queueWaits{Text: strings.TrimSpace(waiting)}, &now
+	}
+	evidence := next.Tail
+	if evidence == "" {
+		evidence = "执行端已上报正常结束"
+	}
+	next.Evidence = append(next.Evidence, evidencePrefix+evidence)
+	if w := strings.TrimSpace(body.Reason); w != "" {
+		next.Evidence = append(next.Evidence, "警告："+w)
+	}
+	return next
 }
 
 func (c *queueCenter) markStartedLocked(it *queueItem, turnID string) error {
@@ -580,6 +638,9 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 	if it == nil {
 		return http.StatusNotFound, errors.New("item not found")
 	}
+	if event == "finished" && body.Status == queueReportDone && lateAfterLostFinish(it, body) {
+		return c.acceptLateDoneLocked(it, body)
+	}
 	if (body.Attempt != "" && body.Attempt != it.Attempt) ||
 		(it.TurnID != "" && body.TurnID != "" && body.TurnID != it.TurnID) ||
 		it.Status != queueStatusRunning || it.DispatchedAt == nil {
@@ -606,25 +667,11 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 		next.Tail, next.ReplyMessageID = finalReplyTail(body.Tail), body.ReplyMessageID
 		err = c.finishLocked(next, reason)
 	default:
-		next, now := it.clone(), c.now()
-		next.Status, next.Result, next.FinishedAt = queueStatusDone, queueResultDelivered, &now
-		if body.TurnID != "" {
-			next.TurnID = body.TurnID
-		}
-		next.LastError, next.Reason = "", ""
-		next.clearStall()
-		next.Tail, next.ReplyMessageID = finalReplyTail(body.Tail), body.ReplyMessageID
-		next.WaitsOn, next.WaitsSince = nil, nil
-		if waiting, blocked := strings.CutPrefix(body.FirstLine, "【阻塞】"); blocked {
-			next.Result, next.WaitsOn, next.WaitsSince = queueResultBlocked, &queueWaits{Text: strings.TrimSpace(waiting)}, &now
-		}
-		evidence := next.Tail
-		if evidence == "" {
-			evidence = "执行端已上报正常结束"
-		}
-		next.Evidence = append(next.Evidence, evidence)
-		next.note(now, next.Status, next.Result)
-		err = c.finishLocked(next, "finished")
+		next := c.doneItem(it, body, "")
+		next.note(c.now(), next.Status, next.Result)
+		// A warning (e.g. delivery_unconfirmed) means the reply may not be in
+		// the group; tell the source even if it did not ask for a receipt.
+		err = c.finishWakeLocked(next, "finished", "", strings.TrimSpace(body.Reason) != "")
 	}
 	if err != nil {
 		slog.Error("queue report not persisted", "item_id", itemID, "event", event, "error", err)
