@@ -379,6 +379,9 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 		// Local sessions use the same executor path as remote ones; their
 		// reports go straight to the center.
 		s.setQueueStallThreshold(stallAfter)
+		s.setCronQueue(&cronQueueDispatch{instance: cfg.Instance, enqueue: func(_ context.Context, req queueEnqueueRequest) (queueEnqueueResponse, int, error) {
+			return center.enqueue(req)
+		}})
 		s.queueTurns = newQueueExecutor(s, ctx, func(_ context.Context, itemID, event string, body queueTurnReport) error {
 			status, err := center.report(itemID, event, body)
 			if err != nil && status < http.StatusInternalServerError {
@@ -477,6 +480,7 @@ func (s *APIServer) StartQueueExecutor(cfg QueueExecutorConfig) error {
 	})
 	_, err = s.startQueueHTTP(cfg.Address, mux, func(ctx context.Context) {
 		s.setQueueStallThreshold(stallAfter)
+		s.setCronQueue(&cronQueueDispatch{instance: cfg.Instance, enqueue: center.enqueueCron})
 		s.queueTurns = newQueueExecutor(s, ctx, center.reportTurn)
 	})
 	return err

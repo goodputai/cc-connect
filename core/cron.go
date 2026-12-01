@@ -21,23 +21,25 @@ import (
 
 // CronJob represents a persisted scheduled task.
 type CronJob struct {
-	ID          string    `json:"id"`
-	Project     string    `json:"project"`
-	SessionKey  string    `json:"session_key"`
-	CronExpr    string    `json:"cron_expr"`
-	Prompt      string    `json:"prompt"`
-	Exec        string    `json:"exec,omitempty"`     // shell command; mutually exclusive with Prompt
-	WorkDir     string    `json:"work_dir,omitempty"` // working directory for exec; empty = agent work_dir
-	Description string    `json:"description"`
-	Enabled     bool      `json:"enabled"`
-	Silent      *bool     `json:"silent,omitempty"`       // suppress start notification; nil = use global default
-	Mute        bool      `json:"mute,omitempty"`         // suppress ALL messages (start + result); job runs silently
-	SessionMode string    `json:"session_mode,omitempty"` // "" or "reuse" = share active session; "new_per_run" = fresh session each run
-	Mode        string    `json:"mode,omitempty"`         // permission mode override for this job; "" = use project default
-	TimeoutMins *int      `json:"timeout_mins,omitempty"` // nil = default 30m wait; 0 = no limit; >0 = minutes
-	CreatedAt   time.Time `json:"created_at"`
-	LastRun     time.Time `json:"last_run,omitempty"`
-	LastError   string    `json:"last_error,omitempty"`
+	ID                 string    `json:"id"`
+	Project            string    `json:"project"`
+	SessionKey         string    `json:"session_key"`
+	CronExpr           string    `json:"cron_expr"`
+	Prompt             string    `json:"prompt"`
+	Exec               string    `json:"exec,omitempty"`     // shell command; mutually exclusive with Prompt
+	WorkDir            string    `json:"work_dir,omitempty"` // working directory for exec; empty = agent work_dir
+	Description        string    `json:"description"`
+	Enabled            bool      `json:"enabled"`
+	Silent             *bool     `json:"silent,omitempty"` // suppress start notification; nil = use global default
+	Mute               bool      `json:"mute,omitempty"`   // suppress ALL messages (start + result); job runs silently
+	QueueDispatch      bool      `json:"queue_dispatch,omitempty"`
+	QueueBoardSnapshot string    `json:"queue_board_snapshot,omitempty"`
+	SessionMode        string    `json:"session_mode,omitempty"` // "" or "reuse" = share active session; "new_per_run" = fresh session each run
+	Mode               string    `json:"mode,omitempty"`         // permission mode override for this job; "" = use project default
+	TimeoutMins        *int      `json:"timeout_mins,omitempty"` // nil = default 30m wait; 0 = no limit; >0 = minutes
+	CreatedAt          time.Time `json:"created_at"`
+	LastRun            time.Time `json:"last_run,omitempty"`
+	LastError          string    `json:"last_error,omitempty"`
 }
 
 // IsShellJob returns true if the job runs a shell command directly.
@@ -109,6 +111,19 @@ func validateCronJob(j *CronJob) error {
 	}
 	if j.TimeoutMins != nil && *j.TimeoutMins < 0 {
 		return fmt.Errorf("timeout_mins must be >= 0")
+	}
+	return validateCronQueue(j)
+}
+
+func validateCronQueue(job *CronJob) error {
+	if !validQueueBoard(job.QueueBoardSnapshot) {
+		return fmt.Errorf("queue_board_snapshot must be A, B or DH")
+	}
+	if job.QueueBoardSnapshot != "" && !job.QueueDispatch {
+		return fmt.Errorf("queue_board_snapshot requires queue_dispatch=true")
+	}
+	if job.QueueDispatch && (job.IsShellJob() || strings.TrimSpace(job.Prompt) == "") {
+		return fmt.Errorf("queue_dispatch requires a prompt job")
 	}
 	return nil
 }
@@ -272,7 +287,8 @@ func (s *CronStore) Get(id string) *CronJob {
 	defer s.mu.Unlock()
 	for _, j := range s.jobs {
 		if j.ID == id {
-			return j
+			copy := *j
+			return &copy
 		}
 	}
 	return nil
@@ -281,25 +297,37 @@ func (s *CronStore) Get(id string) *CronJob {
 // Update modifies a specific field of a cron job. Returns false if job not found.
 // readOnlyFields contains fields that cannot be modified: id, created_at.
 func (s *CronStore) Update(id string, field string, value any) bool {
-	readOnlyFields := map[string]bool{"id": true, "created_at": true, "last_run": true, "last_error": true}
-	if readOnlyFields[field] {
-		return false
-	}
+	return s.updateFields(id, map[string]any{field: value}) == nil
+}
 
+func (s *CronStore) updateFields(id string, fields map[string]any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, j := range s.jobs {
-		if j.ID == id {
-			if err := updateJobField(j, field, value); err != nil {
-				return false
-			}
-			if saveErr := s.save(); saveErr != nil {
-				slog.Warn("cron: failed to save after update", "error", saveErr)
-			}
-			return true
+	for index, job := range s.jobs {
+		if job.ID != id {
+			continue
 		}
+		next := *job
+		for field, value := range fields {
+			switch field {
+			case "id", "created_at", "last_run", "last_error":
+				return fmt.Errorf("cron field %q is read-only", field)
+			}
+			if err := updateJobField(&next, field, value); err != nil {
+				return err
+			}
+		}
+		if err := validateCronQueue(&next); err != nil {
+			return err
+		}
+		s.jobs[index] = &next
+		if err := s.save(); err != nil {
+			s.jobs[index] = job
+			return fmt.Errorf("persist cron change: %w", err)
+		}
+		return nil
 	}
-	return false
+	return fmt.Errorf("job %q not found", id)
 }
 
 // updateJobField sets a field on a CronJob by reflection. Returns error for unknown fields.
@@ -353,6 +381,16 @@ func updateJobField(job *CronJob, field string, value any) error {
 	case "mute":
 		if v, ok := value.(bool); ok {
 			job.Mute = v
+			return nil
+		}
+	case "queue_dispatch":
+		if v, ok := value.(bool); ok {
+			job.QueueDispatch = v
+			return nil
+		}
+	case "queue_board_snapshot":
+		if v, ok := value.(string); ok {
+			job.QueueBoardSnapshot = v
 			return nil
 		}
 	case "session_mode":
@@ -580,6 +618,10 @@ func (cs *CronScheduler) UpdateJob(id string, field string, value any) error {
 		}
 	}
 
+	if field == "queue_dispatch" || field == "queue_board_snapshot" {
+		return cs.store.updateFields(id, map[string]any{field: value})
+	}
+
 	// Check if reschedule is needed
 	needsReschedule := field == "cron_expr" || field == "enabled"
 
@@ -697,9 +739,10 @@ func (cs *CronScheduler) runJob(job *CronJob, manual bool) {
 
 	slog.Info("cron: executing job", "id", job.ID, "project", job.Project, "manual", manual, "prompt", truncateStr(job.Prompt, 60))
 
+	triggeredAt := time.Now()
 	done := make(chan error, 1)
 	go func() {
-		done <- engine.ExecuteCronJob(job)
+		done <- engine.executeCronJobAt(job, triggeredAt)
 	}()
 
 	var err error
@@ -737,7 +780,6 @@ type mutePlatform struct {
 
 func (m *mutePlatform) Reply(_ context.Context, _ any, _ string) error { return nil }
 func (m *mutePlatform) Send(_ context.Context, _ any, _ string) error  { return nil }
-
 
 func GenerateCronID() string {
 	b := make([]byte, 4)

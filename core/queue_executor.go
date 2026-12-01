@@ -24,6 +24,7 @@ type queueTurnRequest struct {
 	NewSession     bool          `json:"new_session"`
 	Prompt         string        `json:"prompt"`
 	Visible        bool          `json:"visible,omitempty"`
+	Mute           bool          `json:"mute,omitempty"`
 	DispatchPrompt string        `json:"dispatch_prompt,omitempty"`
 	StallAfter     time.Duration `json:"stall_after_ns,omitempty"`
 }
@@ -266,7 +267,10 @@ func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager
 	observation.mu.Lock()
 	entry.key = key
 	observation.mu.Unlock()
-	if req.Visible {
+	if req.Mute {
+		platform = &mutePlatform{platform}
+	}
+	if req.Visible && !req.Mute {
 		// Feishu resolves literal @names as well as native mention markup.
 		plain := strings.NewReplacer("@", "＠", "<", "＜").Replace(req.Prompt)
 		if err := platform.Send(engine.ctx, replyCtx, plain); err != nil {

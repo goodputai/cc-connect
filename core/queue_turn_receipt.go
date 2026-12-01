@@ -62,16 +62,29 @@ func (c *queueCenter) prepareDispatchLocked(it *queueItem) {
 	it.DispatchQueue = nil
 	it.DispatchAppendThrough = 0
 	it.DispatchBody = ""
-	if it.Kind != queueKindOrder {
-		return
-	}
+	it.CoalescedCompletions = nil
 	var text strings.Builder
 	text.WriteString(it.Prompt)
+	if it.Kind == queueKindOrder {
+		c.prepareOrderDispatchLocked(it, &text)
+	}
+	if !c.disableQueueBrief {
+		c.prepareCoalescedLocked(it, &text)
+		if it.BoardSnapshot != "" {
+			c.writeBoardSnapshotLocked(it, &text)
+		}
+	}
+	if text.Len() > len(it.Prompt) {
+		it.DispatchBody = text.String()
+	}
+}
+
+func (c *queueCenter) prepareOrderDispatchLocked(it *queueItem, text *strings.Builder) {
 	if it.AppendRetryFor > 0 {
-		fmt.Fprintf(&text, "\n\n这是同一令的续轮。当前已确认读过第 %d 条追加，从现场继续处理未确认的追加，避免重做已经完成的操作。", it.ReadThrough)
+		fmt.Fprintf(text, "\n\n这是同一令的续轮。当前已确认读过第 %d 条追加，从现场继续处理未确认的追加，避免重做已经完成的操作。", it.ReadThrough)
 	}
 	if it.AppendRetryFor > 0 && it.Reason != "" {
-		fmt.Fprintf(&text, "\n\n上轮结项建议待复核：%s", it.Reason)
+		fmt.Fprintf(text, "\n\n上轮结项建议待复核：%s", it.Reason)
 	}
 	if !c.disableAppend {
 		for index, record := range it.Steers {
@@ -81,11 +94,11 @@ func (c *queueCenter) prepareDispatchLocked(it *queueItem) {
 			if record.Number == 0 {
 				record.Number, record.Kind = index+1, queueAppendSupplement
 			}
-			fmt.Fprintf(&text, "\n\n%s", formatQueueAppend(record, false))
+			fmt.Fprintf(text, "\n\n%s", formatQueueAppend(record, false))
 		}
 		if count := it.appendCount(); count != 0 {
 			it.DispatchAppendThrough = count
-			fmt.Fprintf(&text, "\n\n完成时用独立一行 【队列处理】{\"read_through\":%d} 回报确已阅读的最新追加序号。", count)
+			fmt.Fprintf(text, "\n\n完成时用独立一行 【队列处理】{\"read_through\":%d} 回报确已阅读的最新追加序号。", count)
 		}
 	}
 	if !c.disableQueueBrief {
@@ -113,12 +126,9 @@ func (c *queueCenter) prepareDispatchLocked(it *queueItem) {
 	}
 	if len(it.DispatchQueue) != 0 {
 		brief, _ := json.Marshal(it.DispatchQueue)
-		fmt.Fprintf(&text, "\n\n【本会话全部待办｜当前令 %s｜工作线 %s｜批次 %s】\n%s\n", it.ID, it.Line, it.batchName(), brief)
+		fmt.Fprintf(text, "\n\n【本会话全部待办｜当前令 %s｜工作线 %s｜批次 %s】\n%s\n", it.ID, it.Line, it.batchName(), brief)
 		text.WriteString("待办摘要仅供核对。可通过 GET /v1/queue/items/{id} 查看原令与追加。同线同批才能合并。同线较新的令可以取代旧令，必须说明依据。其余待办留在队列。\n" +
 			"在最终回复用独立一行 【队列处理】{\"read_through\":0,\"items\":[{\"id\":\"实际令号\",\"action\":\"done\",\"reason\":\"完成证据\",\"read_through\":0}]} 逐条回报实际处理。判取代用 action=superseded，另填 superseded_by 和 reason。")
-	}
-	if text.Len() > len(it.Prompt) {
-		it.DispatchBody = text.String()
 	}
 }
 
@@ -150,6 +160,7 @@ func (c *queueCenter) continueAfterAppendLocked(it *queueItem, body queueTurnRep
 		next.assign(&queueSource{Instance: it.Instance, Project: it.Project, SessionKey: it.SessionKey})
 	}
 	next.Status, next.DispatchedAt, next.FinishedAt = queueStatusQueued, nil, nil
+	next.CoalescedCompletions = nil
 	next.RestartPending, next.CheckRestart = false, false
 	next.Tail, next.ReplyMessageID = finalReplyTail(body.Tail), body.ReplyMessageID
 	next.clearStall()
@@ -237,6 +248,7 @@ func (c *queueCenter) finishQueueTurnLocked(it *queueItem, body queueTurnReport,
 		wakes = append(wakes, c.prepareWakeLocked(item, item.Source, ":receipt:"+it.ID+":"+it.Attempt, wakes))
 	}
 	changes, wakes = c.queueCancellationEffectsLocked(changes, wakes, views)
+	changes = c.finishCoalescedLocked(next, changes)
 	return c.commitWakesLocked("queue receipt applied", changes, wakes)
 }
 

@@ -336,17 +336,42 @@ func (s *APIServer) handleSessions(w http.ResponseWriter, r *http.Request) {
 
 // CronAddRequest is the JSON body for POST /cron/add.
 type CronAddRequest struct {
-	Project     string `json:"project"`
-	SessionKey  string `json:"session_key"`
-	CronExpr    string `json:"cron_expr"`
-	Prompt      string `json:"prompt"`
-	Exec        string `json:"exec"`
-	WorkDir     string `json:"work_dir"`
-	Description string `json:"description"`
-	Silent      *bool  `json:"silent,omitempty"`
-	SessionMode string `json:"session_mode,omitempty"`
-	Mode        string `json:"mode,omitempty"`
-	TimeoutMins *int   `json:"timeout_mins,omitempty"`
+	Project            string `json:"project"`
+	SessionKey         string `json:"session_key"`
+	CronExpr           string `json:"cron_expr"`
+	Prompt             string `json:"prompt"`
+	Exec               string `json:"exec"`
+	WorkDir            string `json:"work_dir"`
+	Description        string `json:"description"`
+	Silent             *bool  `json:"silent,omitempty"`
+	Mute               bool   `json:"mute,omitempty"`
+	QueueDispatch      bool   `json:"queue_dispatch,omitempty"`
+	QueueBoardSnapshot string `json:"queue_board_snapshot,omitempty"`
+	SessionMode        string `json:"session_mode,omitempty"`
+	Mode               string `json:"mode,omitempty"`
+	TimeoutMins        *int   `json:"timeout_mins,omitempty"`
+}
+
+func (req CronAddRequest) newJob(project, sessionKey string) *CronJob {
+	return &CronJob{
+		ID:                 GenerateCronID(),
+		Project:            project,
+		SessionKey:         sessionKey,
+		CronExpr:           req.CronExpr,
+		Prompt:             req.Prompt,
+		Exec:               req.Exec,
+		WorkDir:            req.WorkDir,
+		Description:        req.Description,
+		Enabled:            true,
+		Silent:             req.Silent,
+		Mute:               req.Mute,
+		QueueDispatch:      req.QueueDispatch,
+		QueueBoardSnapshot: req.QueueBoardSnapshot,
+		SessionMode:        NormalizeCronSessionMode(req.SessionMode),
+		Mode:               req.Mode,
+		TimeoutMins:        req.TimeoutMins,
+		CreatedAt:          time.Now(),
+	}
 }
 
 func (s *APIServer) handleCronAdd(w http.ResponseWriter, r *http.Request) {
@@ -412,22 +437,7 @@ func (s *APIServer) handleCronAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	job := &CronJob{
-		ID:          GenerateCronID(),
-		Project:     project,
-		SessionKey:  sessionKey,
-		CronExpr:    req.CronExpr,
-		Prompt:      req.Prompt,
-		Exec:        req.Exec,
-		WorkDir:     req.WorkDir,
-		Description: req.Description,
-		Enabled:     true,
-		Silent:      req.Silent,
-		SessionMode: NormalizeCronSessionMode(req.SessionMode),
-		Mode:        req.Mode,
-		TimeoutMins: req.TimeoutMins,
-	}
-	job.CreatedAt = time.Now()
+	job := req.newJob(project, sessionKey)
 
 	if err := s.cron.AddJob(job); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)

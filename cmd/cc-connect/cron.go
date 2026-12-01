@@ -57,9 +57,9 @@ func closeCronResponseBody(body io.Closer) {
 }
 
 func runCronAdd(args []string) {
-	var project, sessionKey, cronExpr, prompt, execCmd, desc, dataDir, sessionMode string
+	var project, sessionKey, cronExpr, prompt, execCmd, desc, dataDir, sessionMode, boardSnapshot string
 	var timeoutMins *int
-	var silent bool
+	var silent, mute, queueDispatch bool
 
 	var positional []string
 	for i := 0; i < len(args); i++ {
@@ -116,6 +116,17 @@ func runCronAdd(args []string) {
 			}
 		case "--silent":
 			silent = true
+		case "--mute":
+			mute = true
+		case "--queue-dispatch":
+			queueDispatch = true
+		case "--queue-board-snapshot":
+			if i+1 == len(args) || strings.HasPrefix(args[i+1], "--") {
+				fmt.Fprintln(os.Stderr, "Error: --queue-board-snapshot requires a board name")
+				os.Exit(1)
+			}
+			i++
+			boardSnapshot = args[i]
 		case "--help", "-h":
 			printCronAddUsage()
 			return
@@ -168,6 +179,15 @@ func runCronAdd(args []string) {
 	}
 	if silent {
 		body["silent"] = true
+	}
+	if mute {
+		body["mute"] = true
+	}
+	if queueDispatch {
+		body["queue_dispatch"] = true
+	}
+	if boardSnapshot != "" {
+		body["queue_board_snapshot"] = boardSnapshot
 	}
 	if sessionMode != "" {
 		body["session_mode"] = sessionMode
@@ -288,6 +308,12 @@ func runCronList(args []string) {
 			}
 			if len(display) > 60 {
 				display = display[:60] + "..."
+			}
+		}
+		if queueDispatch, _ := j["queue_dispatch"].(bool); queueDispatch {
+			display += " [queue]"
+			if board, _ := j["queue_board_snapshot"].(string); board != "" {
+				display += " [snapshot " + board + "]"
 			}
 		}
 		fmt.Printf("  %s %s  %s  %s\n", enabled, id, expr, display)
@@ -452,6 +478,14 @@ func runCronInfo(args []string) {
 		}
 		val, ok := result[field]
 		if !ok {
+			switch field {
+			case "queue_dispatch":
+				val, ok = false, true
+			case "queue_board_snapshot":
+				val, ok = "", true
+			}
+		}
+		if !ok {
 			fmt.Fprintf(os.Stderr, "Error: field '%s' not found\n", field)
 			fmt.Fprintln(os.Stderr, "Available fields:")
 			for k := range result {
@@ -482,6 +516,7 @@ func runCronEdit(args []string) {
 	var dataDir string
 	var id, field string
 	var valueStr string
+	var hasValue bool
 
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -498,8 +533,8 @@ func runCronEdit(args []string) {
 				id = args[i]
 			} else if field == "" {
 				field = args[i]
-			} else if valueStr == "" {
-				valueStr = args[i]
+			} else if !hasValue {
+				valueStr, hasValue = args[i], true
 			}
 		}
 	}
@@ -514,7 +549,7 @@ func runCronEdit(args []string) {
 		fmt.Fprintln(os.Stderr, "Run 'cc-connect cron edit --help' for usage.")
 		os.Exit(1)
 	}
-	if valueStr == "" {
+	if !hasValue || (valueStr == "" && field != "queue_board_snapshot") {
 		fmt.Fprintln(os.Stderr, "Error: value is required")
 		fmt.Fprintln(os.Stderr, "Run 'cc-connect cron edit --help' for usage.")
 		os.Exit(1)
@@ -569,7 +604,7 @@ func runCronEdit(args []string) {
 // regression test in cron_edit_test.go.
 func parseCronEditValue(field, valueStr string) (any, error) {
 	switch field {
-	case "enabled", "mute", "silent":
+	case "enabled", "mute", "silent", "queue_dispatch":
 		v, err := strconv.ParseBool(valueStr)
 		if err != nil {
 			return nil, fmt.Errorf("%s must be true or false", field)
@@ -629,6 +664,9 @@ Options:
       --session-mode <mode>  reuse (default) or new-per-run — fresh agent session each run
       --timeout-mins <n>     Max minutes to wait per run (0 = no limit; default 30 if omitted)
       --silent               Suppress cron start notification
+      --mute                 Suppress all chat messages
+      --queue-dispatch       Enqueue the prompt in the center queue
+      --queue-board-snapshot <A|B|DH>  Include the board when dispatch starts
       --data-dir <path>      Data directory (default: ~/.cc-connect)
   -h, --help                 Show this help
 
@@ -672,6 +710,8 @@ Editable Fields (bool: true/false):
   enabled       Enable or disable the task
   mute          Suppress all messages
   silent        Suppress start notification
+  queue_dispatch      Enqueue prompt jobs in the center queue (true/false)
+  queue_board_snapshot  A, B, DH, or an empty string to clear
 
 Editable Fields (int: number):
   timeout_mins  Max minutes per run (0 = no limit)

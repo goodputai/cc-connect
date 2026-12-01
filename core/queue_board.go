@@ -147,9 +147,16 @@ func ParseQueueDue(s string) (time.Time, error) {
 	return time.Time{}, errors.New("due must be RFC3339, YYYY-MM-DD HH:MM or YYYY-MM-DD (Beijing)")
 }
 
+func validQueueBoard(board string) bool {
+	return board == "" || board == "A" || board == "B" || board == "DH"
+}
+
 func (it *queueItem) validateBoard() error {
-	if it.Board != "" && it.Board != "A" && it.Board != "B" && it.Board != "DH" {
+	if !validQueueBoard(it.Board) {
 		return errors.New("board must be A, B or DH")
+	}
+	if !validQueueBoard(it.BoardSnapshot) {
+		return fmt.Errorf("board_snapshot must be A, B or DH")
 	}
 	_, err := ParseQueueDue(it.Due)
 	return err
@@ -309,6 +316,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	}
 	if req.State != "" && req.State != next.Status {
 		next.Status = req.State
+		next.CoalescedCompletions = nil
 		next.CheckRestart, next.RestartPending = false, false
 		switch next.Status {
 		case queueStatusRunning:

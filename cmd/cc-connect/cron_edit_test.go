@@ -23,13 +23,16 @@ func TestParseCronEditValue(t *testing.T) {
 		want      any
 		wantError bool
 	}{
-		// Bool fields — all three must round-trip as bool, not string.
+		// Boolean fields must round-trip as JSON booleans.
 		{"enabled true", "enabled", "true", true, false},
 		{"enabled false", "enabled", "false", false, false},
 		{"mute true", "mute", "true", true, false},
 		{"silent true (regression)", "silent", "true", true, false},
 		{"silent false (regression)", "silent", "false", false, false},
 		{"silent invalid", "silent", "yes please", nil, true},
+		{"queue dispatch true", "queue_dispatch", "true", true, false},
+		{"queue dispatch false", "queue_dispatch", "false", false, false},
+		{"queue dispatch invalid", "queue_dispatch", "maybe", nil, true},
 
 		// Numeric field.
 		{"timeout_mins zero", "timeout_mins", "0", 0, false},
@@ -40,6 +43,8 @@ func TestParseCronEditValue(t *testing.T) {
 		{"cron_expr string", "cron_expr", "0 6 * * *", "0 6 * * *", false},
 		{"description string", "description", "Daily standup", "Daily standup", false},
 		{"session_mode string", "session_mode", "reuse", "reuse", false},
+		{"queue board snapshot", "queue_board_snapshot", "A", "A", false},
+		{"clear queue board snapshot", "queue_board_snapshot", "", "", false},
 		{"unknown field defaults to string", "made_up_field", "anything", "anything", false},
 	}
 
