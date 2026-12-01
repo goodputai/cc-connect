@@ -38,15 +38,21 @@ type antigravitySession struct {
 	alive            atomic.Bool
 	permissionBridge *agyPermissionBridge
 
-	mu   sync.Mutex
-	turn *agyTurn
+	mu        sync.Mutex
+	turn      *agyTurn
+	lastUsage *core.ContextUsage
 }
 
+const agyDefaultContextWindow = 1048576
+
 type agyTurn struct {
-	files     []string
-	timer     *time.Timer
-	timeout   bool
-	firstText bool
+	files         []string
+	timer         *time.Timer
+	timeout       bool
+	firstText     bool
+	stepUsage     agyUsage
+	hasStepUsage  bool
+	seenStepUsage map[int]struct{}
 }
 
 type agyUsage struct {
@@ -59,9 +65,12 @@ type agyEvent struct {
 	Event          string `json:"event"`
 	ConversationID string `json:"conversation_id"`
 	StepUpdate     *struct {
-		ConversationID string `json:"conversation_id"`
-		Type           string `json:"step_type"`
-		TextDelta      string `json:"text_delta"`
+		ConversationID string    `json:"conversation_id"`
+		StepIndex      int       `json:"step_index"`
+		State          string    `json:"state"`
+		Type           string    `json:"step_type"`
+		TextDelta      string    `json:"text_delta"`
+		Usage          *agyUsage `json:"usage"`
 	} `json:"step_update"`
 	Result *struct {
 		ConversationID string   `json:"conversation_id"`
@@ -364,11 +373,45 @@ func (as *antigravitySession) handleReadLoopLine(line []byte, usage *agyUsage) {
 			return
 		}
 		as.setConversationID(step.ConversationID)
+		if step.Type == "checkpoint" && (step.State == "" || step.State == "DONE") {
+			as.mu.Lock()
+			as.lastUsage = nil
+			as.mu.Unlock()
+		} else if step.Usage != nil && (step.Usage.Input > 0 || step.Usage.CacheRead > 0 || step.Usage.Output > 0) {
+			as.mu.Lock()
+			if turn := as.turn; turn != nil {
+				if turn.seenStepUsage == nil {
+					turn.seenStepUsage = make(map[int]struct{})
+				}
+				if _, dup := turn.seenStepUsage[step.StepIndex]; !dup {
+					turn.seenStepUsage[step.StepIndex] = struct{}{}
+					turn.stepUsage.Input += step.Usage.Input
+					turn.stepUsage.Output += step.Usage.Output
+					turn.stepUsage.CacheRead += step.Usage.CacheRead
+					turn.hasStepUsage = true
+				}
+			}
+			if used := step.Usage.Input + step.Usage.CacheRead; used > 0 {
+				as.lastUsage = &core.ContextUsage{
+					UsedTokens:        used,
+					TotalTokens:       used + step.Usage.Output,
+					InputTokens:       step.Usage.Input,
+					CachedInputTokens: step.Usage.CacheRead,
+					OutputTokens:      step.Usage.Output,
+					ContextWindow:     agyDefaultContextWindow,
+				}
+			}
+			as.mu.Unlock()
+		}
 		if step.Type == "agent_response" && step.TextDelta != "" {
 			as.mu.Lock()
 			if turn := as.turn; turn != nil && !turn.firstText && strings.TrimSpace(step.TextDelta) != "" {
 				turn.firstText = true
-				slog.Debug("antigravitySession: first response text", "pid", as.cmd.Process.Pid, "session_id", as.CurrentSessionID())
+				pid := 0
+				if as.cmd != nil && as.cmd.Process != nil {
+					pid = as.cmd.Process.Pid
+				}
+				slog.Debug("antigravitySession: first response text", "pid", pid, "session_id", as.CurrentSessionID())
 			}
 			as.mu.Unlock()
 			as.emit(core.Event{Type: core.EventText, Content: step.TextDelta, SessionID: as.CurrentSessionID()})
@@ -384,11 +427,19 @@ func (as *antigravitySession) handleReadLoopLine(line []byte, usage *agyUsage) {
 			return
 		}
 		tokens := result.Usage
+		inTok := max(0, tokens.Input-usage.Input)
+		outTok := max(0, tokens.Output-usage.Output)
+		cacheTok := max(0, tokens.CacheRead-usage.CacheRead)
+		if turn.hasStepUsage {
+			inTok = turn.stepUsage.Input
+			outTok = turn.stepUsage.Output
+			cacheTok = turn.stepUsage.CacheRead
+		}
 		event := core.Event{
 			Type: core.EventResult, Content: result.Response, Done: true, SessionID: as.CurrentSessionID(),
-			InputTokens:          max(0, tokens.Input-usage.Input),
-			OutputTokens:         max(0, tokens.Output-usage.Output),
-			CacheReadInputTokens: max(0, tokens.CacheRead-usage.CacheRead),
+			InputTokens:          inTok,
+			OutputTokens:         outTok,
+			CacheReadInputTokens: cacheTok,
 		}
 		*usage = tokens
 		if turn.timeout {
@@ -457,6 +508,16 @@ func (as *antigravitySession) Events() <-chan core.Event {
 func (as *antigravitySession) CurrentSessionID() string {
 	v, _ := as.chatID.Load().(string)
 	return v
+}
+
+func (as *antigravitySession) GetContextUsage() *core.ContextUsage {
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	if as.lastUsage == nil {
+		return nil
+	}
+	cp := *as.lastUsage
+	return &cp
 }
 
 func (as *antigravitySession) Alive() bool {

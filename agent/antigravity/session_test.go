@@ -304,3 +304,51 @@ func TestAntigravitySession_NonDefaultModes(t *testing.T) {
 		})
 	}
 }
+
+func TestAgent_CompressCommand(t *testing.T) {
+	a := &Agent{}
+	if got := a.CompressCommand(); got != "/compact" {
+		t.Fatalf("CompressCommand() = %q, want /compact", got)
+	}
+}
+
+func TestAntigravitySession_ContextUsageAndCheckpointReset(t *testing.T) {
+	as := &antigravitySession{
+		events: make(chan core.Event, 16),
+		done:   make(chan struct{}),
+		ctx:    context.Background(),
+	}
+	as.chatID.Store("conv-resumed")
+	as.turn = &agyTurn{}
+	var cumulative agyUsage
+
+	// Simulated resumed turn: step_update has real incremental step usage, while
+	// result.usage carries lifetime cumulative totals (40M+).
+	as.handleReadLoopLine([]byte(`{"event":"step_update","step_update":{"conversation_id":"conv-resumed","step_index":101,"state":"DONE","step_type":"agent_response","text_delta":"ok","usage":{"input_tokens":15000,"output_tokens":300,"cache_read_tokens":195000}}}`), &cumulative)
+	cu := as.GetContextUsage()
+	if cu == nil || cu.UsedTokens != 210000 || cu.InputTokens != 15000 || cu.CachedInputTokens != 195000 {
+		t.Fatalf("unexpected ContextUsage before compact: %+v", cu)
+	}
+
+	as.handleReadLoopLine([]byte(`{"event":"result","result":{"conversation_id":"conv-resumed","status":"SUCCESS","response":"ok","usage":{"input_tokens":40315256,"output_tokens":2241833,"cache_read_tokens":372594484}}}`), &cumulative)
+	// Drain text event then verify result uses step usage, not 40M cumulative spike.
+	var res core.Event
+	for {
+		ev := <-as.events
+		if ev.Type == core.EventResult {
+			res = ev
+			break
+		}
+	}
+	if res.InputTokens != 15000 || res.OutputTokens != 300 || res.CacheReadInputTokens != 195000 {
+		t.Fatalf("resumed turn leaked cumulative usage: %+v", res)
+	}
+
+	// Simulated /compact turn emits a checkpoint step, clearing cached context usage.
+	as.turn = &agyTurn{}
+	as.handleReadLoopLine([]byte(`{"event":"step_update","step_update":{"conversation_id":"conv-resumed","step_index":103,"state":"DONE","step_type":"checkpoint","usage":{"input_tokens":3000,"output_tokens":500,"cache_read_tokens":207000}}}`), &cumulative)
+	if cu := as.GetContextUsage(); cu != nil {
+		t.Fatalf("expected nil ContextUsage after checkpoint, got %+v", cu)
+	}
+	as.handleReadLoopLine([]byte(`{"event":"result","result":{"conversation_id":"conv-resumed","status":"SUCCESS","response":"","usage":{"input_tokens":40318256,"output_tokens":2242333,"cache_read_tokens":372801484}}}`), &cumulative)
+}

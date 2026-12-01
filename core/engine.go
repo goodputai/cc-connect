@@ -6007,10 +6007,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			contextEstimate := estimateTokensWithPendingAssistant(session.GetHistory(0), baseResponse)
 
-			// Evaluate auto-compress trigger (token estimate on user+assistant text,
-			// including this turn's assistant reply before it is appended to history).
+			// Evaluate auto-compress trigger. Prefer the agent session's reported
+			// real context occupancy (which includes tool outputs and cache reads
+			// and drops immediately after /compact), falling back to the text
+			// history estimate when the session does not report context usage.
 			if e.autoCompressEnabled && e.autoCompressMaxTokens > 0 {
 				estimate := contextEstimate
+				if realUsed := contextUsageUsedTokens(replyFooterSessionContextUsage(state.agentSession)); realUsed > 0 {
+					estimate = realUsed
+				}
 				now := time.Now()
 				state.mu.Lock()
 				last := state.lastAutoCompressAt
@@ -8367,6 +8372,22 @@ func formatReplyFooterUsage(report *UsageReport, i18n *I18n) string {
 		remaining = 100
 	}
 	return i18n.Tf(MsgReplyFooterRemaining, remaining)
+}
+
+func contextUsageUsedTokens(usage *ContextUsage) int {
+	if usage == nil {
+		return 0
+	}
+	if usage.UsedTokens > 0 {
+		return usage.UsedTokens
+	}
+	if usage.InputTokens > 0 || usage.CachedInputTokens > 0 || usage.CacheCreationInputTokens > 0 {
+		return usage.InputTokens + usage.CachedInputTokens + usage.CacheCreationInputTokens
+	}
+	if usage.TotalTokens > 0 {
+		return usage.TotalTokens
+	}
+	return 0
 }
 
 func replyFooterSessionContextUsage(session AgentSession) *ContextUsage {
