@@ -880,7 +880,8 @@ func (c *queueCenter) step(ctx context.Context) {
 }
 
 func (c *queueCenter) checkRunningLocked(it *queueItem, view queueView, now time.Time) bool {
-	if c.resumeAfterRestart && it.Kind == queueKindOrder && queueExecutionRestarted(it, view) {
+	resumable := c.resumeAfterRestart && (it.Kind == queueKindOrder || it.Kind == queueKindCompletion)
+	if resumable && queueExecutionRestarted(it, view) {
 		return c.resumeRestartLocked(it)
 	}
 	if it.StopRequestedAt != nil && !it.StopFailed {
@@ -905,7 +906,7 @@ func (c *queueCenter) checkRunningLocked(it *queueItem, view queueView, now time
 			reason = "lost-finish: executor unreachable"
 		}
 	}
-	if reason == "lost-finish: executor unreachable" && c.resumeAfterRestart && it.Kind == queueKindOrder {
+	if reason == "lost-finish: executor unreachable" && resumable {
 		next := c.failedItem(it, reason)
 		next.CheckRestart = true
 		return c.persistFailedItemLocked(next, reason)
@@ -942,9 +943,13 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 		req.DispatchPrompt = snapshot.DispatchBody
 	}
 	if snapshot.RestartPending {
-		req.Prompt = "从工作树和 run 现场续做。\n\n" + req.Prompt
+		prefix := "从工作树和 run 现场续做。\n\n"
+		if snapshot.Kind == queueKindCompletion {
+			prefix = "上次处理回执因服务重启中断，请核对现场后继续处理。\n\n"
+		}
+		req.Prompt = prefix + req.Prompt
 		if req.DispatchPrompt != "" {
-			req.DispatchPrompt = "从工作树和 run 现场续做。\n\n" + req.DispatchPrompt
+			req.DispatchPrompt = prefix + req.DispatchPrompt
 		}
 	}
 	report, status, err := c.startTurn(ctx, snapshot.Instance, req)

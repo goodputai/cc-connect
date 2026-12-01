@@ -705,13 +705,13 @@ Editable Fields (string):
   work_dir      Working directory for exec
   description   Short description
   session_mode  reuse or new_per_run
+  queue_board_snapshot  A, B, DH, or an empty string to clear
 
 Editable Fields (bool: true/false):
   enabled       Enable or disable the task
   mute          Suppress all messages
   silent        Suppress start notification
   queue_dispatch      Enqueue prompt jobs in the center queue (true/false)
-  queue_board_snapshot  A, B, DH, or an empty string to clear
 
 Editable Fields (int: number):
   timeout_mins  Max minutes per run (0 = no limit)

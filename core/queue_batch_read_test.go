@@ -361,21 +361,47 @@ func TestQueueBoardSnapshotCapsRowsAndBytes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newQCEnv(t, t.TempDir())
 			head := e.mustEnqueue("snapshot", func(req *queueEnqueueRequest) { req.BoardSnapshot = "A" })
+			var overdueID string
 			for i := range 45 {
-				if _, _, err := e.c.enqueue(queueEnqueueRequest{IdempotencyKey: "snapshot-" + string(rune('a'+i)),
-					Title: "board item", Line: tc.line, Board: &queueBoard{Name: "A"}}); err != nil {
+				req := queueEnqueueRequest{IdempotencyKey: "snapshot-" + string(rune('a'+i)),
+					Title: "board item", Priority: "P1", Line: tc.line, Board: &queueBoard{Name: "A"}}
+				if i == 44 {
+					req.Due, req.Priority = e.clock.Add(-time.Minute).Format(time.RFC3339), "P3"
+				}
+				res, _, err := e.c.enqueue(req)
+				if err != nil {
 					t.Fatal(err)
+				}
+				if i == 44 {
+					overdueID = res.ID
 				}
 			}
 			e.c.step(context.Background())
 			item := e.c.lookup(head)
 			snapshot := strings.TrimPrefix(item.DispatchBody, item.Prompt)
 			count := strings.Count(snapshot, "{\"id\":")
+			_, firstRow, _ := strings.Cut(strings.TrimSpace(snapshot), "\n")
+			if !strings.HasPrefix(firstRow, `{"id":"`+overdueID+`"`) {
+				t.Fatalf("the overdue row was not first before truncation: %s", snapshot)
+			}
 			if len(snapshot) > queueSnapshotBytes || !strings.Contains(snapshot, "共 45 条") ||
 				!strings.Contains(snapshot, "已截断") || (tc.shown > 0 && count != tc.shown) ||
 				(tc.shown == 0 && (count == 0 || count >= queueSnapshotLimit)) {
 				t.Fatalf("invalid snapshot cap: rows=%d bytes=%d, want %d rows or byte truncation", count, len(snapshot), tc.shown)
 			}
 		})
+	}
+}
+
+func TestQueueBoardSnapshotDisabled(t *testing.T) {
+	e := newQCEnv(t, t.TempDir())
+	e.c.disableQueueBrief = true
+	head := e.mustEnqueue("snapshot disabled", func(req *queueEnqueueRequest) { req.BoardSnapshot = "A" })
+	if _, _, err := e.c.enqueue(queueEnqueueRequest{IdempotencyKey: "board-row", Title: "confined to board", Board: &queueBoard{Name: "A"}}); err != nil {
+		t.Fatal(err)
+	}
+	e.c.step(context.Background())
+	if len(e.sent) != 1 || e.sent[0].ItemID != head || e.sent[0].DispatchPrompt != "" {
+		t.Fatalf("disabled board snapshot leaked into dispatch: %+v", e.sent)
 	}
 }

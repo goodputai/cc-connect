@@ -52,10 +52,10 @@ func (p *queueRemote) enqueueCron(ctx context.Context, req queueEnqueueRequest) 
 	}
 	var report queueEnqueueResponse
 	if err := json.NewDecoder(res.Body).Decode(&report); err != nil {
-		return queueEnqueueResponse{}, 0, fmt.Errorf("decode cron enqueue acknowledgement: %w", err)
+		return queueEnqueueResponse{}, res.StatusCode, fmt.Errorf("decode cron enqueue acknowledgement: %w", err)
 	}
 	if !validQueueItemID(report.ID) {
-		return queueEnqueueResponse{}, 0, fmt.Errorf("queue returned no item ID")
+		return queueEnqueueResponse{}, res.StatusCode, fmt.Errorf("queue returned no item ID")
 	}
 	return report, res.StatusCode, nil
 }
@@ -75,8 +75,8 @@ func (e *Engine) cronAgentPrompt(prompt string) string {
 
 func (e *Engine) tryQueueCron(job *CronJob, triggeredAt time.Time) (bool, error) {
 	queue := e.cronQueue.Load()
-	if queue == nil {
-		slog.Warn("cron: queue unavailable; executing locally", "job", job.ID, "reason", "queue executor not configured")
+	if queue == nil || queue.instance == "" {
+		slog.Warn("cron: queue unavailable; executing locally", "job", job.ID, "reason", "queue executor instance not configured")
 		return false, nil
 	}
 	// Register a lane before enqueueing, including jobs that run before the
@@ -84,8 +84,10 @@ func (e *Engine) tryQueueCron(job *CronJob, triggeredAt time.Time) (bool, error)
 	_, manager := e.sessionContextForKey(job.SessionKey)
 	manager.GetOrCreateActive(job.SessionKey)
 	silent := job.Silent != nil && *job.Silent
+	newSession := job.UsesNewSessionPerRun()
 	if e.cronScheduler != nil {
 		silent = e.cronScheduler.IsSilent(job)
+		newSession = e.cronScheduler.UsesNewSession(job)
 	}
 	title := strings.TrimSpace(job.Description)
 	if title == "" {
@@ -97,7 +99,7 @@ func (e *Engine) tryQueueCron(job *CronJob, triggeredAt time.Time) (bool, error)
 		Executor:       &queueSource{Instance: queue.instance, Project: job.Project, SessionKey: job.SessionKey},
 		// Patrols can read queued P2 receipts in the same turn.
 		Priority: "P1", Prompt: e.cronAgentPrompt(job.Prompt), Title: title, Line: line,
-		BoardSnapshot: job.QueueBoardSnapshot, NewSession: NormalizeCronSessionMode(job.SessionMode) == "new_per_run",
+		BoardSnapshot: job.QueueBoardSnapshot, NewSession: newSession,
 		Visible: &queueVisible{PostToChat: !silent && !job.Mute, Mute: job.Mute},
 	}
 	report, status, err := queue.enqueue(e.ctx, req)
@@ -127,7 +129,7 @@ func (c *queueCenter) reuseCronLocked(it *queueItem, lane []*queueItem, prefix s
 	}
 	for _, pending := range lane {
 		if pending.Kind != queueKindOrder || pending.StartedAt != nil || pending.ExecutionStartedAt != nil ||
-			cronQueuePrefix(pending.IdempotencyKey) != prefix {
+			cronQueuePrefix(pending.IdempotencyKey) != prefix || !c.queueItemDispatchableLocked(pending) {
 			continue
 		}
 		if key > pending.IdempotencyKey && key > pending.CronCoveredThrough {

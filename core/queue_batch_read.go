@@ -80,14 +80,12 @@ type queueSnapshotRow struct {
 	Tail           string `json:"tail,omitempty"`
 }
 
-func snapshotQueueRow(it *queueItem, now time.Time) queueSnapshotRow {
+func snapshotQueueRow(it *queueItem, now time.Time, overdue bool) queueSnapshotRow {
 	row := queueSnapshotRow{ID: it.ID, State: it.Status, Line: queueSummary(it.Line), Batch: queueSummary(it.batchName())}
 	if it.Status == queueStatusDone || it.Status == queueStatusCancelled {
 		row.Result, row.Finished, row.Tail = it.Result, it.FinishedAt.Format(time.RFC3339), queueSummary(it.Tail)
 		return row
 	}
-	due, _ := ParseQueueDue(it.Due)
-	overdue := !due.IsZero() && due.Before(now)
 	seconds, appends := int64(0), it.appendCount()
 	if it.Status == queueStatusRunning {
 		for _, started := range []*time.Time{it.ExecutionStartedAt, it.StartedAt, it.DispatchedAt} {
@@ -108,6 +106,7 @@ func snapshotQueueRow(it *queueItem, now time.Time) queueSnapshotRow {
 func (c *queueCenter) writeBoardSnapshotLocked(dispatch *queueItem, text *strings.Builder) {
 	now := c.now()
 	var open, recent []*queueItem
+	overdue := make(map[string]bool)
 	for _, item := range c.items {
 		if item.Board != dispatch.BoardSnapshot {
 			continue
@@ -118,6 +117,10 @@ func (c *queueCenter) writeBoardSnapshotLocked(dispatch *queueItem, text *string
 		switch item.Status {
 		case queueStatusRunning, queueStatusQueued:
 			open = append(open, item)
+			due, _ := ParseQueueDue(item.Due)
+			if !due.IsZero() && due.Before(now) {
+				overdue[item.ID] = true
+			}
 		case queueStatusDone, queueStatusCancelled:
 			if item.FinishedAt != nil && !item.FinishedAt.Before(now.Add(-queueSnapshotRecent)) && !item.FinishedAt.After(now) {
 				recent = append(recent, item)
@@ -127,6 +130,9 @@ func (c *queueCenter) writeBoardSnapshotLocked(dispatch *queueItem, text *string
 	sort.Slice(open, func(i, j int) bool {
 		if open[i].Status != open[j].Status {
 			return open[i].Status == queueStatusRunning
+		}
+		if left, right := overdue[open[i].ID], overdue[open[j].ID]; left != right {
+			return left
 		}
 		if open[i].Priority != open[j].Priority {
 			return open[i].Priority < open[j].Priority
@@ -142,7 +148,7 @@ func (c *queueCenter) writeBoardSnapshotLocked(dispatch *queueItem, text *string
 	var body strings.Builder
 	shown := 0
 	for _, item := range append(open, recent...) {
-		row, _ := json.Marshal(snapshotQueueRow(item, now))
+		row, _ := json.Marshal(snapshotQueueRow(item, now, overdue[item.ID]))
 		if shown == queueSnapshotLimit || body.Len()+len(row)+1 > queueSnapshotBytes-256 {
 			break
 		}

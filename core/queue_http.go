@@ -480,7 +480,9 @@ func (s *APIServer) StartQueueExecutor(cfg QueueExecutorConfig) error {
 	})
 	_, err = s.startQueueHTTP(cfg.Address, mux, func(ctx context.Context) {
 		s.setQueueStallThreshold(stallAfter)
-		s.setCronQueue(&cronQueueDispatch{instance: cfg.Instance, enqueue: center.enqueueCron})
+		if cfg.Instance != "" {
+			s.setCronQueue(&cronQueueDispatch{instance: cfg.Instance, enqueue: center.enqueueCron})
+		}
 		s.queueTurns = newQueueExecutor(s, ctx, center.reportTurn)
 	})
 	return err

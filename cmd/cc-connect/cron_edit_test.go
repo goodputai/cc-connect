@@ -1,6 +1,9 @@
 package main
 
 import (
+	"io"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -65,5 +68,29 @@ func TestParseCronEditValue(t *testing.T) {
 					tt.field, tt.input, got, got, tt.want, tt.want)
 			}
 		})
+	}
+}
+
+func TestCronEditUsageListsBoardSnapshotAsString(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	stdout := os.Stdout
+	os.Stdout = writer
+	defer func() { os.Stdout = stdout }()
+	printCronEditUsage()
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, fields, found := strings.Cut(string(raw), "Editable Fields (string):")
+	textFields, _, _ := strings.Cut(fields, "Editable Fields (bool:")
+	if !found || !strings.Contains(textFields, "queue_board_snapshot") || strings.Contains(textFields, "queue_dispatch") {
+		t.Fatalf("snapshot is not listed as a string field:\n%s", raw)
 	}
 }
