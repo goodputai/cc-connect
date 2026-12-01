@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -621,7 +623,7 @@ func (c *queueCenter) register(mux *http.ServeMux) {
 			fail(w, http.StatusBadRequest, err)
 			return
 		}
-		apiJSON(w, http.StatusOK, items)
+		queueJSONMaybeGzip(w, r, items)
 	})
 	mux.HandleFunc("GET /v1/queue/bottleneck", func(w http.ResponseWriter, r *http.Request) {
 		items, err := c.bottleneck(r.URL.Query())
@@ -629,7 +631,7 @@ func (c *queueCenter) register(mux *http.ServeMux) {
 			fail(w, http.StatusBadRequest, err)
 			return
 		}
-		apiJSON(w, http.StatusOK, items)
+		queueJSONMaybeGzip(w, r, items)
 	})
 	mux.HandleFunc("GET /v1/queue/items/{id}", func(w http.ResponseWriter, r *http.Request) {
 		it := c.lookup(r.PathValue("id"))
@@ -637,7 +639,7 @@ func (c *queueCenter) register(mux *http.ServeMux) {
 			fail(w, http.StatusNotFound, errors.New("item not found"))
 			return
 		}
-		apiJSON(w, http.StatusOK, it)
+		queueJSONMaybeGzip(w, r, it)
 	})
 	c.registerAppend(mux)
 	mux.HandleFunc("POST /v1/queue/items/{id}/steer", func(w http.ResponseWriter, r *http.Request) {
@@ -692,17 +694,52 @@ func (c *queueCenter) register(mux *http.ServeMux) {
 	})
 }
 
-// queueJSONMaybeGzip compresses large session listings (hundreds of rows over a
-// slow overlay link). Go clients send Accept-Encoding: gzip and decode it
-// transparently; old clients without it get plain JSON.
+func queueAcceptsGzip(values []string) bool {
+	var explicit, wildcard bool
+	for _, value := range values {
+		for entry := range strings.SplitSeq(value, ",") {
+			coding, _, _ := strings.Cut(entry, ";")
+			coding = strings.ToLower(strings.TrimSpace(coding))
+			if coding != "gzip" && coding != "*" {
+				continue
+			}
+			_, params, err := mime.ParseMediaType(entry)
+			allowed := err == nil
+			if q, ok := params["q"]; ok {
+				weight, err := strconv.ParseFloat(q, 64)
+				allowed = allowed && err == nil && weight > 0 && weight <= 1
+			}
+			if coding == "gzip" {
+				if !allowed {
+					return false
+				}
+				explicit = true
+			} else {
+				wildcard = wildcard || allowed
+			}
+		}
+	}
+	return explicit || wildcard
+}
+
+// queueJSONMaybeGzip serves the same JSON representation with negotiated
+// compression. HEAD includes the representation headers without encoding a body.
 func queueJSONMaybeGzip(w http.ResponseWriter, r *http.Request, v any) {
-	if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+	w.Header().Add("Vary", "Accept-Encoding")
+	compressed := queueAcceptsGzip(r.Header.Values("Accept-Encoding"))
+	if compressed {
+		w.Header().Set("Content-Encoding", "gzip")
+	}
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if !compressed {
 		apiJSON(w, http.StatusOK, v)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Content-Encoding", "gzip")
-	w.Header().Add("Vary", "Accept-Encoding")
 	w.WriteHeader(http.StatusOK)
 	zw := gzip.NewWriter(w)
 	if err := json.NewEncoder(zw).Encode(v); err != nil {

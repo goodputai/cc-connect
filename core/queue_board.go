@@ -372,11 +372,11 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 }
 
 type queueFilter struct {
-	board, line, state, priority, instance, sessionKey string
-	limit                                              int
-	after                                              int64
-	since, terminalSince                               time.Time
-	open, overdue, includeHistory                      bool
+	board, line, state, priority, instance, sessionKey, kind string
+	limit                                                    int
+	after                                                    int64
+	since, terminalSince                                     time.Time
+	open, overdue, includeHistory, summary                   bool
 }
 
 func newQueueFilter(q map[string][]string, limit int) (queueFilter, error) {
@@ -388,8 +388,20 @@ func newQueueFilter(q map[string][]string, limit int) (queueFilter, error) {
 	}
 	f := queueFilter{
 		board: get("board"), line: get("line"), state: get("state"), priority: get("priority"), limit: limit,
-		instance: get("instance"), sessionKey: get("session_key"),
+		instance: get("instance"), sessionKey: get("session_key"), kind: get("kind"),
 		open: get("open") == "true", overdue: get("overdue") == "true", includeHistory: get("include") == "history",
+	}
+	switch f.kind {
+	case "", queueKindOrder, queueKindCompletion:
+	default:
+		return f, errors.New("unknown kind filter")
+	}
+	switch get("view") {
+	case "", "full":
+	case "summary":
+		f.summary = true
+	default:
+		return f, errors.New("unknown view filter")
 	}
 	if f.state == "" {
 		f.state = queueStateFilter(get("status"))
@@ -442,7 +454,7 @@ func newQueueFilter(q map[string][]string, limit int) (queueFilter, error) {
 func (f queueFilter) matches(it *queueItem, now time.Time) bool {
 	if (f.board != "" && it.Board != f.board) || (f.line != "" && it.Line != f.line) ||
 		(f.state != "" && it.Status != f.state) || (f.priority != "" && it.Priority != f.priority) || (f.instance != "" && it.Instance != f.instance) ||
-		(f.sessionKey != "" && it.SessionKey != f.sessionKey) || it.Seq <= f.after ||
+		(f.sessionKey != "" && it.SessionKey != f.sessionKey) || (f.kind != "" && it.Kind != f.kind) || it.Seq <= f.after ||
 		(!f.since.IsZero() && it.CreatedAt.Before(f.since) && (it.FinishedAt == nil || it.FinishedAt.Before(f.since))) {
 		return false
 	}
@@ -469,7 +481,15 @@ func (f queueFilter) matches(it *queueItem, now time.Time) bool {
 
 func (f queueFilter) listItem(it *queueItem) *queueItem {
 	item := *it
-	if !f.includeHistory {
+	if f.summary {
+		if item.Title == "" && item.Prompt != "" {
+			first, _, _ := strings.Cut(strings.TrimSpace(item.Prompt), "\n")
+			item.Title = queueSummary(first)
+		}
+		item.Prompt, item.DispatchBody, item.Tail = "", "", ""
+		item.DispatchQueue, item.CoalescedCompletions = nil, nil
+		item.Steers, item.Evidence, item.History = nil, nil, nil
+	} else if !f.includeHistory {
 		item.History = nil
 	}
 	return &item
@@ -490,15 +510,17 @@ func (c *queueCenter) list(q map[string][]string) ([]*queueItem, error) {
 			preemptNext[id] = true
 		}
 		if f.matches(it, now) {
-			result = append(result, f.listItem(it))
+			result = append(result, it)
 		}
 	}
 	// Keep seq pagination stable. The board shows declared priority first
 	// across lanes and uses preemption as a tie-breaker.
 	sort.Slice(result, func(i, j int) bool { return result[i].Seq < result[j].Seq })
 	result = result[:min(len(result), f.limit)]
-	for _, it := range result {
-		it.PreemptNext = preemptNext[it.ID]
+	for i, it := range result {
+		item := f.listItem(it)
+		item.PreemptNext = preemptNext[it.ID]
+		result[i] = item
 	}
 	return result, nil
 }
@@ -564,7 +586,7 @@ func (c *queueCenter) bottleneck(q map[string][]string) ([]queueBottleneck, erro
 		if it.LastError != "" {
 			reason += " · " + it.LastError
 		}
-		result = append(result, queueBottleneck{f.listItem(it), dependents, seconds, reason})
+		result = append(result, queueBottleneck{it, dependents, seconds, reason})
 	}
 	sort.Slice(result, func(i, j int) bool {
 		a, b := result[i], result[j]
@@ -579,7 +601,11 @@ func (c *queueCenter) bottleneck(q map[string][]string) ([]queueBottleneck, erro
 		}
 		return a.Item.Seq < b.Item.Seq
 	})
-	return result[:min(len(result), f.limit)], nil
+	result = result[:min(len(result), f.limit)]
+	for i := range result {
+		result[i].Item = f.listItem(result[i].Item)
+	}
+	return result, nil
 }
 
 func queueDependents(id string, reverse map[string][]string) []string {
