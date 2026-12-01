@@ -318,7 +318,7 @@ func TestQueueCenterRestartRecovery(t *testing.T) {
 	if got := r.status(queued); got != queueStatusQueued {
 		t.Fatalf("queued behind live turn = %s", got)
 	}
-	r.finish(alive, "done", "")
+	r.finish(alive, "done", "execution completed")
 	r.c.step(context.Background())
 	if got := r.status(queued); got != queueStatusRunning {
 		t.Fatalf("queued item not pushed after restart: %s", got)
@@ -359,7 +359,7 @@ func TestQueueCenterCompletionWake(t *testing.T) {
 		req.WakeSourceOnFinish = false
 	})
 	e.c.step(context.Background())
-	e.finish(plain, "done", "")
+	e.finish(plain, "done", "execution completed")
 	if got := e.completions(); len(got) != 0 {
 		t.Fatalf("unrequested wake: %+v", got[0])
 	}
@@ -369,14 +369,14 @@ func TestQueueCenterCompletionWake(t *testing.T) {
 	for i := 1; i < queueWakeLimit; i++ {
 		x := e.mustEnqueue("WL"+string(rune('a'+i)), withWake)
 		e.c.step(context.Background())
-		e.finish(x, "done", "")
+		e.finish(x, "done", "execution completed")
 	}
 	if got := len(e.completions()); got != queueWakeLimit-1 {
 		t.Fatalf("wakes within limit = %d, want %d", got, queueWakeLimit-1)
 	}
 	over := e.mustEnqueue("WL-over", withWake)
 	e.c.step(context.Background())
-	e.finish(over, "done", "")
+	e.finish(over, "done", "execution completed")
 	if got := len(e.completions()); got != queueWakeLimit-1 {
 		t.Fatalf("wake past limit was queued: %d", got)
 	}
@@ -389,7 +389,7 @@ func TestQueueCenterCompletionWake(t *testing.T) {
 	e.advance(queueWakeWindow)
 	later := e.mustEnqueue("WL-later", withWake)
 	e.c.step(context.Background())
-	e.finish(later, "done", "")
+	e.finish(later, "done", "execution completed")
 	if got := len(e.completions()); got != queueWakeLimit {
 		t.Fatalf("wake after the window = %d completions, want %d", got, queueWakeLimit)
 	}

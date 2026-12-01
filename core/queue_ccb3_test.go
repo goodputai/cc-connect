@@ -15,7 +15,7 @@ func TestQueueAlwaysWakesSourceForBlockedOrFailed(t *testing.T) {
 		name   string
 		report queueTurnReport
 	}{
-		{"blocked", queueTurnReport{Status: queueReportDone, FirstLine: "【阻塞】需要确认"}},
+		{"blocked", queueTurnReport{Status: queueReportDone, FirstLine: "【阻塞】需要确认", Tail: "【阻塞】需要确认"}},
 		{"failed", queueTurnReport{Status: queueReportFailed, Reason: "executor failed"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

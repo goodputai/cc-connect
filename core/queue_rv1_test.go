@@ -80,6 +80,7 @@ func TestQueueReceiptSelfDoneWithoutLineOrBatch(t *testing.T) {
 	e.c.step(context.Background())
 	if _, err := e.c.report(id, "finished", queueTurnReport{
 		Status:       queueReportDone,
+		Tail:         "current turn finished",
 		QueueReceipt: &queueTurnReceipt{Items: []queueTurnAction{{ID: id, Action: "done", Reason: "finished original order"}}},
 	}); err != nil {
 		t.Fatal(err)
@@ -238,6 +239,7 @@ func TestQueueReceiptRejectedDuringAppendContinuationDoesNotWake(t *testing.T) {
 	}
 	if _, err := e.c.report(id, "finished", queueTurnReport{
 		Status:       queueReportDone,
+		Tail:         "current turn finished",
 		QueueReceipt: &queueTurnReceipt{Items: []queueTurnAction{{ID: peer, Action: "done", Reason: "outside line"}}},
 	}); err != nil {
 		t.Fatal(err)

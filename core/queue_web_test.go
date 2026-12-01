@@ -41,7 +41,7 @@ func TestQueueBoardReadsAndWritesWithoutToken(t *testing.T) {
 		{"POST", "/v1/queue/items", `{"idempotency_key":"anonymous","title":"anonymous write"}`, `"id":"q_`, http.StatusCreated},
 		{"PATCH", itemPath, patch, "operator appended this", http.StatusOK},
 		{"GET", itemPath, "", `"resolved_by":""`, http.StatusOK},
-		{"POST", "/v1/turns/" + id + "/finished", `{"status":"done"}`, `"ok":true`, http.StatusOK},
+		{"POST", "/v1/turns/" + id + "/finished", `{"status":"done","tail":"task delivered"}`, `"ok":true`, http.StatusOK},
 	}
 	for _, tc := range cases {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {

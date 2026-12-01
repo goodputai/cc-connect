@@ -54,7 +54,7 @@ func TestQueueLateDoneAfterLostFinish(t *testing.T) {
 	e.idle(qcProject, qcKey)
 	e.advance(1)
 	e.c.step(ctx)
-	e.c.report(idb, "finished", queueTurnReport{Status: queueReportDone, Attempt: ab, FirstLine: "【阻塞】等 X"})
+	e.c.report(idb, "finished", queueTurnReport{Status: queueReportDone, Attempt: ab, FirstLine: "【阻塞】等 X", Tail: "【阻塞】等 X"})
 	if b := e.c.lookup(idb); b.Result != queueResultBlocked || b.WaitsOn == nil {
 		t.Fatalf("late blocked = %s %+v", b.Result, b.WaitsOn)
 	}
@@ -75,7 +75,7 @@ func TestQueueDoneWithWarningKeepsEvidence(t *testing.T) {
 	e := newQCEnv(t, t.TempDir())
 	id := e.mustEnqueue("WARN", withSourceNoWake) // no wake flag: a warning still reaches the source
 	e.c.step(context.Background())
-	if code, err := e.c.report(id, "finished", queueTurnReport{Status: queueReportDone, Reason: "delivery_unconfirmed"}); code != http.StatusOK {
+	if code, err := e.c.report(id, "finished", queueTurnReport{Status: queueReportDone, Tail: "executor result", Reason: "delivery_unconfirmed"}); code != http.StatusOK {
 		t.Fatalf("HTTP %d %v", code, err)
 	}
 	got := e.c.lookup(id)

@@ -63,12 +63,40 @@ func (o *queueTurnObservation) recordReplyID(id string) {
 	o.mu.Unlock()
 }
 
+// queueFinishStatus also validates completion reports from older executors.
+func queueFinishStatus(status, reason, content string) (string, string) {
+	if status != queueReportDone {
+		return status, reason
+	}
+	if stripped, ok := stripTrailingSilent(content); ok {
+		content = stripped
+	}
+	content = strings.TrimSpace(content)
+	if content != "" && !isSilentReply(content) {
+		placeholder := false
+		for _, translated := range messages[MsgEmptyResponse] {
+			if strings.EqualFold(content, translated) {
+				placeholder = true
+				break
+			}
+		}
+		if !placeholder {
+			return status, reason
+		}
+	}
+	if reason = strings.TrimSpace(reason); reason != "" {
+		return queueReportFailed, "empty_response: " + reason
+	}
+	return queueReportFailed, "empty_response"
+}
+
 func (o *queueTurnObservation) finish(status, reason, content string) {
 	o.once.Do(func() {
 		o.mu.Lock()
 		id := o.replyID
 		o.finished = true
 		o.mu.Unlock()
+		status, reason := queueFinishStatus(status, reason, content)
 		firstLine, _, _ := strings.Cut(content, "\n")
 		if !strings.HasPrefix(firstLine, "【阻塞】") {
 			firstLine = ""

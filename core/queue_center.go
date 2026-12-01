@@ -648,11 +648,7 @@ func (c *queueCenter) doneItem(it *queueItem, body queueTurnReport, evidencePref
 	if waiting, blocked := strings.CutPrefix(body.FirstLine, "【阻塞】"); blocked {
 		next.Result, next.WaitsOn, next.WaitsSince = queueResultBlocked, &queueWaits{Text: strings.TrimSpace(waiting)}, &now
 	}
-	evidence := next.Tail
-	if evidence == "" {
-		evidence = "执行端已上报正常结束"
-	}
-	next.Evidence = append(next.Evidence, evidencePrefix+evidence)
+	next.Evidence = append(next.Evidence, evidencePrefix+next.Tail)
 	if w := strings.TrimSpace(body.Reason); w != "" {
 		next.Evidence = append(next.Evidence, "警告："+w)
 	}
@@ -687,8 +683,11 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 	if event != "started" && event != "finished" {
 		return http.StatusNotFound, errors.New("unknown report")
 	}
-	if event == "finished" && body.Status != queueReportDone && body.Status != queueReportFailed {
-		return http.StatusBadRequest, errors.New("status must be done or failed")
+	if event == "finished" {
+		if body.Status != queueReportDone && body.Status != queueReportFailed {
+			return http.StatusBadRequest, errors.New("status must be done or failed")
+		}
+		body.Status, body.Reason = queueFinishStatus(body.Status, body.Reason, body.Tail)
 	}
 	var views map[string]queueView
 	if event == "finished" && (body.Status == queueReportFailed || (body.QueueReceipt != nil && len(body.QueueReceipt.Items) != 0)) {
