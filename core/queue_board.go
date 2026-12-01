@@ -311,7 +311,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 				return bad("an assigned item requires a prompt")
 			}
 			keepsLane := it.Executor != nil && it.lane() == next.lane()
-			if !keepsLane && len(c.laneOrderLocked(next.lane())) >= queueLaneLimit {
+			if !keepsLane && !queueLaneAdmits(c.laneOrderLocked(next.lane()), next.Priority) {
 				return nil, http.StatusTooManyRequests, errors.New("session queue is full")
 			}
 		}
@@ -336,6 +336,12 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 			}
 		}
 		changed = append(changed, "state")
+	}
+	keepsQueuedLane := it.Status == queueStatusQueued && next.Status == queueStatusQueued &&
+		it.Executor != nil && next.Executor != nil && it.lane() == next.lane()
+	if keepsQueuedLane && isHighQueuePriority(it.Priority) && !isHighQueuePriority(next.Priority) &&
+		len(c.laneOrderLocked(next.lane())) > queueLaneNormalLimit {
+		return nil, http.StatusTooManyRequests, errors.New("session queue is full")
 	}
 	if reason != "" || len(added) != 0 {
 		next.Evidence = queueEvidence(next.Evidence, added, reason)

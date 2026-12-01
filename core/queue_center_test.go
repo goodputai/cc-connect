@@ -190,11 +190,17 @@ func TestQueueCenterEnqueueIdempotentAndRejects(t *testing.T) {
 		}
 	}
 
-	for i := 2; i <= queueLaneLimit; i++ {
+	for i := 2; i <= 16; i++ {
 		e.mustEnqueue("F" + string(rune('a'+i)))
 	}
 	if _, got := e.enqueue("overflow"); got != http.StatusTooManyRequests {
-		t.Fatalf("21st queued item: HTTP %d, want 429", got)
+		t.Fatalf("17th ordinary queued item: HTTP %d, want 429", got)
+	}
+	for index, priority := range []string{"P0", "P1", "P1", "high"} {
+		e.mustEnqueue("reserved-"+string(rune('a'+index)), func(r *queueEnqueueRequest) { r.Priority = priority })
+	}
+	if _, got := e.enqueue("urgent overflow", func(r *queueEnqueueRequest) { r.Priority = "P0" }); got != http.StatusTooManyRequests {
+		t.Fatalf("21st queued item with reserved slots occupied: HTTP %d, want 429", got)
 	}
 
 	e.reach = false

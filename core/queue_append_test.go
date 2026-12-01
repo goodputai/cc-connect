@@ -72,38 +72,71 @@ func TestQueueAppendPendingReplacementAndTerminal(t *testing.T) {
 
 func TestQueueReceiptMergeAndSupersedeAreAtomicAndLineScoped(t *testing.T) {
 	e := newQCEnv(t, t.TempDir())
-	sameLine := func(r *queueEnqueueRequest) { r.Line, r.Batch, r.Source = "line A", "batch", w6Source() }
-	long := func(r *queueEnqueueRequest) { r.Prompt = strings.Repeat("测", 200) }
-	head := e.mustEnqueue("head", sameLine)
-	merge := e.mustEnqueue("merge", sameLine, long)
-	old := e.mustEnqueue("old", sameLine)
-	newer := e.mustEnqueue("new", sameLine)
-	external := e.mustEnqueue("external", func(r *queueEnqueueRequest) {
-		r.Line, r.Batch = "line B", "batch"
-	})
-	e.c.step(context.Background())
+	ctx := context.Background()
+	queuedOrder := func(line, batch, source string) func(*queueEnqueueRequest) {
+		return func(r *queueEnqueueRequest) {
+			r.Line, r.Batch = line, batch
+			r.Source = &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: source}
+		}
+	}
+	const mergeSource, oldSource = "fixture:merge:source", "fixture:old:source"
+	head := e.mustEnqueue("head", queuedOrder("dag-master", "patrol", qcSrcKey))
+	merge := e.mustEnqueue("merge", queuedOrder("line A", "batch A", mergeSource),
+		func(r *queueEnqueueRequest) { r.Prompt = strings.Repeat("测", 200) })
+	old := e.mustEnqueue("old", queuedOrder("line B", "batch B", oldSource))
+	newer := e.mustEnqueue("new", queuedOrder("line B", "batch C", oldSource))
+	external := e.mustEnqueue("external", queuedOrder("line C", "batch D", qcSrcKey))
+	fresh := e.mustEnqueue("new session", func(r *queueEnqueueRequest) { r.NewSession = true })
+	appendQueueTestOrder(t, e, merge, "cross-line work update")
+	e.c.step(ctx)
 	it := e.c.lookup(head)
-	if len(it.DispatchQueue) != 4 || utf8.RuneCountInString(it.DispatchQueue[0].Summary) != 120 {
+	if len(it.DispatchQueue) != 5 || utf8.RuneCountInString(it.DispatchQueue[0].Summary) != 120 {
 		t.Fatalf("incorrect lane snapshot: %+v", it.DispatchQueue)
 	}
-	base := []queueTurnAction{
-		{ID: merge, Action: "done", Reason: "verified result"},
+	confirm := queueTurnAction{ID: merge, Action: "done", Reason: "verified result", ReadThrough: 1}
+	for _, tc := range []struct {
+		name    string
+		action  queueTurnAction
+		message string
+	}{
+		{"cross-line superseded", queueTurnAction{ID: old, Action: "superseded", By: external, Reason: "wrong line"}, "later order from the same line"},
+		{"new session done", queueTurnAction{ID: fresh, Action: "done", Reason: "requires new session"}, "needs to run in this session"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e.c.mu.Lock()
+			_, err := e.c.applyQueueReceiptLocked(it, it.clone(), queueTurnReceipt{Items: []queueTurnAction{confirm, tc.action}})
+			e.c.mu.Unlock()
+			if err == nil || !strings.Contains(err.Error(), tc.message) || e.status(merge) != queueStatusQueued ||
+				e.status(tc.action.ID) != queueStatusQueued || len(e.completions()) != 0 {
+				t.Fatalf("invalid outcome must reject the whole receipt: %v", err)
+			}
+		})
+	}
+	receipt := &queueTurnReceipt{Items: []queueTurnAction{confirm,
 		{ID: old, Action: "superseded", By: newer, Reason: "later instructions replace work"},
-	}
-	bad := append(append([]queueTurnAction{}, base...), queueTurnAction{ID: external, Action: "done", Reason: "wrong line"})
-	e.c.mu.Lock()
-	_, err := e.c.applyQueueReceiptLocked(it, it.clone(), queueTurnReceipt{Items: bad})
-	e.c.mu.Unlock()
-	if err == nil || e.status(merge) != queueStatusQueued || e.status(old) != queueStatusQueued {
-		t.Fatalf("cross-line receipt should be atomic: %v", err)
-	}
-	if _, err := e.c.report(head, "finished", queueTurnReport{Status: queueReportDone, Tail: "完成并附逐条记录", QueueReceipt: &queueTurnReceipt{Items: base}}); err != nil {
+		{ID: external, Action: "done", Reason: "verified second cross-line result"}}}
+	if _, err := e.c.report(head, "finished", queueTurnReport{Status: queueReportDone, Tail: "完成并附逐条记录", QueueReceipt: receipt}); err != nil {
 		t.Fatal(err)
 	}
 	if e.status(merge) != queueStatusDone || e.status(old) != queueStatusCancelled ||
-		e.c.lookup(old).SupersededBy != newer || e.status(external) != queueStatusQueued || e.status(newer) != queueStatusQueued ||
-		len(e.completions()) != 3 {
-		t.Fatal("expected confirmed per-order outcomes, three receipts, and untouched waiting orders")
+		e.c.lookup(old).SupersededBy != newer || e.status(external) != queueStatusDone ||
+		e.c.lookup(merge).ReadThrough != 1 ||
+		e.status(newer) != queueStatusQueued || e.status(fresh) != queueStatusQueued {
+		t.Fatalf("cross-line done and same-line superseded were not applied: head history %+v", e.c.lookup(head).History)
+	}
+	wakes := e.completions()
+	got := make(map[string]string, len(wakes))
+	for _, wake := range wakes {
+		got[wake.SessionKey] = wake.Prompt
+	}
+	if len(wakes) != 3 || !strings.Contains(got[mergeSource], "令 "+merge) || !strings.Contains(got[oldSource], "令 "+old) ||
+		!strings.Contains(got[qcSrcKey], "令 "+external) {
+		t.Fatalf("expected one wake per named order and no extra wake: %+v", got)
+	}
+	e.idle(qcProject, qcKey)
+	e.c.step(ctx)
+	if e.status(newer) != queueStatusRunning {
+		t.Fatal("unmentioned order did not dispatch on the next turn")
 	}
 }
 
