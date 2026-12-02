@@ -1521,22 +1521,17 @@ func (m *ManagementServer) handleCron(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		project := req.Project
-		if project == "" {
-			m.mu.RLock()
-			if len(m.engines) == 1 {
-				for name := range m.engines {
-					project = name
-				}
-			}
-			m.mu.RUnlock()
-		}
-		if project == "" {
-			mgmtError(w, http.StatusBadRequest, "project is required (multiple projects configured)")
+		registrations, err := m.scheduledSessions()
+		if err != nil {
+			mgmtError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-
-		job := req.newJob(project, req.SessionKey)
+		project, sessionKey, err := registrations.resolve(req.Project, req.SessionKey)
+		if err != nil {
+			mgmtError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		job := req.newJob(project, sessionKey)
 		if err := m.cronScheduler.AddJob(job); err != nil {
 			mgmtError(w, http.StatusBadRequest, err.Error())
 			return
@@ -1592,17 +1587,28 @@ func (m *ManagementServer) handleCronByID(w http.ResponseWriter, r *http.Request
 			mgmtError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 			return
 		}
-		queueOptions := make(map[string]any, 2)
-		for _, field := range []string{"queue_dispatch", "queue_board_snapshot"} {
+		// Validate related routing and queue fields together before committing
+		// any field of this edit, regardless of the order of the JSON keys.
+		grouped := make(map[string]any, 4)
+		bindingChanged := false
+		for _, field := range []string{"project", "session_key", "queue_dispatch", "queue_board_snapshot"} {
 			if value, ok := updates[field]; ok {
-				queueOptions[field] = value
+				grouped[field] = value
 				delete(updates, field)
+				bindingChanged = bindingChanged || field == "project" || field == "session_key"
 			}
 		}
-		// These two fields depend on each other. Validate and persist the
-		// resulting pair together regardless of the order of JSON keys.
-		if len(queueOptions) != 0 {
-			if err := m.cronScheduler.Store().updateFields(id, queueOptions); err != nil {
+		if len(grouped) != 0 {
+			var checks []func(*CronJob) error
+			if bindingChanged {
+				registrations, err := m.scheduledSessions()
+				if err != nil {
+					mgmtError(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+				checks = append(checks, registrations.checkCronBinding)
+			}
+			if err := m.cronScheduler.Store().updateFields(id, grouped, checks...); err != nil {
 				mgmtError(w, http.StatusBadRequest, err.Error())
 				return
 			}

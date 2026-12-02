@@ -625,41 +625,47 @@ const (
 	MsgShowReadFailed      MsgKey = "show_read_failed"
 
 	// Multi-workspace messages
-	MsgWsNotEnabled             MsgKey = "ws_not_enabled"
-	MsgWsNoBinding              MsgKey = "ws_no_binding"
-	MsgWsInfo                   MsgKey = "ws_info"
-	MsgWsInfoShared             MsgKey = "ws_info_shared"
-	MsgWsUsage                  MsgKey = "ws_usage"
-	MsgWsInitUsage              MsgKey = "ws_init_usage"
-	MsgWsBindUsage              MsgKey = "ws_bind_usage"
-	MsgWsBindSuccess            MsgKey = "ws_bind_success"
-	MsgWsBindNotFound           MsgKey = "ws_bind_not_found"
-	MsgWsRouteUsage             MsgKey = "ws_route_usage"
-	MsgWsRouteSuccess           MsgKey = "ws_route_success"
-	MsgWsRouteAbsoluteRequired  MsgKey = "ws_route_absolute_required"
-	MsgWsRouteNotFound          MsgKey = "ws_route_not_found"
-	MsgWsRouteNotDirectory      MsgKey = "ws_route_not_directory"
-	MsgWsUnbindSuccess          MsgKey = "ws_unbind_success"
-	MsgWsListEmpty              MsgKey = "ws_list_empty"
-	MsgWsListTitle              MsgKey = "ws_list_title"
-	MsgWsSharedNoBinding        MsgKey = "ws_shared_no_binding"
-	MsgWsSharedUsage            MsgKey = "ws_shared_usage"
-	MsgWsSharedBindSuccess      MsgKey = "ws_shared_bind_success"
-	MsgWsSharedRouteSuccess     MsgKey = "ws_shared_route_success"
-	MsgWsSharedUnbindSuccess    MsgKey = "ws_shared_unbind_success"
-	MsgWsSharedListEmpty        MsgKey = "ws_shared_list_empty"
-	MsgWsSharedListTitle        MsgKey = "ws_shared_list_title"
-	MsgWsSharedOnlyHint         MsgKey = "ws_shared_only_hint"
-	MsgWsNotFoundHint           MsgKey = "ws_not_found_hint"
-	MsgWsNotFoundHintGitOnly    MsgKey = "ws_not_found_hint_git_only"
-	MsgWsResolutionError        MsgKey = "ws_resolution_error"
-	MsgWsCloneProgress          MsgKey = "ws_clone_progress"
-	MsgWsCloneSuccess           MsgKey = "ws_clone_success"
-	MsgWsCloneFailed            MsgKey = "ws_clone_failed"
-	MsgWsInitDirNotFound        MsgKey = "ws_init_dir_not_found"
-	MsgWsInitInvalidTarget      MsgKey = "ws_init_invalid_target"
-	MsgWsInitLocalPathsDisabled MsgKey = "ws_init_local_paths_disabled"
-	MsgBackgroundAutoDenied     MsgKey = "background_auto_denied"
+	MsgWsNotEnabled               MsgKey = "ws_not_enabled"
+	MsgWsNoBinding                MsgKey = "ws_no_binding"
+	MsgWsInfo                     MsgKey = "ws_info"
+	MsgWsInfoShared               MsgKey = "ws_info_shared"
+	MsgWsUsage                    MsgKey = "ws_usage"
+	MsgWsInitUsage                MsgKey = "ws_init_usage"
+	MsgWsBindUsage                MsgKey = "ws_bind_usage"
+	MsgWsBindSuccess              MsgKey = "ws_bind_success"
+	MsgWsBindNotFound             MsgKey = "ws_bind_not_found"
+	MsgWsRouteUsage               MsgKey = "ws_route_usage"
+	MsgWsRouteSuccess             MsgKey = "ws_route_success"
+	MsgWsRouteAbsoluteRequired    MsgKey = "ws_route_absolute_required"
+	MsgWsRouteNotFound            MsgKey = "ws_route_not_found"
+	MsgWsRouteNotDirectory        MsgKey = "ws_route_not_directory"
+	MsgWsUnbindSuccess            MsgKey = "ws_unbind_success"
+	MsgWsListEmpty                MsgKey = "ws_list_empty"
+	MsgWsListTitle                MsgKey = "ws_list_title"
+	MsgWsSharedNoBinding          MsgKey = "ws_shared_no_binding"
+	MsgWsSharedUsage              MsgKey = "ws_shared_usage"
+	MsgWsSharedBindSuccess        MsgKey = "ws_shared_bind_success"
+	MsgWsSharedRouteSuccess       MsgKey = "ws_shared_route_success"
+	MsgWsSharedUnbindSuccess      MsgKey = "ws_shared_unbind_success"
+	MsgWsSharedListEmpty          MsgKey = "ws_shared_list_empty"
+	MsgWsSharedListTitle          MsgKey = "ws_shared_list_title"
+	MsgWsSharedOnlyHint           MsgKey = "ws_shared_only_hint"
+	MsgWsNotFoundHint             MsgKey = "ws_not_found_hint"
+	MsgWsNotFoundHintGitOnly      MsgKey = "ws_not_found_hint_git_only"
+	MsgWsResolutionError          MsgKey = "ws_resolution_error"
+	MsgScheduledProjectRequired   MsgKey = "scheduled_project_required"
+	MsgScheduledUnknownProject    MsgKey = "scheduled_unknown_project"
+	MsgScheduledSessionRequired   MsgKey = "scheduled_session_required"
+	MsgScheduledAmbiguousSessions MsgKey = "scheduled_ambiguous_sessions"
+	MsgScheduledForeignSession    MsgKey = "scheduled_foreign_session"
+	MsgScheduledSessionSuffix     MsgKey = "scheduled_session_suffix"
+	MsgWsCloneProgress            MsgKey = "ws_clone_progress"
+	MsgWsCloneSuccess             MsgKey = "ws_clone_success"
+	MsgWsCloneFailed              MsgKey = "ws_clone_failed"
+	MsgWsInitDirNotFound          MsgKey = "ws_init_dir_not_found"
+	MsgWsInitInvalidTarget        MsgKey = "ws_init_invalid_target"
+	MsgWsInitLocalPathsDisabled   MsgKey = "ws_init_local_paths_disabled"
+	MsgBackgroundAutoDenied       MsgKey = "background_auto_denied"
 )
 
 var messages = map[MsgKey]map[Language]string{
@@ -4232,6 +4238,48 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "此頻道未找到工作區。請發送 git 倉庫地址，或使用 `/workspace init <git倉庫地址>`。",
 		LangJapanese:           "このチャンネルにワークスペースが見つかりません。git URL を送信するか、`/workspace init <git-url>` を使用してください。",
 		LangSpanish:            "No se encontró workspace para este canal. Envía una URL de repo git o usa `/workspace init <git-url>`.",
+	},
+	MsgScheduledProjectRequired: {
+		LangEnglish:            "project is required: select a configured project",
+		LangChinese:            "必须指定 project，请选择已配置的项目。",
+		LangTraditionalChinese: "必須指定 project，請選擇已設定的專案。",
+		LangJapanese:           "project が必要です。設定済みのプロジェクトを指定してください。",
+		LangSpanish:            "Se requiere project. Selecciona un proyecto configurado.",
+	},
+	MsgScheduledUnknownProject: {
+		LangEnglish:            "unknown project %q",
+		LangChinese:            "未知项目 %q。",
+		LangTraditionalChinese: "未知專案 %q。",
+		LangJapanese:           "プロジェクト %q が見つかりません。",
+		LangSpanish:            "Proyecto desconocido %q.",
+	},
+	MsgScheduledSessionRequired: {
+		LangEnglish:            "session_key is required: set CC_SESSION_KEY or pass --session-key",
+		LangChinese:            "必须指定 session_key，请设置 CC_SESSION_KEY 或传入 --session-key。",
+		LangTraditionalChinese: "必須指定 session_key，請設定 CC_SESSION_KEY 或傳入 --session-key。",
+		LangJapanese:           "session_key が必要です。CC_SESSION_KEY または --session-key を指定してください。",
+		LangSpanish:            "Se requiere session_key. Usa CC_SESSION_KEY o --session-key.",
+	},
+	MsgScheduledAmbiguousSessions: {
+		LangEnglish:            "project %q has multiple registered session keys: set CC_SESSION_KEY or pass --session-key",
+		LangChinese:            "项目 %q 登记了多个会话键，请设置 CC_SESSION_KEY 或传入 --session-key。",
+		LangTraditionalChinese: "專案 %q 登記了多個會話鍵，請設定 CC_SESSION_KEY 或傳入 --session-key。",
+		LangJapanese:           "プロジェクト %q には複数のセッションキーが登録されています。CC_SESSION_KEY または --session-key を指定してください。",
+		LangSpanish:            "El proyecto %q tiene varias claves de sesión registradas. Usa CC_SESSION_KEY o --session-key.",
+	},
+	MsgScheduledForeignSession: {
+		LangEnglish:            "session_key %q is registered to project %q and is not registered to project %q",
+		LangChinese:            "session_key %q 登记在项目 %q，未登记在项目 %q。",
+		LangTraditionalChinese: "session_key %q 登記於專案 %q，未登記於專案 %q。",
+		LangJapanese:           "session_key %q はプロジェクト %q に登録されており、プロジェクト %q には登録されていません。",
+		LangSpanish:            "La clave session_key %q está registrada en el proyecto %q y no en el proyecto %q.",
+	},
+	MsgScheduledSessionSuffix: {
+		LangEnglish:            "session_key %q suffix is not registered to project %q in chat %q. Registered session keys: %s",
+		LangChinese:            "session_key %q 的后缀不属于项目 %q 在群 %q 已登记的会话键。请使用：%s",
+		LangTraditionalChinese: "session_key %q 的後綴不屬於專案 %q 在群組 %q 已登記的會話鍵。請使用：%s",
+		LangJapanese:           "session_key %q の末尾はプロジェクト %q のチャット %q に登録されていません。登録済みのキー：%s",
+		LangSpanish:            "El sufijo de session_key %q no está registrado para el proyecto %q en el chat %q. Claves registradas: %s",
 	},
 	MsgWsResolutionError: {
 		LangEnglish:            "Workspace resolution error: %v",

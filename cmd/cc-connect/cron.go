@@ -656,7 +656,7 @@ Create a new scheduled task (agent prompt or shell command).
 
 Options:
   -p, --project <name>       Target project (auto-detected from CC_PROJECT env)
-  -s, --session-key <key>    Target session (auto-detected from CC_SESSION_KEY env)
+  -s, --session-key <key>    Target session (CC_SESSION_KEY or the project's only registered session)
   -c, --cron <expr>          Cron expression, e.g. "0 6 * * *"
       --prompt <text>        Task prompt (runs through agent)
       --exec <command>       Shell command (runs directly, mutually exclusive with --prompt)
