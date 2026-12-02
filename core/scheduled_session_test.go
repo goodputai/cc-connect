@@ -15,6 +15,20 @@ const (
 	scheduledOtherKey = "feishu:oc_pdr:ou_other_bot"
 )
 
+type scheduledTestPlatform struct {
+	stubPlatformEngine
+}
+
+func (p *scheduledTestPlatform) ScheduledSessionGroup(key string) (string, bool) {
+	platform, chat, suffix := ParseSessionKey(key)
+	if platform != p.Name() || !strings.HasPrefix(chat, platform+":oc_") {
+		return "", false
+	}
+	topic := (strings.HasPrefix(suffix, "thread:omt_") || strings.HasPrefix(suffix, "root:om_")) &&
+		strings.Count(suffix, ":") == 1
+	return chat, topic
+}
+
 func scheduledEngineFixture(t *testing.T, name string, keys ...string) *Engine {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "sessions.json")
@@ -23,7 +37,11 @@ func scheduledEngineFixture(t *testing.T, name string, keys ...string) *Engine {
 		store.GetOrCreateActive(key)
 	}
 	// A new engine has the registrations from disk and no live backend.
-	e := NewEngine(name, &stubAgent{}, nil, path, LangEnglish)
+	platforms := []Platform{
+		&scheduledTestPlatform{stubPlatformEngine{n: "feishu"}},
+		&stubPlatformEngine{n: "other-platform"},
+	}
+	e := NewEngine(name, &stubAgent{}, platforms, path, LangEnglish)
 	t.Cleanup(e.cancel)
 	if len(e.ActiveSessionKeys()) != 0 {
 		t.Fatal("expected a cold engine")
@@ -74,9 +92,6 @@ func scheduledAddBody(project, key string) map[string]any {
 
 func assertScheduledStoresEmpty(t *testing.T, api *APIServer, dir string) {
 	t.Helper()
-	if c, timer := len(api.cron.Store().List()), len(api.timer.Store().List()); c != 0 || timer != 0 {
-		t.Fatalf("rejected request wrote in-memory jobs: cron=%d timer=%d", c, timer)
-	}
 	cron, err := NewCronStore(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -85,28 +100,41 @@ func assertScheduledStoresEmpty(t *testing.T, api *APIServer, dir string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cron.List()) != 0 || len(timer.List()) != 0 {
-		t.Fatal("rejected request persisted a job")
+	if c, n := len(cron.List()), len(timer.List()); c != 0 || n != 0 {
+		t.Errorf("rejected request persisted jobs: cron=%d timer=%d", c, n)
+	}
+	if c, n := len(api.cron.Store().List()), len(api.timer.Store().List()); c != 0 || n != 0 {
+		t.Errorf("rejected request wrote in-memory jobs: cron=%d timer=%d", c, n)
 	}
 }
 
 func TestScheduledAddRejectsOtherBotInKnownGroup(t *testing.T) {
 	for _, name := range []string{"cron", "timer"} {
-		t.Run(name, func(t *testing.T) {
-			self := scheduledEngineFixture(t, "self", scheduledSelfKey)
-			other := scheduledEngineFixture(t, "other", scheduledOtherKey)
-			api, dir := scheduledAPIFixture(t, map[string]*Engine{"self": self, "other": other})
-			for _, key := range []string{scheduledOtherKey, "  " + scheduledOtherKey + "  "} {
-				w := scheduledRequest(t, api.mux, http.MethodPost, "/"+name+"/add", scheduledAddBody("self", key))
-				if w.Code != http.StatusBadRequest {
-					t.Fatalf("foreign bot session_key was accepted: HTTP %d, %s", w.Code, w.Body)
+		for _, scope := range []string{"cross_instance", "same_instance", "known_p2p"} {
+			t.Run(name+"/"+scope, func(t *testing.T) {
+				selfKey, otherKey := scheduledSelfKey, scheduledOtherKey
+				if scope == "known_p2p" {
+					selfKey, otherKey = "feishu:oc_p2p:ou_user", "feishu:oc_p2p:ou_other"
 				}
-				if body := w.Body.String(); !strings.Contains(body, "suffix is not registered") || !strings.Contains(body, scheduledSelfKey) {
-					t.Fatalf("HTTP 400 missing the same-group registered key: %s", body)
+				engines := map[string]*Engine{"self": scheduledEngineFixture(t, "self", selfKey)}
+				if scope == "same_instance" {
+					engines["other"] = scheduledEngineFixture(t, "other", otherKey)
 				}
-				assertScheduledStoresEmpty(t, api, dir)
-			}
-		})
+				api, dir := scheduledAPIFixture(t, engines)
+				for _, key := range []string{otherKey, "  " + otherKey + "  "} {
+					w := scheduledRequest(t, api.mux, http.MethodPost, "/"+name+"/add", scheduledAddBody("self", key))
+					if w.Code != http.StatusBadRequest {
+						t.Errorf("foreign session_key was accepted: HTTP %d, %s", w.Code, w.Body)
+						assertScheduledStoresEmpty(t, api, dir)
+						return
+					}
+					if body := w.Body.String(); !strings.Contains(body, "suffix is not registered") || !strings.Contains(body, selfKey) {
+						t.Fatalf("HTTP 400 missing the registered key: %s", body)
+					}
+					assertScheduledStoresEmpty(t, api, dir)
+				}
+			})
+		}
 	}
 }
 
@@ -124,7 +152,8 @@ func TestScheduledAddResolvesRegisteredSession(t *testing.T) {
 		{name: "thread child", project: "self", known: []string{shared}, key: "feishu:oc_pdr:thread:omt_new", want: "feishu:oc_pdr:thread:omt_new"},
 		{name: "root child", project: "self", known: []string{scheduledSelfKey}, key: "feishu:oc_pdr:root:om_new", want: "feishu:oc_pdr:root:om_new"},
 		{name: "new group", project: "self", known: []string{scheduledSelfKey}, key: "feishu:oc_new:ou_user", want: "feishu:oc_new:ou_user"},
-		{name: "private route", project: "self", known: []string{scheduledSelfKey}, key: "feishu:ou_user:ou_user", want: "feishu:ou_user:ou_user"},
+		{name: "new p2p", project: "self", known: []string{scheduledSelfKey}, key: "feishu:oc_p2p:ou_user", want: "feishu:oc_p2p:ou_user"},
+		{name: "private synthetic route", project: "self", known: []string{scheduledSelfKey}, key: "feishu:ou_user:ou_user", want: "feishu:ou_user:ou_user"},
 		{name: "custom route", project: "self", known: []string{scheduledSelfKey}, key: "custom", want: "custom"},
 		{name: "unambiguous shared group", project: "self", known: []string{shared}, want: shared},
 	}
@@ -212,6 +241,98 @@ func TestScheduledAddUsesCanonicalLiveWorkspaceKey(t *testing.T) {
 			strings.Contains(w.Body.String(), "/workspace:") {
 			t.Fatalf("live workspace binding = HTTP %d %s", w.Code, w.Body)
 		}
+	}
+}
+
+func TestScheduledAddSkipsSideStatesAndNormalizesWorkspace(t *testing.T) {
+	for _, name := range []string{"cron", "timer"} {
+		for _, tc := range []struct {
+			name  string
+			known []string
+			live  []string
+			want  bool
+		}{
+			{name: "workspace_placeholder", live: []string{"/srv/repo:" + scheduledSelfKey}, want: true},
+			{name: "workspace_and_store", known: []string{scheduledSelfKey}, live: []string{"/srv/repo:" + scheduledSelfKey}, want: true},
+			{name: "plain_live_key", live: []string{scheduledSelfKey}, want: true},
+			{name: "cron_side", live: []string{scheduledSelfKey, scheduledSelfKey + "#cron:job1"}, want: true},
+			{name: "timer_side", known: []string{scheduledSelfKey}, live: []string{"/srv/repo:" + scheduledSelfKey + "#timer:t1"}, want: true},
+			{name: "side_only", live: []string{scheduledSelfKey + "#cron:job1"}},
+		} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				e := scheduledEngineFixture(t, "self", tc.known...)
+				for _, key := range tc.live {
+					e.ensureInteractiveStateForQueueing(key, e.platforms[0], nil)
+				}
+				api, dir := scheduledAPIFixture(t, map[string]*Engine{"self": e})
+				path := "/" + name + "/add"
+				if tc.want {
+					w := scheduledRequest(t, api.mux, http.MethodPost, path, scheduledAddBody("self", scheduledOtherKey))
+					if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), scheduledSelfKey) ||
+						strings.Contains(w.Body.String(), "/srv/repo:") || strings.Contains(w.Body.String(), "#cron:") ||
+						strings.Contains(w.Body.String(), "#timer:") {
+						t.Errorf("other suffix = HTTP %d %s; want 400 with only the canonical key", w.Code, w.Body)
+					}
+				}
+				w := scheduledRequest(t, api.mux, http.MethodPost, path, scheduledAddBody("self", ""))
+				if !tc.want {
+					if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "session_key is required") {
+						t.Errorf("only side sessions = HTTP %d %s; want 400 requiring an explicit key", w.Code, w.Body)
+					}
+					assertScheduledStoresEmpty(t, api, dir)
+					return
+				}
+				var job struct {
+					SessionKey string `json:"session_key"`
+				}
+				if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &job) != nil || job.SessionKey != scheduledSelfKey {
+					t.Fatalf("default binding = HTTP %d %s; want %q", w.Code, w.Body, scheduledSelfKey)
+				}
+			})
+		}
+	}
+}
+
+func TestScheduledAddUsesExactOwnershipWithoutClassifier(t *testing.T) {
+	const known = "other-platform:oc_chat:alice"
+	const unknown = "other-platform:oc_chat:bob"
+	const foreign = "other-platform:oc_chat:carol"
+	for _, name := range []string{"cron", "timer"} {
+		t.Run(name, func(t *testing.T) {
+			api, dir := scheduledAPIFixture(t, map[string]*Engine{
+				"self":  scheduledEngineFixture(t, "self", known),
+				"other": scheduledEngineFixture(t, "other", foreign),
+			})
+			path := "/" + name + "/add"
+			w := scheduledRequest(t, api.mux, http.MethodPost, path, scheduledAddBody("self", foreign))
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "registered to project \"other\"") {
+				t.Fatalf("foreign exact key = HTTP %d %s; want ownership error", w.Code, w.Body)
+			}
+			assertScheduledStoresEmpty(t, api, dir)
+			w = scheduledRequest(t, api.mux, http.MethodPost, path, scheduledAddBody("self", unknown))
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), unknown) {
+				t.Fatalf("unclassified platform key = HTTP %d %s; want success", w.Code, w.Body)
+			}
+		})
+	}
+}
+
+func TestScheduledCronEditUsesProjectLanguage(t *testing.T) {
+	e := scheduledEngineFixture(t, "self", scheduledSelfKey)
+	e.i18n.SetLang(LangChinese)
+	api, _ := scheduledAPIFixture(t, map[string]*Engine{"self": e})
+	w := scheduledRequest(t, api.mux, http.MethodPost, "/cron/add", scheduledAddBody("self", scheduledSelfKey))
+	if w.Code != http.StatusOK {
+		t.Fatalf("create cron = HTTP %d %s", w.Code, w.Body)
+	}
+	job := api.cron.Store().List()[0]
+	w = scheduledRequest(t, api.mux, http.MethodPost, "/cron/edit",
+		map[string]any{"id": job.ID, "field": "session_key", "value": " "})
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "必须指定 session_key") {
+		t.Fatalf("empty edit = HTTP %d %s; want Chinese required-key error", w.Code, w.Body)
+	}
+	if got := api.cron.Store().Get(job.ID).SessionKey; got != scheduledSelfKey {
+		t.Fatalf("rejected edit set session_key to %q", got)
 	}
 }
 

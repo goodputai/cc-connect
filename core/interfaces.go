@@ -26,6 +26,14 @@ type ReplyContextReconstructor interface {
 	ReconstructReplyCtx(sessionKey string) (any, error)
 }
 
+// ScheduledSessionRouteClassifier identifies the chat scope used to validate
+// explicit schedule bindings. Return an empty chat for keys outside that scope.
+// An independent route, such as a topic, does not need an existing chat suffix.
+// Platforms without this capability are checked for exact key ownership only.
+type ScheduledSessionRouteClassifier interface {
+	ScheduledSessionGroup(sessionKey string) (chat string, independent bool)
+}
+
 // RelayGroupVisibilityTarget is an optional interface for platforms that
 // want to customise the session key used when echoing relay request /
 // response messages into the group chat for visibility.  Platforms that

@@ -14,6 +14,22 @@ import (
 	"github.com/chenhg5/cc-connect/core"
 )
 
+type scheduledCLIPlatform struct{}
+
+func (scheduledCLIPlatform) Name() string                             { return "feishu" }
+func (scheduledCLIPlatform) Start(core.MessageHandler) error          { return nil }
+func (scheduledCLIPlatform) Reply(context.Context, any, string) error { return nil }
+func (scheduledCLIPlatform) Send(context.Context, any, string) error  { return nil }
+func (scheduledCLIPlatform) Stop() error                              { return nil }
+
+func (p scheduledCLIPlatform) ScheduledSessionGroup(key string) (string, bool) {
+	platform, chat, _ := core.ParseSessionKey(key)
+	if platform != p.Name() {
+		return "", false
+	}
+	return chat, false
+}
+
 func TestScheduledSessionCLIHelper(t *testing.T) {
 	if os.Getenv("CCQ_TEST_SCHEDULE_CLI") != "1" {
 		return
@@ -42,7 +58,7 @@ func TestScheduledSessionAddCLI(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sessions.json")
 	core.NewSessionManager(path).GetOrCreateActive(own)
-	engine := core.NewEngine("self", &stubMainAgent{}, nil, path, core.LangEnglish)
+	engine := core.NewEngine("self", &stubMainAgent{}, []core.Platform{scheduledCLIPlatform{}}, path, core.LangEnglish)
 	t.Cleanup(func() { _ = engine.Stop() })
 	api, err := core.NewAPIServer(dir)
 	if err != nil {

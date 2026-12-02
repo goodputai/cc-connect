@@ -12,8 +12,9 @@ import (
 )
 
 type scheduledProjectSessions struct {
-	i18n *I18n
-	keys map[string]struct{}
+	i18n        *I18n
+	keys        map[string]struct{}
+	classifiers map[string]ScheduledSessionRouteClassifier
 }
 
 // scheduledSessions is a point-in-time view of the keys the daemon knows.
@@ -31,7 +32,13 @@ func collectScheduledSessions(engines map[string]*Engine) (scheduledSessions, er
 		if err != nil {
 			return nil, fmt.Errorf("read session registrations for %q: %w", project, err)
 		}
-		result[project] = scheduledProjectSessions{engine.i18n, keys}
+		classifiers := make(map[string]ScheduledSessionRouteClassifier)
+		for _, p := range engine.platforms {
+			if classifier, ok := p.(ScheduledSessionRouteClassifier); ok {
+				classifiers[p.Name()] = classifier
+			}
+		}
+		result[project] = scheduledProjectSessions{i18n: engine.i18n, keys: keys, classifiers: classifiers}
 	}
 	return result, nil
 }
@@ -59,10 +66,22 @@ func (e *Engine) scheduledSessionKeys() (map[string]struct{}, error) {
 	}
 	e.interactiveMu.Lock()
 	for key, state := range e.interactiveStates {
+		// Per-run backends use private map keys and are not session targets.
+		if strings.Contains(key, "#cron:") || strings.Contains(key, "#timer:") {
+			continue
+		}
 		state.mu.Lock()
 		if state.platform != nil && !state.stopped {
 			if state.rotationRouteKey != "" {
 				key = state.rotationRouteKey
+			} else {
+				// A placeholder may only have the workspace-prefixed map key.
+				prefix := state.platform.Name() + ":"
+				if !strings.HasPrefix(key, prefix) {
+					if idx := strings.LastIndex(key, ":"+prefix); idx >= 0 {
+						key = key[idx+1:]
+					}
+				}
 			}
 			keys[key] = struct{}{}
 		}
@@ -149,17 +168,20 @@ func (s scheduledSessions) resolve(project, key string) (string, string, error) 
 		return project, key, nil
 	}
 
-	chat, topic := scheduledGroupRoute(key)
-	if chat != "" && !topic {
-		var sameChat []string
-		for known := range target.keys {
-			if group, _ := scheduledGroupRoute(known); group == chat {
-				sameChat = append(sameChat, known)
+	platform, _, _ := ParseSessionKey(key)
+	if classifier := target.classifiers[platform]; classifier != nil {
+		chat, independent := classifier.ScheduledSessionGroup(key)
+		if chat != "" && !independent {
+			var sameChat []string
+			for known := range target.keys {
+				if group, _ := classifier.ScheduledSessionGroup(known); group == chat {
+					sameChat = append(sameChat, known)
+				}
 			}
-		}
-		if len(sameChat) != 0 {
-			slices.Sort(sameChat)
-			return "", "", errors.New(target.i18n.Tf(MsgScheduledSessionSuffix, key, project, chat, strings.Join(sameChat, ", ")))
+			if len(sameChat) != 0 {
+				slices.Sort(sameChat)
+				return "", "", errors.New(target.i18n.Tf(MsgScheduledSessionSuffix, key, project, chat, strings.Join(sameChat, ", ")))
+			}
 		}
 	}
 	var otherProjects []string
@@ -176,28 +198,14 @@ func (s scheduledSessions) resolve(project, key string) (string, string, error) 
 	return project, key, nil
 }
 
-// Scheduled group routes use an oc_ chat ID. Topic-only and thread-isolated
-// adapters use independent thread:omt_ and root:om_ suffixes without an
-// open ID. Other address formats only participate in exact-key ownership.
-func scheduledGroupRoute(key string) (chat string, topic bool) {
-	_, base, suffix := ParseSessionKey(key)
-	_, id, ok := strings.Cut(base, ":")
-	if !ok || len(id) <= len("oc_") || !strings.HasPrefix(id, "oc_") {
-		return "", false
-	}
-	kind, anchor, ok := strings.Cut(suffix, ":")
-	if ok && !strings.ContainsAny(anchor, ": \t\r\n") {
-		topic = (kind == "thread" && strings.HasPrefix(anchor, "omt_") && len(anchor) > len("omt_")) ||
-			(kind == "root" && strings.HasPrefix(anchor, "om_") && len(anchor) > len("om_"))
-	}
-	return base, topic
-}
-
 func (s scheduledSessions) checkCronBinding(job *CronJob) error {
 	if strings.TrimSpace(job.Project) == "" {
 		return errors.New(messages[MsgScheduledProjectRequired][LangEnglish])
 	}
 	if strings.TrimSpace(job.SessionKey) == "" {
+		if target, ok := s[job.Project]; ok {
+			return errors.New(target.i18n.T(MsgScheduledSessionRequired))
+		}
 		return errors.New(messages[MsgScheduledSessionRequired][LangEnglish])
 	}
 	_, key, err := s.resolve(job.Project, job.SessionKey)
