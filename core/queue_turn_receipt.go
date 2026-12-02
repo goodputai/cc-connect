@@ -289,9 +289,10 @@ func (c *queueCenter) finishQueueTurnLocked(it *queueItem, body queueTurnReport,
 	}
 	next.ReadThrough = readThrough
 	if stepLimited && it.appendCount() > readThrough {
-		// Keep the original order and its append journal available for an
-		// explicit reassignment. Do not retry it in the same capped session
-		// or advertise it as delivered to dependent orders.
+		// Keep the original order and its append journal available for
+		// explicit append or reassignment. Keep dependents blocked.
+		// Verify the center's hold behavior before enabling executor guards.
+		// Disable guards and drain their reports before rolling back the center.
 		next.Status, next.Result, next.FinishedAt = queueStatusQueued, "", nil
 		next.DispatchedAt = nil
 		next.RetryHeld = true

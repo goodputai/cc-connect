@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,16 +47,16 @@ type antigravitySession struct {
 const agyDefaultContextWindow = 1048576
 
 type agyTurn struct {
-	files           []string
-	timer           *time.Timer
-	timeout         bool
-	firstText       bool
-	stepUsage       agyUsage
-	contextUsage    *core.ContextUsage
-	hasStepUsage    bool
-	seenStepUsage   map[int]struct{}
-	seenToolSteps   map[int]struct{}
-	unindexedActive map[string]int
+	files         []string
+	timer         *time.Timer
+	timeout       bool
+	firstText     bool
+	stepUsage     agyUsage
+	contextUsage  *core.ContextUsage
+	hasStepUsage  bool
+	seenStepUsage map[int]struct{}
+	seenToolSteps map[int]struct{}
+	pendingTools  map[string][]*int
 }
 
 type agyUsage struct {
@@ -149,7 +150,7 @@ func newAntigravitySession(ctx context.Context, cliBin string, extraArgs []strin
 	cmd.Stderr = &stderr
 
 	slog.Debug("antigravitySession: launching", "resume", resumeID != "", "args", core.RedactArgs(args))
-	stopProcess, cleanupProcess, err := startAgyProcess(cmd)
+	stopProcess, waitProcess, err := startAgyProcess(cmd)
 	_ = stdoutWriter.Close()
 	if err != nil {
 		_ = stdin.Close()
@@ -162,7 +163,7 @@ func newAntigravitySession(ctx context.Context, cliBin string, extraArgs []strin
 	as.stdin = stdin
 	as.alive.Store(true)
 	started = true
-	go as.readLoop(stdout, &stderr, cleanupProcess)
+	go as.readLoop(stdout, &stderr, waitProcess)
 	return as, nil
 }
 
@@ -313,15 +314,11 @@ func (turn *agyTurn) cleanup() {
 	}
 }
 
-func (as *antigravitySession) readLoop(stdout *os.File, stderr *agyStderr, cleanupProcess func() error) {
+func (as *antigravitySession) readLoop(stdout *os.File, stderr *agyStderr, waitProcess func() error) {
 	waitErrCh := make(chan error, 1)
 	drained := make(chan struct{})
 	go func() {
-		err := as.cmd.Wait()
-		if cleanupErr := cleanupProcess(); cleanupErr != nil {
-			slog.Warn("antigravitySession: clean up process tree", "error", cleanupErr)
-		}
-		waitErrCh <- err
+		waitErrCh <- waitProcess()
 		// A tool descendant may inherit stdout. Give the scanner time to
 		// consume buffered records, then unblock it if the pipe is still open.
 		select {
@@ -498,36 +495,79 @@ func seenAgyStep(steps map[int]struct{}, index int) bool {
 	return false
 }
 
-// agy emits ACTIVE and DONE updates for the same tool step. An omitted
-// index is not index zero. Pair unindexed starts and finishes by tool name,
-// counting a standalone finish when the CLI did not report a start.
-func (as *antigravitySession) emitToolStep(index *int, state, name string) {
-	as.mu.Lock()
-	turn := as.turn
-	if turn == nil {
-		as.mu.Unlock()
-		return
-	}
-	var seen bool
-	switch {
-	case index != nil:
+// countToolStep correlates tool starts and finishes within the current turn.
+// A numeric index is authoritative, including zero. Missing indices can be
+// paired by name when the candidate is unique. Pending unindexed starts are
+// interchangeable; pair those in order. Ambiguous finishes among indexed
+// calls are charged as another event so they cannot bypass the step guard,
+// and do not consume an indexed call that a later update can identify.
+func (turn *agyTurn) countToolStep(index *int, state, name string) bool {
+	seen := false
+	if index != nil {
 		if turn.seenToolSteps == nil {
 			turn.seenToolSteps = make(map[int]struct{})
 		}
 		seen = seenAgyStep(turn.seenToolSteps, *index)
-	case state == "ACTIVE":
-		if turn.unindexedActive == nil {
-			turn.unindexedActive = make(map[string]int)
+	}
+	pending := turn.pendingTools[name]
+	switch state {
+	case "ACTIVE":
+		if !seen {
+			if turn.pendingTools == nil {
+				turn.pendingTools = make(map[string][]*int)
+			}
+			turn.pendingTools[name] = append(pending, index)
 		}
-		turn.unindexedActive[name]++
-	case state == "DONE" || state == "FAILED" || state == "CANCELLED" || state == "ERROR":
-		if turn.unindexedActive[name] > 0 {
-			turn.unindexedActive[name]--
-			seen = true
+	case "DONE", "FAILED", "CANCELLED", "ERROR":
+		match := -1
+		if index != nil {
+			for i, start := range pending {
+				if start != nil && *start == *index {
+					match = i
+					break
+				}
+			}
+			if match == -1 && !seen {
+				for i, start := range pending {
+					if start != nil {
+						continue
+					}
+					if match != -1 {
+						match = -1
+						break
+					}
+					match = i
+				}
+			}
+		} else if len(pending) == 1 {
+			match = 0
+		} else if len(pending) > 1 {
+			match = 0
+			for _, start := range pending {
+				if start != nil {
+					match = -1
+					break
+				}
+			}
+		}
+		if match != -1 {
+			pending = slices.Delete(pending, match, match+1)
+			if len(pending) == 0 {
+				delete(turn.pendingTools, name)
+			} else {
+				turn.pendingTools[name] = pending
+			}
+			return false
 		}
 	}
+	return !seen
+}
+
+func (as *antigravitySession) emitToolStep(index *int, state, name string) {
+	as.mu.Lock()
+	count := as.turn != nil && as.turn.countToolStep(index, state, name)
 	as.mu.Unlock()
-	if !seen {
+	if count {
 		as.emit(core.Event{Type: core.EventToolUse, ToolName: name, SessionID: as.CurrentSessionID()})
 	}
 }

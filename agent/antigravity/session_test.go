@@ -483,3 +483,39 @@ func TestAntigravityStreamRecordLimit(t *testing.T) {
 		assertAgyClosed(t, s)
 	})
 }
+
+func TestR2MixedStepIndexOnOneTool(t *testing.T) {
+	cases := []struct {
+		name  string
+		steps []string
+		want  int
+	}{
+		{"indexed start", []string{`"state":"ACTIVE","step_index":17`, `"state":"DONE"`}, 1},
+		{"indexed finish", []string{`"state":"ACTIVE"`, `"state":"DONE","step_index":17`, `"state":"DONE","step_index":17`}, 1},
+		{"consecutive same tool", []string{
+			`"state":"ACTIVE","step_index":0`, `"state":"DONE"`,
+			`"state":"ACTIVE"`, `"state":"DONE","step_index":1`,
+		}, 2},
+		{"parallel known indices", []string{
+			`"state":"ACTIVE","step_index":7`, `"state":"ACTIVE","step_index":8`,
+			`"state":"DONE","step_index":8`, `"state":"DONE"`,
+			`"state":"DONE","step_index":7`,
+		}, 2},
+		{"parallel ambiguous finish", []string{
+			`"state":"ACTIVE","step_index":7`, `"state":"ACTIVE","step_index":8`,
+			`"state":"DONE"`, `"state":"DONE","step_index":8`, `"state":"DONE","step_index":7`,
+		}, 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			as := &antigravitySession{ctx: context.Background(), turn: &agyTurn{}, events: make(chan core.Event, len(tc.steps))}
+			var usage agyUsage
+			for _, step := range tc.steps {
+				as.handleReadLoopLine([]byte(`{"event":"step_update","step_update":{"step_type":"tool","tool_name":"run_command",`+step+`}}`), &usage)
+			}
+			if got := len(as.events); got != tc.want {
+				t.Fatalf("tool events = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}

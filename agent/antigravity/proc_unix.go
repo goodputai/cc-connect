@@ -1,48 +1,61 @@
-//go:build unix
+//go:build linux || darwin || dragonfly || freebsd || netbsd || openbsd
 
 package antigravity
 
 import (
 	"errors"
-	"os"
+	"log/slog"
 	"os/exec"
 	"sync"
 	"syscall"
 )
 
-// Start agy in its own group. Even after Wait reaps the leader, the
-// positive PID still names the group for as long as a descendant survives.
-func startAgyProcess(cmd *exec.Cmd) (stop, cleanup func() error, err error) {
+func startAgyProcess(cmd *exec.Cmd) (func() error, func() error, error) {
+	return startAgyProcessGroup(cmd, syscall.Kill)
+}
+
+func startAgyProcessGroup(cmd *exec.Cmd, kill func(int, syscall.Signal) error) (stop, wait func() error, err error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var mu sync.Mutex
-	cleaned := false
-	signal := func(sig syscall.Signal, final bool) error {
-		mu.Lock()
-		defer mu.Unlock()
-		if cleaned {
+	retired := false
+	signalGroup := func(sig syscall.Signal) error {
+		err := kill(-cmd.Process.Pid, sig)
+		if errors.Is(err, syscall.ESRCH) {
 			return nil
 		}
-		cleaned = final
-		return signalProcessGroup(cmd, sig)
+		return err
 	}
-	cmd.Cancel = func() error { return signal(syscall.SIGKILL, false) }
+	signal := func(sig syscall.Signal) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if retired {
+			return nil
+		}
+		return signalGroup(sig)
+	}
+	cmd.Cancel = func() error { return signal(syscall.SIGKILL) }
 	if err := cmd.Start(); err != nil {
 		return nil, nil, err
 	}
-	return func() error { return signal(syscall.SIGTERM, false) },
-		func() error { return signal(syscall.SIGKILL, true) }, nil
-}
-
-// signalProcessGroup sends sig to the entire process group rooted at cmd.
-// Returns nil if the group is already gone.
-func signalProcessGroup(cmd *exec.Cmd, sig syscall.Signal) error {
-	if cmd == nil || cmd.Process == nil {
-		return nil
+	wait = func() error {
+		observed := waitAgyLeaderExit(cmd.Process.Pid)
+		mu.Lock()
+		retired = true
+		var cleanupErr error
+		if observed == nil {
+			// Our sole reaper is cmd.Wait below. The exited leader still
+			// owns its PID/PGID until then, even if its group has no peers.
+			cleanupErr = signalGroup(syscall.SIGKILL)
+		}
+		mu.Unlock()
+		if observed != nil {
+			slog.Warn("antigravitySession: cannot observe group leader before reap", "error", observed)
+			_ = cmd.Process.Kill()
+		}
+		if cleanupErr != nil {
+			slog.Warn("antigravitySession: clean up process group", "error", cleanupErr)
+		}
+		return cmd.Wait()
 	}
-	if err := syscall.Kill(-cmd.Process.Pid, sig); err != nil &&
-		!errors.Is(err, os.ErrProcessDone) &&
-		!errors.Is(err, syscall.ESRCH) {
-		return err
-	}
-	return nil
+	return func() error { return signal(syscall.SIGTERM) }, wait, nil
 }

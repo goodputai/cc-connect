@@ -347,7 +347,7 @@ func (c *queueCenter) laneOrderLocked(lane string) []*queueItem {
 	var queued []*queueItem
 	replacementPriority := make(map[string]string)
 	for _, it := range c.items {
-		if it.Status == queueStatusQueued && it.Executor != nil && it.lane() == lane {
+		if it.Status == queueStatusQueued && !it.RetryHeld && it.Executor != nil && it.lane() == lane {
 			queued = append(queued, it)
 			if id := c.preemptReplacementLocked(it); id != "" {
 				priority := c.items[id].Priority

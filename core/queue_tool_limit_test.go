@@ -207,3 +207,146 @@ func TestToolStepLimitScheduledOutcome(t *testing.T) {
 		}
 	}
 }
+
+func holdR2Order(t *testing.T, board *qcEnv, prompt, priority string, source *queueSource) (string, queueAppendMatch) {
+	t.Helper()
+	id := board.mustEnqueue(prompt, func(req *queueEnqueueRequest) {
+		req.Priority, req.Source = priority, source
+	})
+	board.c.step(context.Background())
+	item := board.c.lookup(id)
+	if item.Status != queueStatusRunning {
+		t.Fatalf("order %s did not dispatch: %s", id, item.Status)
+	}
+	appendSource := source
+	if appendSource == nil {
+		appendSource = w6Source()
+	}
+	req := queueAppendMatch{queueSteerRequest: queueSteerRequest{Key: "first", Prompt: "first unread append", Source: appendSource}}
+	if _, code, err := board.c.appendOrder(context.Background(), id, req); code != http.StatusOK || err != nil {
+		t.Fatalf("first append = HTTP %d, %v", code, err)
+	}
+	body := queueTurnReport{Status: queueReportDone, Reason: queueReasonToolStepLimit, Attempt: item.Attempt, Tail: "tool guard stopped"}
+	if code, err := board.c.report(id, "finished", body); code != http.StatusOK || err != nil {
+		t.Fatalf("finish = HTTP %d, %v", code, err)
+	}
+	if item := board.c.lookup(id); !item.RetryHeld || item.appendCount() != 1 {
+		t.Fatalf("setup did not hold unread append: %+v", item)
+	}
+	board.idle(qcProject, qcKey)
+	return id, req
+}
+
+func TestR2ExplicitAppendResumesHeldOrder(t *testing.T) {
+	dir := t.TempDir()
+	board := newQCEnv(t, dir)
+	board.idle(qcProject, qcKey)
+	source := w6Source()
+	id, old := holdR2Order(t, board, "explicitly resume", "P2", source)
+
+	board = newQCEnv(t, dir)
+	board.idle(qcProject, qcKey)
+	appendOrder := func(req queueAppendMatch, want int) queueAppendResponse {
+		t.Helper()
+		got, code, err := board.c.appendOrder(context.Background(), id, req)
+		if code != want || (err == nil) != (want == http.StatusOK) {
+			t.Fatalf("append %q HTTP %d (%v), want %d", req.Key, code, err, want)
+		}
+		return got
+	}
+	if got := appendOrder(old, http.StatusOK); got.Number != 1 || !board.c.lookup(id).RetryHeld {
+		t.Fatal("replaying the original append released a held order")
+	}
+	req := queueAppendMatch{queueSteerRequest: queueSteerRequest{Key: "resume", Prompt: "second unread append", Source: source}}
+	other := req
+	other.Source = &queueSource{Instance: source.Instance, Project: source.Project, SessionKey: source.SessionKey + "-other"}
+	appendOrder(other, http.StatusForbidden)
+	if item := board.c.lookup(id); !item.RetryHeld || item.appendCount() != 1 {
+		t.Fatal("an unauthorized append changed the held order")
+	}
+
+	if got := appendOrder(req, http.StatusOK); got.Number != 2 {
+		t.Fatalf("resume append number = %d, want 2", got.Number)
+	}
+	board = newQCEnv(t, dir)
+	board.idle(qcProject, qcKey)
+	item := board.c.lookup(id)
+	if item.RetryHeld || item.appendCount() != 2 || item.ReadThrough != 0 {
+		t.Fatalf("explicit append did not durably resume held order: held=%t appends=%d read=%d", item.RetryHeld, item.appendCount(), item.ReadThrough)
+	}
+	if got := appendOrder(req, http.StatusOK); got.Number != 2 || board.c.lookup(id).appendCount() != 2 {
+		t.Fatal("idempotent resume append duplicated an entry")
+	}
+	board.c.step(context.Background())
+	item = board.c.lookup(id)
+	if item.Status != queueStatusRunning || item.DispatchAppendThrough != 2 ||
+		!strings.Contains(item.DispatchBody, old.Prompt) || !strings.Contains(item.DispatchBody, req.Prompt) {
+		t.Fatalf("resumed turn did not receive both unread appends: %+v", item)
+	}
+}
+
+func TestR2HeldOrdersConsumeAllAdmissionSlots(t *testing.T) {
+	board := newQCEnv(t, t.TempDir())
+	board.idle(qcProject, qcKey)
+	source := w6Source()
+	var normal, urgent string
+	for i := range queueLaneLimit {
+		priority := "P2"
+		if i >= queueLaneNormalLimit {
+			priority = "P0"
+		}
+		var src *queueSource
+		if i == 0 || i == queueLaneNormalLimit {
+			src = source
+		}
+		id, _ := holdR2Order(t, board, fmt.Sprintf("held-%d", i), priority, src)
+		switch i {
+		case 0:
+			normal = id
+		case queueLaneNormalLimit:
+			urgent = id
+		}
+	}
+	enqueue := func(name, priority string, want int) string {
+		t.Helper()
+		result, code := board.enqueue(name, func(req *queueEnqueueRequest) { req.Priority = priority })
+		if code != want {
+			t.Fatalf("%s new %s order = HTTP %d, want %d", name, priority, code, want)
+		}
+		return result.ID
+	}
+	first := enqueue("new-p2", "P2", http.StatusCreated)
+	enqueue("new-p0", "P0", http.StatusCreated)
+	for i := 2; i < queueLaneNormalLimit; i++ {
+		enqueue(fmt.Sprintf("fill-normal-%d", i), "P2", http.StatusCreated)
+	}
+	enqueue("p2-full", "P2", http.StatusTooManyRequests)
+	for i := queueLaneNormalLimit; i < queueLaneLimit; i++ {
+		enqueue(fmt.Sprintf("fill-urgent-%d", i), "P0", http.StatusCreated)
+	}
+	enqueue("p0-full", "P0", http.StatusTooManyRequests)
+
+	appendReq := queueAppendMatch{queueSteerRequest: queueSteerRequest{Key: "resume", Prompt: "resume from source", Source: source}}
+	assignment, err := json.Marshal(board.c.lookup(normal).Executor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{normal, urgent} {
+		if _, code, err := board.c.appendOrder(context.Background(), id, appendReq); code != http.StatusTooManyRequests {
+			t.Fatalf("full lane resumed %s by append: HTTP %d %v, want 429", id, code, err)
+		}
+		if _, code, err := board.c.patch(id, queuePatchRequest{Executor: assignment}); code != http.StatusTooManyRequests {
+			t.Fatalf("full lane resumed %s by same-lane reassignment: HTTP %d %v, want 429", id, code, err)
+		}
+		if item := board.c.lookup(id); !item.RetryHeld || item.appendCount() != 1 {
+			t.Fatalf("rejected recovery mutated the held order: %+v", item)
+		}
+	}
+	if _, code, err := board.c.cancel(first, "make room for resumed urgent order"); code != http.StatusOK {
+		t.Fatalf("cancel = HTTP %d, %v", code, err)
+	}
+	if _, code, err := board.c.appendOrder(context.Background(), urgent, appendReq); code != http.StatusOK || err != nil {
+		t.Fatalf("urgent restore with room = HTTP %d, %v", code, err)
+	}
+	enqueue("p0-restored-slot", "P0", http.StatusTooManyRequests)
+}

@@ -298,6 +298,10 @@ func (e *Engine) drainAgentEvents(state *interactiveState, session *Session, ses
 	state.mu.Lock()
 	as := state.agentSession
 	state.mu.Unlock()
+	e.drainAgentSessionEvents(state, as, session, sessions, key)
+}
+
+func (e *Engine) drainAgentSessionEvents(state *interactiveState, as AgentSession, session *Session, sessions *SessionManager, key string) {
 	if as == nil {
 		return
 	}

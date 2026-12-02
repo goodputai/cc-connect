@@ -147,6 +147,23 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 		return queueAppendResponse{}, http.StatusConflict, errors.New("order ended; enqueue a new order or place it after this order")
 	}
 	next := it.clone()
+	// A fresh, explicit append from the recorded source can resume a held
+	// order. Idempotent replays above leave status and capacity unchanged.
+	if id != "" && it.Status == queueStatusQueued && it.RetryHeld && req.Kind != queueAppendTakeover {
+		if !sameQueueSource(req.Source, it.Source) {
+			c.mu.Unlock()
+			return queueAppendResponse{}, http.StatusForbidden, errors.New("only the recorded source may resume this order")
+		}
+		if it.Executor == nil {
+			c.mu.Unlock()
+			return queueAppendResponse{}, http.StatusConflict, errors.New("held order requires an executor assignment")
+		}
+		if !queueLaneAdmits(c.laneOrderLocked(it.lane()), it.Priority) {
+			c.mu.Unlock()
+			return queueAppendResponse{}, http.StatusTooManyRequests, errors.New("session queue is full")
+		}
+		next.RetryHeld, next.LastError = false, ""
+	}
 	rec := queueSteerRecord{
 		queueSteerRequest: req, Number: len(it.Steers) + 1,
 		At: c.now(), State: queueAppendRecorded,
@@ -390,6 +407,11 @@ func (c *queueCenter) stopSupersededTurn(ctx context.Context, instance string, r
 	}
 }
 
+func sameQueueSource(a, b *queueSource) bool {
+	return queueTargetValid(a) && queueTargetValid(b) &&
+		a.Instance == b.Instance && a.Project == b.Project && a.SessionKey == b.SessionKey
+}
+
 func (c *queueCenter) restoreSuperseded(id string, source queueSource, reason string) (int, error) {
 	views := c.views()
 	c.mu.Lock()
@@ -398,9 +420,7 @@ func (c *queueCenter) restoreSuperseded(id string, source queueSource, reason st
 	if it == nil {
 		return http.StatusNotFound, errors.New("queue order not found")
 	}
-	if !queueTargetValid(&source) || !queueTargetValid(it.Source) ||
-		source.Instance != it.Source.Instance || source.Project != it.Source.Project ||
-		source.SessionKey != it.Source.SessionKey {
+	if !sameQueueSource(&source, it.Source) {
 		return http.StatusForbidden, errors.New("only the recorded source may restore this order")
 	}
 	if it.Status != queueStatusCancelled || it.SupersededBy == "" || reason == "" || it.Executor == nil {

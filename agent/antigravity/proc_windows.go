@@ -5,6 +5,7 @@ package antigravity
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"sync"
@@ -65,10 +66,14 @@ func startAgyProcess(cmd *exec.Cmd) (func() error, func() error, error) {
 			}
 			return err
 		}, func() error {
+			err := cmd.Wait()
 			mu.Lock()
-			defer mu.Unlock()
-			err := windows.CloseHandle(job)
+			closeErr := windows.CloseHandle(job)
 			job = 0
+			mu.Unlock()
+			if closeErr != nil {
+				slog.Warn("antigravitySession: close process job", "error", closeErr)
+			}
 			return err
 		}, nil
 }
