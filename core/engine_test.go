@@ -16087,3 +16087,101 @@ func TestProcessInteractiveEvents_StreamingCard_BareNoReply_Suppressed(t *testin
 		t.Fatalf("silent reply leaked NO_REPLY into the streaming card: %q", card.finalContent())
 	}
 }
+
+type contextReportingQueuingSession struct {
+	*queuingAgentSession
+	usage *ContextUsage
+}
+
+func (s *contextReportingQueuingSession) GetContextUsage() *ContextUsage {
+	return s.usage
+}
+
+func TestAutoCompress_UsesRealContextUsage(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	base := newQueuingSession("real-ctx-high")
+	sess := &contextReportingQueuingSession{
+		queuingAgentSession: base,
+		usage:          &ContextUsage{UsedTokens: 210000, ContextWindow: 1048576},
+	}
+	agent := &stubCompressorAgent{cmd: "/compact"}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	e.SetAutoCompressConfig(true, 200000, 0)
+
+	key := "test:user-real-ctx"
+	state := &interactiveState{agentSession: sess, platform: p, replyCtx: "ctx"}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	session := e.sessions.GetOrCreateActive(key)
+	session.AddHistory("user", "hi") // tiny text history (~1 token)
+
+	go e.processInteractiveEvents(state, session, e.sessions, key, "msg1", time.Now(), func() {}, nil, nil)
+	base.events <- Event{Type: EventResult, Content: "ok", Done: true}
+
+	deadline := time.After(2 * time.Second)
+	for {
+		base.sendMu.Lock()
+		n := len(base.sendCalls)
+		base.sendMu.Unlock()
+		if n > 0 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for auto-compress triggered by real context usage")
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	base.sendMu.Lock()
+	got := base.sendCalls[len(base.sendCalls)-1]
+	base.sendMu.Unlock()
+	if got != "/compact" {
+		t.Fatalf("expected /compact, got %q", got)
+	}
+}
+
+func TestAutoCompress_DoesNotRetriggerWhenRealContextBelowThreshold(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	base := newQueuingSession("real-ctx-low")
+	sess := &contextReportingQueuingSession{
+		queuingAgentSession: base,
+		usage:          &ContextUsage{UsedTokens: 32000, ContextWindow: 1048576},
+	}
+	agent := &stubCompressorAgent{cmd: "/compact"}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	e.SetAutoCompressConfig(true, 200000, 0)
+
+	key := "test:user-post-compact"
+	state := &interactiveState{agentSession: sess, platform: p, replyCtx: "ctx"}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	// Seed huge text history (> 200k est tokens) to ensure real post-compact
+	// ContextUsage (32k) takes precedence and avoids re-compact loops.
+	session := e.sessions.GetOrCreateActive(key)
+	session.AddHistory("user", strings.Repeat("a", 900000))
+
+	done := make(chan struct{})
+	go func() {
+		e.processInteractiveEvents(state, session, e.sessions, key, "msg2", time.Now(), func() {}, nil, nil)
+		close(done)
+	}()
+	base.events <- Event{Type: EventResult, Content: "ok", Done: true}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for turn completion")
+	}
+
+	base.sendMu.Lock()
+	n := len(base.sendCalls)
+	base.sendMu.Unlock()
+	if n != 0 {
+		t.Fatalf("expected no auto-compress when real context is 32k, got %d calls", n)
+	}
+}
