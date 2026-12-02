@@ -150,13 +150,21 @@ func TestAgyHelperProcess(t *testing.T) {
 			fmt.Printf(`{"event":"step_update","step_update":{"conversation_id":%q,"step_index":1,"state":"DONE","step_type":"checkpoint"}}`+"\n", id)
 			fmt.Printf(`{"event":"result","result":{"conversation_id":%q,"status":"SUCCESS","response":"COMPACT-REACHED"}}`+"\n", id)
 			continue
-		case prompt == "NDJSON-9MIB" || prompt == "NDJSON-11MIB":
+		case strings.HasPrefix(prompt, "NDJSON-"):
 			mebibytes := 9
-			if prompt == "NDJSON-11MIB" {
+			if strings.HasPrefix(prompt, "NDJSON-11MIB") {
 				mebibytes = 11
+			}
+			if prompt == "NDJSON-11MIB-STDERR" {
+				fmt.Fprintln(os.Stderr, "fixture warning on stderr")
 			}
 			fmt.Printf(`{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"%s"}}`+"\n", strings.Repeat("x", mebibytes<<20))
 			fmt.Println(`{"event":"result","result":{"status":"SUCCESS","response":"large record complete"}}`)
+			continue
+		case prompt == "FILL-EVENT-BUFFER":
+			for range 128 {
+				fmt.Println(`{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"buffered"}}`)
+			}
 			continue
 		case strings.Contains(prompt, "CRASH-TEST"):
 			os.Exit(9)
@@ -517,5 +525,100 @@ func TestR2MixedStepIndexOnOneTool(t *testing.T) {
 				t.Fatalf("tool events = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestR6OversizedRecordReportsScannerErrorWithStderr(t *testing.T) {
+	s := startFakeAgy(t, "yolo", "")
+	if err := s.Send("NDJSON-11MIB-STDERR", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		event := nextAgyEvent(t, s)
+		switch event.Type {
+		case core.EventResult:
+			t.Fatal("oversized stdout record unexpectedly completed")
+		case core.EventError:
+			if event.Error == nil || !strings.Contains(event.Error.Error(), "token too long") {
+				t.Fatalf("stderr masked the scanner error: %v", event.Error)
+			}
+			return
+		}
+	}
+}
+
+func TestR6ResumedCompactReportsCheckpointUsage(t *testing.T) {
+	previous := &core.ContextUsage{UsedTokens: 89000}
+	as := &antigravitySession{
+		ctx: context.Background(), events: make(chan core.Event, 1), lastUsage: previous,
+		turn: &agyTurn{contextUsage: previous},
+	}
+	as.chatID.Store("resumed")
+	var cumulative agyUsage // zero at the start of the resumed subprocess
+	checkpoint := []byte(`{"event":"step_update","step_update":{"conversation_id":"resumed","step_type":"checkpoint","step_index":7,"state":"DONE","usage":{"input_tokens":81,"output_tokens":13,"cache_read_tokens":207,"cache_creation_tokens":9}}}`)
+	as.handleReadLoopLine(checkpoint, &cumulative)
+	as.handleReadLoopLine(checkpoint, &cumulative)
+	if as.GetContextUsage() != nil || as.turn.contextUsage != nil {
+		t.Fatal("checkpoint did not clear the previous context snapshot")
+	}
+	as.handleReadLoopLine([]byte(`{"event":"result","result":{"conversation_id":"resumed","status":"SUCCESS","usage":{"input_tokens":42000081,"output_tokens":390013,"cache_read_tokens":68000207,"cache_creation_tokens":40009}}}`), &cumulative)
+	select {
+	case event := <-as.Events():
+		if event.Type != core.EventResult || !event.Done || event.SessionID != "resumed" || event.ContextUsage != nil {
+			t.Fatalf("unexpected compact result: %+v", event)
+		}
+		if event.InputTokens != 81 || event.OutputTokens != 13 || event.CacheReadInputTokens != 207 || event.CacheCreationInputTokens != 9 {
+			t.Fatalf("compact reported historical usage: input=%d output=%d cache_read=%d cache_creation=%d",
+				event.InputTokens, event.OutputTokens, event.CacheReadInputTokens, event.CacheCreationInputTokens)
+		}
+	default:
+		t.Fatal("missing compact result")
+	}
+}
+
+func TestR6CloseUnblocksFullEventBuffer(t *testing.T) {
+	s := startFakeAgy(t, "yolo", "")
+	if err := s.Send("FILL-EVENT-BUFFER", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(3 * time.Second)
+	for len(s.events) < cap(s.events) {
+		select {
+		case <-deadline:
+			t.Fatal("helper did not fill the event buffer")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = s.Close()
+	}()
+	select {
+	case <-done:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("Close waited for an event buffer that was no longer being drained")
+	}
+	for event := range s.Events() {
+		if event.Type == core.EventError {
+			t.Fatalf("explicit Close produced an error event: %v", event.Error)
+		}
+	}
+}
+
+func TestR6CloseSuppressesProcessExitError(t *testing.T) {
+	s := startFakeAgy(t, "yolo", "")
+	if err := s.Send("STOP-TEST", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	for nextAgyEvent(t, s).Content != "started" {
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for event := range s.Events() {
+		if event.Type == core.EventError {
+			t.Fatalf("explicit Close produced an error event: %v", event.Error)
+		}
 	}
 }

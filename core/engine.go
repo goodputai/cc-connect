@@ -4307,24 +4307,38 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 // When agentOverride is non-nil it is used instead of e.agent to start the session.
 // ccSessionKey, when non-empty, is used for CC_SESSION_KEY env injection; otherwise sessionKey is used.
 type interactiveStartOptions struct {
-	Expected  *interactiveState
-	GoalQuery bool
+	Expected   *interactiveState
+	GoalQuery  bool
+	ResumeOnly bool // preserve the expected placeholder and saved ID if recovery fails
 }
 
 // Goal queries preserve the saved ID; rotation starts can require a specific state generation.
 func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string, opts ...interactiveStartOptions) *interactiveState {
-	var expected []*interactiveState
-	goalQuery := false
+	var options interactiveStartOptions
 	if len(opts) > 0 {
-		expected = append(expected, opts[0].Expected)
-		goalQuery = opts[0].GoalQuery
+		options = opts[0]
 	}
+	state, _ := e.startInteractiveStateWith(sessionKey, p, replyCtx, session, sessions, agentOverride, ccSessionKey, options)
+	return state
+}
+
+func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string, options interactiveStartOptions) (*interactiveState, error) {
 	e.interactiveMu.Lock()
 	defer e.interactiveMu.Unlock()
 
 	state, ok := e.interactiveStates[sessionKey]
-	if len(expected) > 0 && expected[0] != nil && (state != expected[0] || state.isStopped() || state.agentSession == nil || !state.agentSession.Alive()) {
-		return &interactiveState{platform: p, replyCtx: replyCtx, stopped: true}
+	if options.ResumeOnly {
+		if state == nil || state != options.Expected {
+			return nil, errors.New("the stopped session is no longer active")
+		}
+		state.mu.Lock()
+		canResume := state.agentSession == nil && state.toolLimitStopped && !state.stopped && state.logicalSessionID == session.ID
+		state.mu.Unlock()
+		if !canResume {
+			return nil, errors.New("the stopped session is no longer active")
+		}
+	} else if options.Expected != nil && (state != options.Expected || state.isStopped() || state.agentSession == nil || !state.agentSession.Alive()) {
+		return &interactiveState{platform: p, replyCtx: replyCtx, stopped: true}, nil
 	}
 	if ok && state.agentSession != nil && state.agentSession.Alive() {
 		// Verify the running agent session matches the current active session.
@@ -4347,7 +4361,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 			needRecycle = false
 		}
 		if !needRecycle {
-			return state
+			return state, nil
 		}
 		// Tear down the stale agent so we start one that matches the Session below.
 		slog.Info("interactive session mismatch, recycling",
@@ -4391,13 +4405,16 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	}
 
 	// Check if context is already canceled (e.g. during shutdown/restart)
-	if e.ctx.Err() != nil {
+	if err := e.ctx.Err(); err != nil {
+		if options.ResumeOnly {
+			return nil, err
+		}
 		slog.Debug("skipping session start: context canceled", "session_key", sessionKey)
 		newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true}
 		adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
 		state = newState
 		e.interactiveStates[sessionKey] = state
-		return state
+		return state, nil
 	}
 
 	// Restore the agent's active provider from the session before starting a
@@ -4416,6 +4433,9 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	if sessions.IsRetiredAgentID(startSessionID) {
 		startSessionID = ""
 	}
+	if options.ResumeOnly && startSessionID == "" {
+		return nil, errors.New("no saved agent session to resume")
+	}
 	// Cross-project session leakage guard (issue #599): if a session ID was
 	// inherited from a different project's workspace (e.g. another
 	// cc-connect project that happens to share a Session row), the agent
@@ -4423,11 +4443,14 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	// resume a conversation that has nothing to do with this project.
 	if startSessionID != "" {
 		if validator, ok := agent.(SessionIDValidator); ok && !validator.ValidateSessionID(e.ctx, startSessionID) {
-			if goalQuery {
+			if options.ResumeOnly {
+				return nil, errors.New("the agent could not validate the saved session")
+			}
+			if options.GoalQuery {
 				state := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true}
 				adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], state)
 				e.interactiveStates[sessionKey] = state
-				return state
+				return state, nil
 			}
 			slog.Warn("session ID does not belong to this project, clearing it",
 				"session_key", sessionKey, "invalid_session_id", startSessionID)
@@ -4439,14 +4462,17 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	isResume := startSessionID != ""
 	startAt := time.Now()
 	startCtx := e.ctx
-	if goalQuery {
+	if options.GoalQuery {
 		startCtx = GoalQueryContext(startCtx)
 	}
 	agentSession, err := agent.StartSession(startCtx, startSessionID)
 	startElapsed := time.Since(startAt)
 	if err != nil {
+		if options.ResumeOnly {
+			return nil, fmt.Errorf("resume agent session: %w", err)
+		}
 		// If resume/continue failed, try a fresh session as fallback.
-		if startSessionID != "" && !goalQuery {
+		if startSessionID != "" && !options.GoalQuery {
 			slog.Error("session resume failed, falling back to fresh session",
 				"session_key", sessionKey, "failed_session_id", startSessionID,
 				"error", err, "elapsed", startElapsed)
@@ -4474,7 +4500,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 			adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
 			state = newState
 			e.interactiveStates[sessionKey] = state
-			return state
+			return state, nil
 		}
 	}
 	if startElapsed >= slowAgentStart {
@@ -4532,7 +4558,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		},
 	})
 
-	return state
+	return state, nil
 }
 
 // cleanupInteractiveState removes the interactive state for the given session key
@@ -5148,6 +5174,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	silentHold := false  // true while accumulated segment text could still resolve to a bare NO_REPLY marker
 	toolCount := 0
 	toolLimit := int(e.maxToolStepsPerTurn.Load())
+	inQueuedTurn := false
 	waitStart := time.Now()
 	firstEventLogged := false
 	var toolSteps []ToolStep
@@ -5247,7 +5274,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	rotationStallTimer := time.NewTimer(stallTimeout)
 	defer rotationStallTimer.Stop()
 
-	events := state.agentSession.Events()
+	turnBackend := state.agentSession
+	events := turnBackend.Events()
 	stopCh := state.stopSignal()
 	for {
 		var event Event
@@ -5548,6 +5576,20 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if toolLimit > 0 && toolCount > toolLimit {
 				slog.Warn("agent turn exceeded tool step limit", "project", e.name, "session_key", sessionKey,
 					"tool_steps", toolCount, "limit", toolLimit, "turn_id", turnEvent.id)
+				resumeID := event.SessionID
+				if resumeID == "" || resumeID == ContinueSession {
+					resumeID = turnBackend.CurrentSessionID()
+				}
+				savedID := session.GetAgentSessionID()
+				if resumeID != "" && resumeID != ContinueSession && resumeID != savedID {
+					session.SetAgentSessionID(resumeID, replyAgent.Name())
+					if savedID == "" {
+						if name := session.GetName(); name != "" && name != "session" && name != "default" {
+							sessions.SetSessionName(resumeID, name)
+						}
+					}
+					sessions.Save()
+				}
 				if !e.detachSessionForResume(sessionKey, state, true) {
 					return // a concurrent stop or session swap took ownership
 				}
@@ -5555,7 +5597,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				cp.Finalize(ProgressCardStateFailed)
 				sp.discard()
 				notice := e.i18n.Tf(MsgToolStepLimit, toolLimit)
-				turnErr = fmt.Errorf("%w: %s", ErrToolStepLimit, notice)
+				if !inQueuedTurn {
+					turnErr = fmt.Errorf("%w: %s", ErrToolStepLimit, notice)
+				}
 				e.noteUserTurnCompleted(state)
 				session.AddHistory("assistant", notice)
 				sessions.Save()
@@ -5569,6 +5613,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// uses its own reported context, or the usual text fallback.
 				turnEvent.end(queueReasonToolStepLimit, notice)
 				return
+			}
+			if event.ToolName == "AskUserQuestion" {
+				// The permission request renders the interactive question.
+				break
 			}
 			if hasRichCard {
 				// When tool messages are suppressed, skip card updates on tool events.
@@ -6515,6 +6563,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				segmentStart = 0
 				toolCount = 0
 				toolLimit = int(e.maxToolStepsPerTurn.Load())
+				inQueuedTurn = true
 
 				firstEventLogged = false
 				waitStart = time.Now()
@@ -6884,14 +6933,21 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		e.rotationMu.Unlock()
 		queued := state.pendingMessages[0]
 		state.pendingMessages = state.pendingMessages[1:]
+		cancelIdle := state.agentSessionIdleCancel
+		state.agentSessionIdleCancel = nil
+		state.agentSessionIdleToken = 0
 		state.platform = queued.platform
 		state.replyCtx = queued.replyCtx
 		state.currentMessageID = queued.messageID
 		state.fromVoice = queued.fromVoice
 		state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
 		state.mu.Unlock()
+		if cancelIdle != nil {
+			cancelIdle()
+		}
 
 		if !queued.goalObjective && e.blockMessageForActiveGoal(queued.platform, &Message{ReplyCtx: queued.replyCtx}, sessionKey) {
+			e.scheduleAgentSessionIdleClose(sessionKey, state)
 			continue
 		}
 		e.i18n.DetectAndSet(queued.content)
@@ -6911,7 +6967,6 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		// consume the turn's EventResult, relay it as an "unsolicited turn", and
 		// leave processInteractiveEvents below waiting forever with the session
 		// locked (every later message/cron/timer then sees "is busy").
-		e.cancelAgentSessionIdleClose(state)
 		e.stopUnsolicitedReader(state)
 		e.drainAgentEvents(state, session, sessions, sessionKey)
 
@@ -11306,7 +11361,14 @@ func (e *Engine) cmdCompress(p Platform, msg *Message, routes ...foregroundRoute
 		resumeStopped := state.agentSession == nil && state.toolLimitStopped && !state.stopped && state.logicalSessionID == session.ID
 		state.mu.Unlock()
 		if resumeStopped && session.GetAgentSessionID() != "" {
-			state = e.getOrCreateInteractiveStateWith(iKey, p, msg.ReplyCtx, session, sessions, agent, msg.SessionKey)
+			resumed, err := e.startInteractiveStateWith(iKey, p, msg.ReplyCtx, session, sessions, agent, msg.SessionKey,
+				interactiveStartOptions{Expected: state, ResumeOnly: true})
+			if err != nil {
+				session.Unlock()
+				e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
+				return
+			}
+			state = resumed
 			state.mu.Lock()
 			state.workspaceDir = workspaceDir
 			state.mu.Unlock()

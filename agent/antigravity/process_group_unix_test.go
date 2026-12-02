@@ -184,6 +184,7 @@ func TestR3ObservationErrorStillCleansGroupBeforeReap(t *testing.T) {
 	s := &antigravitySession{
 		cmd: cmd, stdin: stdin, ctx: ctx, cancel: cancel, cancelCommand: cancel,
 		stopProcess: stop, events: make(chan core.Event, 8), done: make(chan struct{}), workDir: dir,
+		closing: make(chan struct{}),
 	}
 	s.alive.Store(true)
 	go s.readLoop(stdout, &stderr, wait)

@@ -30,6 +30,7 @@ type antigravitySession struct {
 	timeout          time.Duration
 	events           chan core.Event
 	done             chan struct{}
+	closing          chan struct{}
 	closeOnce        sync.Once
 	chatID           atomic.Value
 	ctx              context.Context
@@ -97,6 +98,7 @@ func newAntigravitySession(ctx context.Context, cliBin string, extraArgs []strin
 		timeout: timeout,
 		events:  make(chan core.Event, 64),
 		done:    make(chan struct{}),
+		closing: make(chan struct{}),
 		ctx:     sessionCtx,
 		cancel:  cancel,
 	}
@@ -346,11 +348,11 @@ func (as *antigravitySession) readLoop(stdout *os.File, stderr *agyStderr, waitP
 			as.emit(core.Event{Type: core.EventError, Error: fmt.Errorf("antigravity: turn timed out after %s", as.timeout)})
 		} else if as.ctx.Err() == nil {
 			detail := strings.TrimSpace(stderr.String())
-			switch {
+			switch scanErr := scanner.Err(); {
+			case scanErr != nil && !errors.Is(scanErr, os.ErrClosed):
+				err = fmt.Errorf("antigravity: read stdout: %w", scanErr)
 			case detail != "":
 				err = fmt.Errorf("antigravity: process exited before result: %s", detail)
-			case scanner.Err() != nil:
-				err = fmt.Errorf("antigravity: read stdout: %w", scanner.Err())
 			case err != nil:
 				err = fmt.Errorf("antigravity: process exited before result: %w", err)
 			default:
@@ -382,16 +384,18 @@ func (as *antigravitySession) handleReadLoopLine(line []byte, usage *agyUsage) {
 			return
 		}
 		as.setConversationID(step.ConversationID)
-		if step.Type == "checkpoint" && (step.State == "" || step.State == "DONE") {
+		checkpoint := step.Type == "checkpoint" && (step.State == "" || step.State == "DONE")
+		if checkpoint || step.Usage != nil {
 			as.mu.Lock()
-			as.lastUsage = nil
-			if turn := as.turn; turn != nil {
-				turn.contextUsage = nil
+			turn := as.turn
+			if checkpoint {
+				as.lastUsage = nil
+				if turn != nil {
+					turn.contextUsage = nil
+				}
 			}
-			as.mu.Unlock()
-		} else if step.Usage != nil && (step.Usage.Input > 0 || step.Usage.CacheRead > 0 || step.Usage.CacheCreation > 0 || step.Usage.Output > 0) {
-			as.mu.Lock()
-			if turn := as.turn; turn != nil {
+			if turn != nil && step.Usage != nil && (checkpoint || step.Usage.Input > 0 ||
+				step.Usage.CacheRead > 0 || step.Usage.CacheCreation > 0 || step.Usage.Output > 0) {
 				if turn.seenStepUsage == nil {
 					turn.seenStepUsage = make(map[int]struct{})
 				}
@@ -582,7 +586,13 @@ func (as *antigravitySession) setConversationID(id string) {
 
 func (as *antigravitySession) emit(event core.Event) {
 	select {
+	case <-as.closing:
+		return
+	default:
+	}
+	select {
 	case as.events <- event:
+	case <-as.closing:
 	case <-as.ctx.Done():
 	}
 }
@@ -640,6 +650,9 @@ func (as *antigravitySession) Alive() bool {
 func (as *antigravitySession) Close() error {
 	as.closeOnce.Do(func() {
 		as.alive.Store(false)
+		// Release the reader without canceling the process context yet:
+		// an idle process still gets its usual chance to flush on EOF.
+		close(as.closing)
 		as.mu.Lock()
 		active := as.turn != nil
 		as.mu.Unlock()
