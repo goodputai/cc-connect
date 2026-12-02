@@ -428,6 +428,7 @@ type Engine struct {
 	// agentSessionIdleTimeoutNanos 在单轮正常结束后关闭空闲的 live agent 进程，
 	// 同时保留已保存的 session ID，便于下次继续恢复。
 	agentSessionIdleTimeoutNanos atomic.Int64
+	maxToolStepsPerTurn          atomic.Int64
 	agentSessionIdleSeq          atomic.Uint64
 	maxQueuedMessages            int
 	dirHistory                   *DirHistory
@@ -597,6 +598,7 @@ type interactiveState struct {
 	// the next turn (e.g. after an abnormal exit). Defaults to true (safe);
 	// cleared to false only after a clean EventResult.
 	eventsNeedResync bool
+	toolLimitStopped bool // retained so /compact can resume a capped conversation
 
 	// lastCompletedUserMessageTimeMs is the max platform user-message create time
 	// (ms) for which an agent turn has finished with EventResult.
@@ -960,6 +962,11 @@ func estimateTokensWithPendingAssistant(entries []HistoryEntry, pendingAssistant
 		return 0
 	}
 	return (count + 3) / 4
+}
+
+// SetMaxToolStepsPerTurn configures the limit applied at the start of each turn.
+func (e *Engine) SetMaxToolStepsPerTurn(limit int) {
+	e.maxToolStepsPerTurn.Store(int64(max(0, limit)))
 }
 
 // SetAutoCompressConfig configures automatic context compression.
@@ -5128,6 +5135,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var segmentStart int // index into textParts: text before this has been sent/displayed
 	silentHold := false  // true while accumulated segment text could still resolve to a bare NO_REPLY marker
 	toolCount := 0
+	toolLimit := int(e.maxToolStepsPerTurn.Load())
 	waitStart := time.Now()
 	firstEventLogged := false
 	var toolSteps []ToolStep
@@ -5255,7 +5263,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			p := state.platform
 			state.mu.Unlock()
 			e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), "agent turn stalled while a session switch is pending"))
-			if !e.retainQueueForResume(sessionKey, state) {
+			if !e.detachSessionForResume(sessionKey, state, false) {
 				e.cleanupInteractiveState(sessionKey, state)
 			}
 			return
@@ -5523,6 +5531,32 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		case EventToolUse:
 			toolCount++
+			// The first N calls are allowed. The N+1 event stops the turn
+			// before any platform updates for that tool.
+			if toolLimit > 0 && toolCount > toolLimit {
+				slog.Warn("agent turn exceeded tool step limit", "project", e.name, "session_key", sessionKey,
+					"tool_steps", toolCount, "limit", toolLimit, "turn_id", turnEvent.id)
+				if !e.detachSessionForResume(sessionKey, state, true) {
+					return // a concurrent stop or session swap took ownership
+				}
+				defer e.topicDeliveryFinished(state)
+				cp.Finalize(ProgressCardStateFailed)
+				sp.discard()
+				notice := fmt.Sprintf("本回合工具调用已超过 %d 步，已中止。超步数，请把剩余执行写成令派给 codex。", toolLimit)
+				e.noteUserTurnCompleted(state)
+				session.AddHistory("assistant", notice)
+				sessions.Save()
+				if streamCard == nil || streamCard.Failed() || streamCard.Finalize(e.ctx, notice) != nil {
+					sendWorkspace(p, replyCtx, notice)
+				}
+				if queueTurn != nil {
+					queueTurn.finish(queueReportDone, queueReasonToolStepLimit, notice)
+				}
+				// Do not compact a stopped backend. The next successful turn
+				// uses its own reported context, or the usual text fallback.
+				turnEvent.end(queueReasonToolStepLimit, notice)
+				return
+			}
 			if hasRichCard {
 				// When tool messages are suppressed, skip card updates on tool events.
 				if !e.display.ToolMessages {
@@ -6466,6 +6500,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				textParts = nil
 				segmentStart = 0
 				toolCount = 0
+				toolLimit = int(e.maxToolStepsPerTurn.Load())
 
 				firstEventLogged = false
 				waitStart = time.Now()
@@ -6612,7 +6647,7 @@ channelClosed:
 	state.mu.Lock()
 	state.eventsNeedResync = true
 	state.mu.Unlock()
-	if !e.retainQueueForResume(sessionKey, state) {
+	if !e.detachSessionForResume(sessionKey, state, false) {
 		e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent process exited"))
 		e.cleanupInteractiveState(sessionKey, state)
 	}
@@ -6720,23 +6755,16 @@ func mergeRichToolResult(steps []ToolStep, event Event, result string, maxLen in
 	return steps
 }
 
-// retainQueueForResume handles an agent process that died (e.g. was killed
-// externally) while user messages are still queued behind the current turn.
-// Instead of dropping the queue, it detaches the dead process and marks the
-// state for queue recovery — the same state performRotation's fail path leaves
-// behind — so the foreground owner's drainPendingMessages hands the next queued
-// message to processRotationFailureQueue, whose processInteractiveMessageWith
-// starts a new process with --resume of the session's agent session ID and
-// adopts the rest of the queue. Returns false (caller drops the queue and
-// cleans up as before) when the queue is empty or the state was replaced.
-func (e *Engine) retainQueueForResume(sessionKey string, state *interactiveState) bool {
+// detachSessionForResume closes the old backend and preserves queued user
+// messages so the next turn can resume with the persisted conversation ID.
+func (e *Engine) detachSessionForResume(sessionKey string, state *interactiveState, toolLimitStopped bool) bool {
 	e.interactiveMu.Lock()
 	if e.interactiveStates[sessionKey] != state {
 		e.interactiveMu.Unlock()
 		return false
 	}
 	state.mu.Lock()
-	if state.stopped || len(state.pendingMessages) == 0 {
+	if state.stopped || (!toolLimitStopped && len(state.pendingMessages) == 0) {
 		state.mu.Unlock()
 		e.interactiveMu.Unlock()
 		return false
@@ -6744,6 +6772,7 @@ func (e *Engine) retainQueueForResume(sessionKey string, state *interactiveState
 	dead := state.agentSession
 	state.agentSession = nil
 	state.rotationRecovery = true
+	state.toolLimitStopped = toolLimitStopped
 	state.eventsNeedResync = true
 	if state.agentSessionIdleCancel != nil {
 		state.agentSessionIdleCancel()
@@ -6760,9 +6789,16 @@ func (e *Engine) retainQueueForResume(sessionKey string, state *interactiveState
 		pending.resolve()
 	}
 	if dead != nil {
+		// Explicit limits also apply to backends with a long graceful
+		// Close period. Reuse their force-stop capability when available.
+		if stopper, ok := dead.(ForceStopper); toolLimitStopped && ok {
+			if err := stopper.ForceStop(); err != nil {
+				slog.Warn("force stop at tool step limit failed", "session_key", sessionKey, "error", err)
+			}
+		}
 		e.closeAgentSessionWithTimeout(sessionKey, dead)
 	}
-	slog.Warn("agent process exited with queued messages; retaining queue for --resume",
+	slog.Warn("agent session closed; retaining queue for --resume",
 		"session_key", sessionKey, "queued", queued)
 	return true
 }
@@ -11213,7 +11249,7 @@ normalCleanup:
 }
 
 func (e *Engine) cmdCompress(p Platform, msg *Message) {
-	agent, sessions, _, err := e.commandContext(p, msg)
+	agent, sessions, workspaceDir, err := e.commandContext(p, msg)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
@@ -11239,7 +11275,7 @@ func (e *Engine) cmdCompress(p Platform, msg *Message) {
 		}
 	}
 
-	if !hasState || state == nil || state.agentSession == nil || !state.agentSession.Alive() {
+	if !hasState || state == nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCompressNoSession))
 		return
 	}
@@ -11249,6 +11285,24 @@ func (e *Engine) cmdCompress(p Platform, msg *Message) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
 		return
 	}
+
+	state.mu.Lock()
+	agentSession := state.agentSession
+	resumeStopped := state.toolLimitStopped && !state.stopped && state.logicalSessionID == session.ID
+	state.mu.Unlock()
+	if (agentSession == nil || !agentSession.Alive()) && resumeStopped && session.GetAgentSessionID() != "" {
+		state = e.getOrCreateInteractiveStateWith(iKey, p, msg.ReplyCtx, session, sessions, agent, msg.SessionKey)
+		state.mu.Lock()
+		agentSession = state.agentSession
+		state.workspaceDir = workspaceDir
+		state.mu.Unlock()
+	}
+	if agentSession == nil || !agentSession.Alive() {
+		session.Unlock()
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCompressNoSession))
+		return
+	}
+	e.cancelAgentSessionIdleClose(state)
 
 	e.send(p, msg.ReplyCtx, e.i18n.T(MsgCompressing))
 

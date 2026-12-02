@@ -263,11 +263,17 @@ func (c *queueCenter) continueAfterAppendLocked(it *queueItem, body queueTurnRep
 
 func (c *queueCenter) finishQueueTurnLocked(it *queueItem, body queueTurnReport, late bool, views map[string]queueView) error {
 	receipt := body.QueueReceipt
+	stepLimited := body.Reason == queueReasonToolStepLimit
+	if stepLimited {
+		// A guard notice reports a terminal interruption, with no claim
+		// that appended or co-dispatched work was processed.
+		receipt = nil
+	}
 	readThrough := it.ReadThrough
 	if receipt != nil && !receipt.Invalid && receipt.ReadThrough <= it.appendOfferedThrough(false) {
 		readThrough = max(readThrough, receipt.ReadThrough)
 	}
-	if !c.disableAppend && it.appendCount() > readThrough {
+	if !stepLimited && !c.disableAppend && it.appendCount() > readThrough {
 		next := it.clone()
 		next.ReadThrough = readThrough
 		return c.continueAfterAppendLocked(next, body, views)

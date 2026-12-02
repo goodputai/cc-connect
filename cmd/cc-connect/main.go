@@ -71,6 +71,16 @@ func resolveAgentSessionIdleTimeout(proj config.ProjectConfig) time.Duration {
 	return 0
 }
 
+func resolveMaxToolStepsPerTurn(proj config.ProjectConfig) int {
+	if proj.MaxToolStepsPerTurn != nil {
+		return max(0, *proj.MaxToolStepsPerTurn)
+	}
+	if proj.Agent.Type == "antigravity" {
+		return 20
+	}
+	return 0
+}
+
 // logSizeSource describes where the resolved log size came from, so the
 // caller can log it and operators can audit the active setting without
 // grepping systemd/launchd definitions.
@@ -740,6 +750,7 @@ func main() {
 				"project", proj.Name, "default_minutes", defaultResetOnIdleMins)
 		}
 		engine.SetAgentSessionIdleTimeout(resolveAgentSessionIdleTimeout(proj))
+		engine.SetMaxToolStepsPerTurn(resolveMaxToolStepsPerTurn(proj))
 
 		// Wire sender injection
 		if proj.InjectSender != nil {
@@ -1845,6 +1856,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 			"project", proj.Name, "default_minutes", defaultResetOnIdleMins)
 	}
 	engine.SetAgentSessionIdleTimeout(resolveAgentSessionIdleTimeout(*proj))
+	engine.SetMaxToolStepsPerTurn(resolveMaxToolStepsPerTurn(*proj))
 
 	// Reload instant reply
 	if cfg.InstantReply.Enabled != nil && *cfg.InstantReply.Enabled {

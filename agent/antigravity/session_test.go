@@ -127,6 +127,29 @@ func TestAgyHelperProcess(t *testing.T) {
 			printRecord(recordings[0])
 		}
 		switch {
+		case strings.Contains(prompt, "TOOL-STEPS-20"), strings.Contains(prompt, "TOOL-STEPS-25"):
+			n := 20
+			if strings.Contains(prompt, "TOOL-STEPS-25") {
+				n = 25
+				fmt.Printf(`{"event":"step_update","step_update":{"conversation_id":%q,"step_index":0,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":25000,"cache_read_tokens":230000}}}`+"\n", id)
+			}
+			for step := 1; step <= n; step++ {
+				if err := os.WriteFile("last-tool-step", []byte(fmt.Sprint(step)), 0600); err != nil {
+					t.Fatal(err)
+				}
+				for _, state := range []string{"ACTIVE", "DONE"} {
+					fmt.Printf(`{"event":"step_update","step_update":{"conversation_id":%q,"step_index":%d,"state":%q,"step_type":"run_command","tool_info":{"name":"run_command"}}}`+"\n", id, step, state)
+				}
+				if step == 21 {
+					time.Sleep(500 * time.Millisecond) // next tool must never start under the guard
+				}
+			}
+			fmt.Printf(`{"event":"result","result":{"conversation_id":%q,"status":"SUCCESS","response":"ALL-%d-TOOLS"}}`+"\n", id, n)
+			continue
+		case prompt == "/compact" && os.Getenv("AGY_TEST_STEP_LIMIT") == "1":
+			fmt.Printf(`{"event":"step_update","step_update":{"conversation_id":%q,"step_index":1,"state":"DONE","step_type":"checkpoint"}}`+"\n", id)
+			fmt.Printf(`{"event":"result","result":{"conversation_id":%q,"status":"SUCCESS","response":"COMPACT-REACHED"}}`+"\n", id)
+			continue
 		case strings.Contains(prompt, "CRASH-TEST"):
 			os.Exit(9)
 		case strings.Contains(prompt, "STOP-TEST"), strings.Contains(prompt, "TOPIC-HOLD"):
@@ -324,9 +347,9 @@ func TestAntigravitySession_ContextUsageAndCheckpointReset(t *testing.T) {
 
 	// Simulated resumed turn: step_update has real incremental step usage, while
 	// result.usage carries lifetime cumulative totals (40M+).
-	as.handleReadLoopLine([]byte(`{"event":"step_update","step_update":{"conversation_id":"conv-resumed","step_index":101,"state":"DONE","step_type":"agent_response","text_delta":"ok","usage":{"input_tokens":15000,"output_tokens":300,"cache_read_tokens":195000}}}`), &cumulative)
+	as.handleReadLoopLine([]byte(`{"event":"step_update","step_update":{"conversation_id":"conv-resumed","step_index":101,"state":"DONE","step_type":"agent_response","text_delta":"ok","usage":{"input_tokens":15000,"output_tokens":300,"cache_read_tokens":190000,"cache_creation_tokens":5000}}}`), &cumulative)
 	cu := as.GetContextUsage()
-	if cu == nil || cu.UsedTokens != 210000 || cu.InputTokens != 15000 || cu.CachedInputTokens != 195000 {
+	if cu == nil || cu.UsedTokens != 210000 || cu.InputTokens != 15000 || cu.CachedInputTokens != 190000 || cu.CacheCreationInputTokens != 5000 {
 		t.Fatalf("unexpected ContextUsage before compact: %+v", cu)
 	}
 
@@ -340,7 +363,7 @@ func TestAntigravitySession_ContextUsageAndCheckpointReset(t *testing.T) {
 			break
 		}
 	}
-	if res.InputTokens != 15000 || res.OutputTokens != 300 || res.CacheReadInputTokens != 195000 {
+	if res.InputTokens != 15000 || res.OutputTokens != 300 || res.CacheReadInputTokens != 190000 || res.CacheCreationInputTokens != 5000 {
 		t.Fatalf("resumed turn leaked cumulative usage: %+v", res)
 	}
 

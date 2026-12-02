@@ -314,12 +314,12 @@ level = "info" # debug, info, warn, error
 # =============================================================================
 # Auto-Compress / 自动压缩
 # =============================================================================
-# Automatically trigger /compress when estimated token usage exceeds threshold.
-# 当估算 token 超过阈值时自动触发 /compress。
+# Compress when reported context usage (or the text estimate) exceeds the threshold.
+# 优先使用 agent 上报的上下文用量，缺失时按文字估算。
 #
 # [projects.auto_compress]
 # enabled = true
-# max_tokens = 12000     # estimated token threshold to trigger compression
+# max_tokens = 12000     # context token threshold to trigger compression
 # min_gap_mins = 30      # minimum minutes between auto-compress runs (default 30)
 
 # [projects.observe]
@@ -742,6 +742,8 @@ level = "info" # debug, info, warn, error
 
 [[projects]]
 name = "my-backend"
+# max_tool_steps_per_turn = 0  # Antigravity defaults to 20, others unlimited. Explicit 0 disables.
+#                               # 单回合工具调用上限：Antigravity 默认 20，其他不限，显式 0 关闭。
 # reply_footer = false             # Master toggle for the per-turn reply footer (default: true / show)
 #                                   # 每条助手回复底部状态 footer 总开关（默认 true 显示）
 # show_context_indicator = false   # Hide the footer's first line: model · [effort ·] out/in/cw/cr · ctx % (default: true)

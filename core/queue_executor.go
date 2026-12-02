@@ -64,6 +64,8 @@ func (o *queueTurnObservation) recordReplyID(id string) {
 	o.mu.Unlock()
 }
 
+const queueReasonToolStepLimit = "tool_step_limit"
+
 // queueFinishStatus also validates completion reports from older executors.
 func queueFinishStatus(status, reason, content string) (string, string) {
 	if status != queueReportDone {

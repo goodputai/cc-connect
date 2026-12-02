@@ -9880,7 +9880,10 @@ func TestCmdCompress_NoSession_RepliesNoSession(t *testing.T) {
 
 func TestAutoCompress_TriggerAfterResult(t *testing.T) {
 	p := &stubPlatformEngine{n: "test"}
-	sess := newQueuingSession("auto-compress")
+	sess := &contextReportingQueuingSession{
+		queuingAgentSession: newQueuingSession("auto-compress"),
+		usage:               &ContextUsage{},
+	}
 	agent := &stubCompressorAgent{cmd: "/compact"}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 	e.SetAutoCompressConfig(true, 4, 0) // tiny threshold
@@ -16102,7 +16105,7 @@ func TestAutoCompress_UsesRealContextUsage(t *testing.T) {
 	base := newQueuingSession("real-ctx-high")
 	sess := &contextReportingQueuingSession{
 		queuingAgentSession: base,
-		usage:          &ContextUsage{UsedTokens: 210000, ContextWindow: 1048576},
+		usage:               &ContextUsage{InputTokens: 10000, CachedInputTokens: 195000, CacheCreationInputTokens: 5000, ContextWindow: 1048576},
 	}
 	agent := &stubCompressorAgent{cmd: "/compact"}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
@@ -16148,7 +16151,7 @@ func TestAutoCompress_DoesNotRetriggerWhenRealContextBelowThreshold(t *testing.T
 	base := newQueuingSession("real-ctx-low")
 	sess := &contextReportingQueuingSession{
 		queuingAgentSession: base,
-		usage:          &ContextUsage{UsedTokens: 32000, ContextWindow: 1048576},
+		usage:               &ContextUsage{UsedTokens: 32000, ContextWindow: 1048576},
 	}
 	agent := &stubCompressorAgent{cmd: "/compact"}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)

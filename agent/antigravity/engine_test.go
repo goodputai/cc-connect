@@ -21,6 +21,8 @@ type observedAgy struct {
 	started chan *antigravitySession
 }
 
+func (*observedAgy) CompressCommand() string { return "/compact" }
+
 func (a *observedAgy) Name() string                                                  { return "antigravity" }
 func (a *observedAgy) Stop() error                                                   { return nil }
 func (a *observedAgy) ListSessions(context.Context) ([]core.AgentSessionInfo, error) { return nil, nil }
@@ -211,4 +213,71 @@ func TestAntigravityEngine_TopicsUseIndependentProcesses(t *testing.T) {
 	if a.key == b.key || first.CurrentSessionID() == second.CurrentSessionID() {
 		t.Fatalf("topics shared delivery or conversation: %+v %+v", a, b)
 	}
+}
+
+func TestAntigravityEngine_ToolStepLimitTerminatesAndResumes(t *testing.T) {
+	h := newAgyEngineTest(t, "AGY_TEST_STEP_LIMIT=1")
+	h.engine.SetMaxToolStepsPerTurn(20)
+	h.engine.SetAutoCompressConfig(true, 200000, 0)
+	const key = "agy-test:group:user"
+
+	waitIdle := func() {
+		t.Helper()
+		session := h.engine.GetSessions().GetOrCreateActive(key)
+		deadline := time.Now().Add(5 * time.Second)
+		for session.Busy() {
+			if time.Now().After(deadline) {
+				t.Fatal("session remained busy")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	h.message(key, "TOOL-STEPS-20")
+	first := h.started(t)
+	h.reply(t, "ALL-20-TOOLS")
+	waitIdle()
+	if !first.Alive() {
+		t.Fatal("exactly 20 tool calls should finish in the resident process")
+	}
+
+	h.message(key, "TOOL-STEPS-25")
+	deadline := time.After(6 * time.Second)
+notice:
+	for {
+		select {
+		case reply := <-h.platform.replies:
+			if strings.Contains(reply.content, "ALL-25-TOOLS") {
+				t.Fatal("all 25 tools ran without the guard stopping the subprocess")
+			}
+			if strings.Contains(reply.content, "超步数，请把剩余执行写成令派给 codex") {
+				break notice
+			}
+		case <-deadline:
+			t.Fatal("tool step limit notice missing")
+		}
+	}
+	assertAgyClosed(t, first)
+	waitIdle()
+	progress, err := os.ReadFile(filepath.Join(h.agent.workDir, "last-tool-step"))
+	if err != nil || string(progress) != "21" {
+		t.Fatalf("subprocess reached tool step %q, want 21 and then exit: %v", progress, err)
+	}
+	if usage := first.GetContextUsage(); usage == nil || usage.UsedTokens != 255000 {
+		t.Fatalf("interrupted turn should have reported over-threshold context: %+v", usage)
+	}
+	select {
+	case unexpected := <-h.agent.started:
+		t.Fatalf("aborted turn reopened a new process to compress: %v", unexpected)
+	default:
+	}
+
+	h.message(key, "/compact")
+	resumed := h.started(t)
+	h.reply(t, "COMPACT-REACHED")
+	waitIdle()
+	assertAgyResumed(t, first, resumed)
+	h.message(key, "normal message after compact")
+	h.reply(t, "OK-2")
+	waitIdle()
 }

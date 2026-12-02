@@ -53,12 +53,14 @@ type agyTurn struct {
 	stepUsage     agyUsage
 	hasStepUsage  bool
 	seenStepUsage map[int]struct{}
+	seenToolSteps map[int]struct{}
 }
 
 type agyUsage struct {
-	Input     int `json:"input_tokens"`
-	Output    int `json:"output_tokens"`
-	CacheRead int `json:"cache_read_tokens"`
+	Input         int `json:"input_tokens"`
+	Output        int `json:"output_tokens"`
+	CacheRead     int `json:"cache_read_tokens"`
+	CacheCreation int `json:"cache_creation_tokens"`
 }
 
 type agyEvent struct {
@@ -71,6 +73,10 @@ type agyEvent struct {
 		Type           string    `json:"step_type"`
 		TextDelta      string    `json:"text_delta"`
 		Usage          *agyUsage `json:"usage"`
+		ToolName       string    `json:"tool_name"`
+		ToolInfo       *struct {
+			Name string `json:"name"`
+		} `json:"tool_info"`
 	} `json:"step_update"`
 	Result *struct {
 		ConversationID string   `json:"conversation_id"`
@@ -254,6 +260,7 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 		return fmt.Errorf("antigravity: session process is busy or closed")
 	}
 	as.turn = turn
+	as.lastUsage = nil // only use real occupancy if this turn reports it
 	if as.timeout > 0 {
 		turn.timer = time.AfterFunc(as.timeout, func() {
 			as.mu.Lock()
@@ -377,7 +384,7 @@ func (as *antigravitySession) handleReadLoopLine(line []byte, usage *agyUsage) {
 			as.mu.Lock()
 			as.lastUsage = nil
 			as.mu.Unlock()
-		} else if step.Usage != nil && (step.Usage.Input > 0 || step.Usage.CacheRead > 0 || step.Usage.Output > 0) {
+		} else if step.Usage != nil && (step.Usage.Input > 0 || step.Usage.CacheRead > 0 || step.Usage.CacheCreation > 0 || step.Usage.Output > 0) {
 			as.mu.Lock()
 			if turn := as.turn; turn != nil {
 				if turn.seenStepUsage == nil {
@@ -388,20 +395,32 @@ func (as *antigravitySession) handleReadLoopLine(line []byte, usage *agyUsage) {
 					turn.stepUsage.Input += step.Usage.Input
 					turn.stepUsage.Output += step.Usage.Output
 					turn.stepUsage.CacheRead += step.Usage.CacheRead
+					turn.stepUsage.CacheCreation += step.Usage.CacheCreation
 					turn.hasStepUsage = true
 				}
-			}
-			if used := step.Usage.Input + step.Usage.CacheRead; used > 0 {
-				as.lastUsage = &core.ContextUsage{
-					UsedTokens:        used,
-					TotalTokens:       used + step.Usage.Output,
-					InputTokens:       step.Usage.Input,
-					CachedInputTokens: step.Usage.CacheRead,
-					OutputTokens:      step.Usage.Output,
-					ContextWindow:     agyDefaultContextWindow,
+				if used := step.Usage.Input + step.Usage.CacheRead + step.Usage.CacheCreation; used > 0 {
+					as.lastUsage = &core.ContextUsage{
+						UsedTokens:               used,
+						TotalTokens:              used + step.Usage.Output,
+						InputTokens:              step.Usage.Input,
+						CachedInputTokens:        step.Usage.CacheRead,
+						CacheCreationInputTokens: step.Usage.CacheCreation,
+						OutputTokens:             step.Usage.Output,
+						ContextWindow:            agyDefaultContextWindow,
+					}
 				}
 			}
 			as.mu.Unlock()
+		}
+		if step.ToolName != "" || step.ToolInfo != nil {
+			toolName := step.ToolName
+			if toolName == "" && step.ToolInfo != nil {
+				toolName = step.ToolInfo.Name
+			}
+			if toolName == "" {
+				toolName = step.Type
+			}
+			as.emitToolStep(step.StepIndex, toolName)
 		}
 		if step.Type == "agent_response" && step.TextDelta != "" {
 			as.mu.Lock()
@@ -430,16 +449,19 @@ func (as *antigravitySession) handleReadLoopLine(line []byte, usage *agyUsage) {
 		inTok := max(0, tokens.Input-usage.Input)
 		outTok := max(0, tokens.Output-usage.Output)
 		cacheTok := max(0, tokens.CacheRead-usage.CacheRead)
+		cacheCreationTok := max(0, tokens.CacheCreation-usage.CacheCreation)
 		if turn.hasStepUsage {
 			inTok = turn.stepUsage.Input
 			outTok = turn.stepUsage.Output
 			cacheTok = turn.stepUsage.CacheRead
+			cacheCreationTok = turn.stepUsage.CacheCreation
 		}
 		event := core.Event{
 			Type: core.EventResult, Content: result.Response, Done: true, SessionID: as.CurrentSessionID(),
-			InputTokens:          inTok,
-			OutputTokens:         outTok,
-			CacheReadInputTokens: cacheTok,
+			InputTokens:              inTok,
+			OutputTokens:             outTok,
+			CacheReadInputTokens:     cacheTok,
+			CacheCreationInputTokens: cacheCreationTok,
 		}
 		*usage = tokens
 		if turn.timeout {
@@ -456,6 +478,27 @@ func (as *antigravitySession) handleReadLoopLine(line []byte, usage *agyUsage) {
 		as.emit(event)
 	default:
 		slog.Debug("antigravitySession: unrecognized event type", "event", record.Event)
+	}
+}
+
+// agy emits ACTIVE and DONE updates for the same tool step.
+func (as *antigravitySession) emitToolStep(index int, name string) {
+	as.mu.Lock()
+	turn := as.turn
+	if turn == nil {
+		as.mu.Unlock()
+		return
+	}
+	_, seen := turn.seenToolSteps[index]
+	if !seen {
+		if turn.seenToolSteps == nil {
+			turn.seenToolSteps = make(map[int]struct{})
+		}
+		turn.seenToolSteps[index] = struct{}{}
+	}
+	as.mu.Unlock()
+	if !seen {
+		as.emit(core.Event{Type: core.EventToolUse, ToolName: name, SessionID: as.CurrentSessionID()})
 	}
 }
 
