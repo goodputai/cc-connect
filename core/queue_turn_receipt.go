@@ -288,6 +288,17 @@ func (c *queueCenter) finishQueueTurnLocked(it *queueItem, body queueTurnReport,
 		next.assign(&queueSource{Instance: it.Instance, Project: it.Project, SessionKey: it.SessionKey})
 	}
 	next.ReadThrough = readThrough
+	if stepLimited && it.appendCount() > readThrough {
+		// Keep the original order and its append journal available for an
+		// explicit reassignment. Do not retry it in the same capped session
+		// or advertise it as delivered to dependent orders.
+		next.Status, next.Result, next.FinishedAt = queueStatusQueued, "", nil
+		next.DispatchedAt = nil
+		next.RetryHeld = true
+		next.LastError = fmt.Sprintf("超步数中止，追加已读 %d/%d，待改派", readThrough, it.appendCount())
+		next.note(c.now(), next.Status, next.LastError)
+		return c.finishWakeLocked(next, queueReasonToolStepLimit, suffix, true)
+	}
 	next.note(c.now(), next.Status, next.Result)
 	force := late || strings.TrimSpace(body.Reason) != ""
 	if receipt == nil || c.disableQueueBrief || it.Kind != queueKindOrder {

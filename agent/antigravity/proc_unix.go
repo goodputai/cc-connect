@@ -6,25 +6,31 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"sync"
 	"syscall"
 )
 
-// prepareCmdForKill puts the spawned child into its own process group so that
-// the entire descendant tree can be terminated with a single signal aimed at
-// the negative PID. Without this, cc-connect can only signal the direct
-// child (e.g. the `claude` CLI), leaving any grandchildren (MCP server
-// processes such as the Telegram bridge) as orphans that may spin at 100%
-// CPU when their parent disappears.
-//
-// Mirrors the pattern used by agent/codex/proc_unix.go.
-func prepareCmdForKill(cmd *exec.Cmd) {
-	if cmd == nil {
-		return
+// Start agy in its own group. Even after Wait reaps the leader, the
+// positive PID still names the group for as long as a descendant survives.
+func startAgyProcess(cmd *exec.Cmd) (stop, cleanup func() error, err error) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var mu sync.Mutex
+	cleaned := false
+	signal := func(sig syscall.Signal, final bool) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if cleaned {
+			return nil
+		}
+		cleaned = final
+		return signalProcessGroup(cmd, sig)
 	}
-	if cmd.SysProcAttr == nil {
-		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	cmd.Cancel = func() error { return signal(syscall.SIGKILL, false) }
+	if err := cmd.Start(); err != nil {
+		return nil, nil, err
 	}
-	cmd.SysProcAttr.Setpgid = true
+	return func() error { return signal(syscall.SIGTERM, false) },
+		func() error { return signal(syscall.SIGKILL, true) }, nil
 }
 
 // signalProcessGroup sends sig to the entire process group rooted at cmd.
@@ -39,10 +45,4 @@ func signalProcessGroup(cmd *exec.Cmd, sig syscall.Signal) error {
 		return err
 	}
 	return nil
-}
-
-// forceKillCmd SIGKILLs the entire process group rooted at cmd. Use this
-// as the last-resort escalation when graceful shutdown has timed out.
-func forceKillCmd(cmd *exec.Cmd) error {
-	return signalProcessGroup(cmd, syscall.SIGKILL)
 }

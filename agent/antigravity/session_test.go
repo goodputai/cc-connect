@@ -150,6 +150,14 @@ func TestAgyHelperProcess(t *testing.T) {
 			fmt.Printf(`{"event":"step_update","step_update":{"conversation_id":%q,"step_index":1,"state":"DONE","step_type":"checkpoint"}}`+"\n", id)
 			fmt.Printf(`{"event":"result","result":{"conversation_id":%q,"status":"SUCCESS","response":"COMPACT-REACHED"}}`+"\n", id)
 			continue
+		case prompt == "NDJSON-9MIB" || prompt == "NDJSON-11MIB":
+			mebibytes := 9
+			if prompt == "NDJSON-11MIB" {
+				mebibytes = 11
+			}
+			fmt.Printf(`{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"%s"}}`+"\n", strings.Repeat("x", mebibytes<<20))
+			fmt.Println(`{"event":"result","result":{"status":"SUCCESS","response":"large record complete"}}`)
+			continue
 		case strings.Contains(prompt, "CRASH-TEST"):
 			os.Exit(9)
 		case strings.Contains(prompt, "STOP-TEST"), strings.Contains(prompt, "TOPIC-HOLD"):
@@ -349,7 +357,7 @@ func TestAntigravitySession_ContextUsageAndCheckpointReset(t *testing.T) {
 	// result.usage carries lifetime cumulative totals (40M+).
 	as.handleReadLoopLine([]byte(`{"event":"step_update","step_update":{"conversation_id":"conv-resumed","step_index":101,"state":"DONE","step_type":"agent_response","text_delta":"ok","usage":{"input_tokens":15000,"output_tokens":300,"cache_read_tokens":190000,"cache_creation_tokens":5000}}}`), &cumulative)
 	cu := as.GetContextUsage()
-	if cu == nil || cu.UsedTokens != 210000 || cu.InputTokens != 15000 || cu.CachedInputTokens != 190000 || cu.CacheCreationInputTokens != 5000 {
+	if cu == nil || cu.UsedTokens != 210300 || cu.InputTokens != 15000 || cu.CachedInputTokens != 190000 || cu.CacheCreationInputTokens != 5000 {
 		t.Fatalf("unexpected ContextUsage before compact: %+v", cu)
 	}
 
@@ -363,7 +371,7 @@ func TestAntigravitySession_ContextUsageAndCheckpointReset(t *testing.T) {
 			break
 		}
 	}
-	if res.InputTokens != 15000 || res.OutputTokens != 300 || res.CacheReadInputTokens != 190000 || res.CacheCreationInputTokens != 5000 {
+	if res.InputTokens != 15000 || res.OutputTokens != 300 || res.CacheReadInputTokens != 190000 || res.CacheCreationInputTokens != 5000 || res.ContextUsage == nil || res.ContextUsage.UsedTokens != 210300 {
 		t.Fatalf("resumed turn leaked cumulative usage: %+v", res)
 	}
 
@@ -374,4 +382,104 @@ func TestAntigravitySession_ContextUsageAndCheckpointReset(t *testing.T) {
 		t.Fatalf("expected nil ContextUsage after checkpoint, got %+v", cu)
 	}
 	as.handleReadLoopLine([]byte(`{"event":"result","result":{"conversation_id":"conv-resumed","status":"SUCCESS","response":"","usage":{"input_tokens":40318256,"output_tokens":2242333,"cache_read_tokens":372801484}}}`), &cumulative)
+}
+
+func TestAntigravityToolUseWithoutStepIndex(t *testing.T) {
+	as := &antigravitySession{ctx: context.Background(), turn: &agyTurn{}, events: make(chan core.Event, 10)}
+	var usage agyUsage
+	for _, step := range []string{
+		`"state":"ACTIVE","step_index":0`, `"state":"DONE","step_index":0`,
+		`"state":"ACTIVE"`, `"state":"ACTIVE"`, `"state":"DONE"`, `"state":"DONE"`,
+		`"state":"DONE"`,
+	} {
+		as.handleReadLoopLine([]byte(`{"event":"step_update","step_update":{"step_type":"run_command","tool_info":{"name":"run_command"},`+step+`}}`), &usage)
+	}
+	if got := len(as.events); got != 4 {
+		t.Fatalf("tool events = %d, want indexed zero, two paired unindexed calls and one standalone finish", got)
+	}
+	for range 4 {
+		if got := <-as.events; got.Type != core.EventToolUse || got.ToolName != "run_command" {
+			t.Fatalf("unexpected tool event: %+v", got)
+		}
+	}
+}
+
+func TestAntigravityV1521ToolAndCompactReplay(t *testing.T) {
+	raw, err := os.ReadFile("testdata/agy-1.5.21-tool-and-compact.stdout.ndjson")
+	if err != nil {
+		t.Fatal(err)
+	}
+	as := &antigravitySession{ctx: context.Background(), turn: &agyTurn{}, events: make(chan core.Event, 16)}
+	var cumulative agyUsage
+	for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
+		if as.turn == nil {
+			as.turn = &agyTurn{}
+		}
+		as.handleReadLoopLine([]byte(line), &cumulative)
+	}
+	var tools int
+	var results []core.Event
+	for len(as.events) > 0 {
+		event := <-as.events
+		switch event.Type {
+		case core.EventToolUse:
+			if event.ToolName != "run_command" {
+				t.Fatalf("tool name = %s", event.ToolName)
+			}
+			tools++
+		case core.EventResult:
+			results = append(results, event)
+		}
+	}
+	if tools != 1 || len(results) != 2 {
+		t.Fatalf("captured tool events=%d results=%d; want 1 and 2", tools, len(results))
+	}
+	first, compact := results[0], results[1]
+	if strings.TrimSpace(first.Content) != "CCQ_AGY_1521_OK" || first.ContextUsage == nil ||
+		first.ContextUsage.UsedTokens != 22596 || first.ContextUsage.CachedInputTokens != 20271 {
+		t.Fatalf("tool turn lost last-call usage or marker: %+v usage=%+v", first, first.ContextUsage)
+	}
+	if compact.SessionID != first.SessionID || !compact.Done || compact.ContextUsage != nil || as.GetContextUsage() != nil {
+		t.Fatalf("checkpoint did not preserve the session and reset occupancy: %+v", compact)
+	}
+}
+
+func TestAntigravityStreamRecordLimit(t *testing.T) {
+	t.Run("below", func(t *testing.T) {
+		s := startFakeAgy(t, "yolo", "")
+		if err := s.Send("NDJSON-9MIB", "", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			event := nextAgyEvent(t, s)
+			if event.Type == core.EventError {
+				t.Fatal(event.Error)
+			}
+			if event.Type == core.EventResult {
+				if event.Content != "large record complete" {
+					t.Fatalf("result = %+v", event)
+				}
+				break
+			}
+		}
+	})
+	t.Run("above", func(t *testing.T) {
+		s := startFakeAgy(t, "yolo", "")
+		if err := s.Send("NDJSON-11MIB", "", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			event := nextAgyEvent(t, s)
+			if event.Type == core.EventResult {
+				t.Fatal("oversize record was accepted")
+			}
+			if event.Type == core.EventError {
+				if !strings.Contains(event.Error.Error(), "token too long") {
+					t.Fatalf("wanted scanner limit error, got %v", event.Error)
+				}
+				break
+			}
+		}
+		assertAgyClosed(t, s)
+	})
 }

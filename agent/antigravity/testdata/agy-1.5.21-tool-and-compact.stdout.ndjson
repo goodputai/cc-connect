@@ -1,0 +1,10 @@
+{"event":"init","conversation_id":"00000000-0000-4000-8000-000000000021"}
+{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input","conversation_id":"00000000-0000-4000-8000-000000000021"}}
+{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":5944,"output_tokens":142,"thinking_tokens":87,"cache_read_tokens":16384,"total_tokens":6086},"conversation_id":"00000000-0000-4000-8000-000000000021"}}
+{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command"},"conversation_id":"00000000-0000-4000-8000-000000000021"}}
+{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command"},"conversation_id":"00000000-0000-4000-8000-000000000021"}}
+{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"CCQ_AGY_1521_OK\n","usage":{"input_tokens":2294,"output_tokens":31,"thinking_tokens":0,"cache_read_tokens":20271,"total_tokens":2325},"conversation_id":"00000000-0000-4000-8000-000000000021"}}
+{"event":"result","result":{"conversation_id":"00000000-0000-4000-8000-000000000021","status":"SUCCESS","usage":{"input_tokens":8238,"output_tokens":173,"thinking_tokens":87,"cache_read_tokens":36655,"total_tokens":8411},"response":"CCQ_AGY_1521_OK\n"}}
+{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"user_input","conversation_id":"00000000-0000-4000-8000-000000000021"}}
+{"event":"step_update","step_update":{"step_index":5,"state":"DONE","step_type":"checkpoint","usage":{"input_tokens":19442,"output_tokens":648,"thinking_tokens":45,"cache_read_tokens":0,"total_tokens":20090},"conversation_id":"00000000-0000-4000-8000-000000000021"}}
+{"event":"result","result":{"conversation_id":"00000000-0000-4000-8000-000000000021","status":"SUCCESS","usage":{"input_tokens":27680,"output_tokens":821,"thinking_tokens":132,"cache_read_tokens":36655,"total_tokens":28501},"response":""}}

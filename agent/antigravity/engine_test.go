@@ -281,3 +281,44 @@ notice:
 	h.reply(t, "OK-2")
 	waitIdle()
 }
+func TestIndependentReview_ManualCompactRearmsIdleReaping(t *testing.T) {
+	for _, interrupted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("interrupted=%t", interrupted), func(t *testing.T) {
+			h := newAgyEngineTest(t, "AGY_TEST_STEP_LIMIT=1", "GORACE=atexit_sleep_ms=0")
+			h.engine.SetMaxToolStepsPerTurn(20)
+			h.engine.SetAgentSessionIdleTimeout(200 * time.Millisecond)
+			const key = "agy-test:group:user"
+			if interrupted {
+				h.message(key, "TOOL-STEPS-25")
+			} else {
+				h.message(key, "TOOL-STEPS-20")
+			}
+			before := h.started(t)
+			if interrupted {
+				h.reply(t, "超步数")
+				assertAgyClosed(t, before)
+			} else {
+				h.reply(t, "ALL-20-TOOLS")
+			}
+			session := h.engine.GetSessions().GetOrCreateActive(key)
+			deadline := time.Now().Add(3 * time.Second)
+			for session.Busy() && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if session.Busy() {
+				t.Fatal("previous turn did not release the session")
+			}
+			h.message(key, "/compact")
+			after := before
+			if interrupted {
+				after = h.started(t)
+			}
+			h.reply(t, "COMPACT-REACHED")
+			select {
+			case <-after.done:
+			case <-time.After(time.Second):
+				t.Fatal("agy process remains running after compact and the idle timeout")
+			}
+		})
+	}
+}

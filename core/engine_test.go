@@ -16101,15 +16101,25 @@ func (s *contextReportingQueuingSession) GetContextUsage() *ContextUsage {
 }
 
 func TestAutoCompress_UsesRealContextUsage(t *testing.T) {
+	testAutoCompressTriggers(t, "hi", 200000, &ContextUsage{InputTokens: 10000, CachedInputTokens: 195000, CacheCreationInputTokens: 5000})
+}
+
+func TestAutoCompress_IgnoresPreviousTurnUsage(t *testing.T) {
+	// The footer still shows low usage from a previous, unrelated turn.
+	testAutoCompressTriggers(t, strings.Repeat("a", 3000), 500, nil)
+}
+
+func testAutoCompressTriggers(t *testing.T, history string, threshold int, reported *ContextUsage) {
+	t.Helper()
 	p := &stubPlatformEngine{n: "test"}
 	base := newQueuingSession("real-ctx-high")
 	sess := &contextReportingQueuingSession{
 		queuingAgentSession: base,
-		usage:               &ContextUsage{InputTokens: 10000, CachedInputTokens: 195000, CacheCreationInputTokens: 5000, ContextWindow: 1048576},
+		usage:               &ContextUsage{UsedTokens: 10, ContextWindow: 1048576},
 	}
 	agent := &stubCompressorAgent{cmd: "/compact"}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
-	e.SetAutoCompressConfig(true, 200000, 0)
+	e.SetAutoCompressConfig(true, threshold, 0)
 
 	key := "test:user-real-ctx"
 	state := &interactiveState{agentSession: sess, platform: p, replyCtx: "ctx"}
@@ -16118,10 +16128,10 @@ func TestAutoCompress_UsesRealContextUsage(t *testing.T) {
 	e.interactiveMu.Unlock()
 
 	session := e.sessions.GetOrCreateActive(key)
-	session.AddHistory("user", "hi") // tiny text history (~1 token)
+	session.AddHistory("user", history)
 
 	go e.processInteractiveEvents(state, session, e.sessions, key, "msg1", time.Now(), func() {}, nil, nil)
-	base.events <- Event{Type: EventResult, Content: "ok", Done: true}
+	base.events <- Event{Type: EventResult, Content: "ok", Done: true, ContextUsage: reported}
 
 	deadline := time.After(2 * time.Second)
 	for {
@@ -16133,7 +16143,7 @@ func TestAutoCompress_UsesRealContextUsage(t *testing.T) {
 		}
 		select {
 		case <-deadline:
-			t.Fatal("timed out waiting for auto-compress triggered by real context usage")
+			t.Fatal("timed out waiting for auto-compress")
 		default:
 			time.Sleep(10 * time.Millisecond)
 		}
@@ -16151,11 +16161,11 @@ func TestAutoCompress_DoesNotRetriggerWhenRealContextBelowThreshold(t *testing.T
 	base := newQueuingSession("real-ctx-low")
 	sess := &contextReportingQueuingSession{
 		queuingAgentSession: base,
-		usage:               &ContextUsage{UsedTokens: 32000, ContextWindow: 1048576},
+		usage:               &ContextUsage{UsedTokens: 32, ContextWindow: 1048576},
 	}
 	agent := &stubCompressorAgent{cmd: "/compact"}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
-	e.SetAutoCompressConfig(true, 200000, 0)
+	e.SetAutoCompressConfig(true, 500, 0)
 
 	key := "test:user-post-compact"
 	state := &interactiveState{agentSession: sess, platform: p, replyCtx: "ctx"}
@@ -16163,17 +16173,17 @@ func TestAutoCompress_DoesNotRetriggerWhenRealContextBelowThreshold(t *testing.T
 	e.interactiveStates[key] = state
 	e.interactiveMu.Unlock()
 
-	// Seed huge text history (> 200k est tokens) to ensure real post-compact
-	// ContextUsage (32k) takes precedence and avoids re-compact loops.
+	// The retained text history estimates 750 tokens, above the threshold.
+	// The current result's post-compact snapshot takes precedence.
 	session := e.sessions.GetOrCreateActive(key)
-	session.AddHistory("user", strings.Repeat("a", 900000))
+	session.AddHistory("user", strings.Repeat("a", 3000))
 
 	done := make(chan struct{})
 	go func() {
 		e.processInteractiveEvents(state, session, e.sessions, key, "msg2", time.Now(), func() {}, nil, nil)
 		close(done)
 	}()
-	base.events <- Event{Type: EventResult, Content: "ok", Done: true}
+	base.events <- Event{Type: EventResult, Content: "ok", Done: true, ContextUsage: sess.usage}
 
 	select {
 	case <-done:
@@ -16185,6 +16195,6 @@ func TestAutoCompress_DoesNotRetriggerWhenRealContextBelowThreshold(t *testing.T
 	n := len(base.sendCalls)
 	base.sendMu.Unlock()
 	if n != 0 {
-		t.Fatalf("expected no auto-compress when real context is 32k, got %d calls", n)
+		t.Fatalf("expected no auto-compress when real context is 32 tokens, got %d calls", n)
 	}
 }

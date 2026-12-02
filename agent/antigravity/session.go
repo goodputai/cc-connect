@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -35,6 +34,7 @@ type antigravitySession struct {
 	ctx              context.Context
 	cancel           context.CancelFunc
 	cancelCommand    context.CancelFunc
+	stopProcess      func() error
 	alive            atomic.Bool
 	permissionBridge *agyPermissionBridge
 
@@ -46,14 +46,16 @@ type antigravitySession struct {
 const agyDefaultContextWindow = 1048576
 
 type agyTurn struct {
-	files         []string
-	timer         *time.Timer
-	timeout       bool
-	firstText     bool
-	stepUsage     agyUsage
-	hasStepUsage  bool
-	seenStepUsage map[int]struct{}
-	seenToolSteps map[int]struct{}
+	files           []string
+	timer           *time.Timer
+	timeout         bool
+	firstText       bool
+	stepUsage       agyUsage
+	contextUsage    *core.ContextUsage
+	hasStepUsage    bool
+	seenStepUsage   map[int]struct{}
+	seenToolSteps   map[int]struct{}
+	unindexedActive map[string]int
 }
 
 type agyUsage struct {
@@ -68,7 +70,7 @@ type agyEvent struct {
 	ConversationID string `json:"conversation_id"`
 	StepUpdate     *struct {
 		ConversationID string    `json:"conversation_id"`
-		StepIndex      int       `json:"step_index"`
+		StepIndex      *int      `json:"step_index"`
 		State          string    `json:"state"`
 		Type           string    `json:"step_type"`
 		TextDelta      string    `json:"text_delta"`
@@ -126,8 +128,6 @@ func newAntigravitySession(ctx context.Context, cliBin string, extraArgs []strin
 	commandCtx, cancelCommand := context.WithCancel(sessionCtx)
 	as.cancelCommand = cancelCommand
 	cmd := exec.CommandContext(commandCtx, cliBin, args...)
-	prepareCmdForKill(cmd)
-	cmd.Cancel = func() error { return forceKillCmd(cmd) }
 	cmd.WaitDelay = time.Second
 	cmd.Dir = workDir
 	cmd.Env = core.MergeEnv(os.Environ(), extraEnv)
@@ -149,7 +149,7 @@ func newAntigravitySession(ctx context.Context, cliBin string, extraArgs []strin
 	cmd.Stderr = &stderr
 
 	slog.Debug("antigravitySession: launching", "resume", resumeID != "", "args", core.RedactArgs(args))
-	err = cmd.Start()
+	stopProcess, cleanupProcess, err := startAgyProcess(cmd)
 	_ = stdoutWriter.Close()
 	if err != nil {
 		_ = stdin.Close()
@@ -158,10 +158,11 @@ func newAntigravitySession(ctx context.Context, cliBin string, extraArgs []strin
 	}
 
 	as.cmd = cmd
+	as.stopProcess = stopProcess
 	as.stdin = stdin
 	as.alive.Store(true)
 	started = true
-	go as.readLoop(stdout, &stderr)
+	go as.readLoop(stdout, &stderr, cleanupProcess)
 	return as, nil
 }
 
@@ -312,11 +313,15 @@ func (turn *agyTurn) cleanup() {
 	}
 }
 
-func (as *antigravitySession) readLoop(stdout *os.File, stderr *agyStderr) {
+func (as *antigravitySession) readLoop(stdout *os.File, stderr *agyStderr, cleanupProcess func() error) {
 	waitErrCh := make(chan error, 1)
 	drained := make(chan struct{})
 	go func() {
-		waitErrCh <- as.cmd.Wait()
+		err := as.cmd.Wait()
+		if cleanupErr := cleanupProcess(); cleanupErr != nil {
+			slog.Warn("antigravitySession: clean up process tree", "error", cleanupErr)
+		}
+		waitErrCh <- err
 		// A tool descendant may inherit stdout. Give the scanner time to
 		// consume buffered records, then unblock it if the pipe is still open.
 		select {
@@ -383,6 +388,9 @@ func (as *antigravitySession) handleReadLoopLine(line []byte, usage *agyUsage) {
 		if step.Type == "checkpoint" && (step.State == "" || step.State == "DONE") {
 			as.mu.Lock()
 			as.lastUsage = nil
+			if turn := as.turn; turn != nil {
+				turn.contextUsage = nil
+			}
 			as.mu.Unlock()
 		} else if step.Usage != nil && (step.Usage.Input > 0 || step.Usage.CacheRead > 0 || step.Usage.CacheCreation > 0 || step.Usage.Output > 0) {
 			as.mu.Lock()
@@ -390,17 +398,16 @@ func (as *antigravitySession) handleReadLoopLine(line []byte, usage *agyUsage) {
 				if turn.seenStepUsage == nil {
 					turn.seenStepUsage = make(map[int]struct{})
 				}
-				if _, dup := turn.seenStepUsage[step.StepIndex]; !dup {
-					turn.seenStepUsage[step.StepIndex] = struct{}{}
+				if step.StepIndex == nil || !seenAgyStep(turn.seenStepUsage, *step.StepIndex) {
 					turn.stepUsage.Input += step.Usage.Input
 					turn.stepUsage.Output += step.Usage.Output
 					turn.stepUsage.CacheRead += step.Usage.CacheRead
 					turn.stepUsage.CacheCreation += step.Usage.CacheCreation
 					turn.hasStepUsage = true
 				}
-				if used := step.Usage.Input + step.Usage.CacheRead + step.Usage.CacheCreation; used > 0 {
-					as.lastUsage = &core.ContextUsage{
-						UsedTokens:               used,
+				if used := step.Usage.Input + step.Usage.CacheRead + step.Usage.CacheCreation; step.Type == "agent_response" && used > 0 {
+					turn.contextUsage = &core.ContextUsage{
+						UsedTokens:               used + step.Usage.Output,
 						TotalTokens:              used + step.Usage.Output,
 						InputTokens:              step.Usage.Input,
 						CachedInputTokens:        step.Usage.CacheRead,
@@ -408,6 +415,7 @@ func (as *antigravitySession) handleReadLoopLine(line []byte, usage *agyUsage) {
 						OutputTokens:             step.Usage.Output,
 						ContextWindow:            agyDefaultContextWindow,
 					}
+					as.lastUsage = turn.contextUsage
 				}
 			}
 			as.mu.Unlock()
@@ -420,7 +428,7 @@ func (as *antigravitySession) handleReadLoopLine(line []byte, usage *agyUsage) {
 			if toolName == "" {
 				toolName = step.Type
 			}
-			as.emitToolStep(step.StepIndex, toolName)
+			as.emitToolStep(step.StepIndex, step.State, toolName)
 		}
 		if step.Type == "agent_response" && step.TextDelta != "" {
 			as.mu.Lock()
@@ -458,6 +466,7 @@ func (as *antigravitySession) handleReadLoopLine(line []byte, usage *agyUsage) {
 		}
 		event := core.Event{
 			Type: core.EventResult, Content: result.Response, Done: true, SessionID: as.CurrentSessionID(),
+			ContextUsage:             turn.contextUsage,
 			InputTokens:              inTok,
 			OutputTokens:             outTok,
 			CacheReadInputTokens:     cacheTok,
@@ -481,20 +490,41 @@ func (as *antigravitySession) handleReadLoopLine(line []byte, usage *agyUsage) {
 	}
 }
 
-// agy emits ACTIVE and DONE updates for the same tool step.
-func (as *antigravitySession) emitToolStep(index int, name string) {
+func seenAgyStep(steps map[int]struct{}, index int) bool {
+	if _, seen := steps[index]; seen {
+		return true
+	}
+	steps[index] = struct{}{}
+	return false
+}
+
+// agy emits ACTIVE and DONE updates for the same tool step. An omitted
+// index is not index zero. Pair unindexed starts and finishes by tool name,
+// counting a standalone finish when the CLI did not report a start.
+func (as *antigravitySession) emitToolStep(index *int, state, name string) {
 	as.mu.Lock()
 	turn := as.turn
 	if turn == nil {
 		as.mu.Unlock()
 		return
 	}
-	_, seen := turn.seenToolSteps[index]
-	if !seen {
+	var seen bool
+	switch {
+	case index != nil:
 		if turn.seenToolSteps == nil {
 			turn.seenToolSteps = make(map[int]struct{})
 		}
-		turn.seenToolSteps[index] = struct{}{}
+		seen = seenAgyStep(turn.seenToolSteps, *index)
+	case state == "ACTIVE":
+		if turn.unindexedActive == nil {
+			turn.unindexedActive = make(map[string]int)
+		}
+		turn.unindexedActive[name]++
+	case state == "DONE" || state == "FAILED" || state == "CANCELLED" || state == "ERROR":
+		if turn.unindexedActive[name] > 0 {
+			turn.unindexedActive[name]--
+			seen = true
+		}
 	}
 	as.mu.Unlock()
 	if !seen {
@@ -584,8 +614,8 @@ func (as *antigravitySession) Close() error {
 			case <-time.After(2 * time.Second):
 			}
 		}
-		if err := signalProcessGroup(as.cmd, syscall.SIGTERM); err != nil {
-			slog.Warn("antigravitySession: signal SIGTERM", "error", err)
+		if err := as.stopProcess(); err != nil {
+			slog.Warn("antigravitySession: stop process tree", "error", err)
 		}
 		select {
 		case <-as.done:
