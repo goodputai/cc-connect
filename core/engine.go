@@ -3002,81 +3002,41 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		}
 	}
 
-	// Multi-workspace resolution
-	var wsAgent Agent
-	var wsSessions *SessionManager
-	var resolvedWorkspace string
-	if e.multiWorkspace {
-		e.migrateLegacyWorkspaceBindings(msg)
-	}
-	if forcedWorkDir := e.sendWorkDirForSession(msg.SessionKey); forcedWorkDir != "" {
-		e.bindSendWorkDir(msg.SessionKey, forcedWorkDir)
-		var err error
-		wsAgent, wsSessions, err = e.getOrCreateWorkspaceAgent(forcedWorkDir)
-		if err != nil {
-			slog.Error("failed to create send work_dir agent", "work_dir", forcedWorkDir, "err", err)
+	route, channelName, err := e.resolveForegroundRoute(p, msg)
+	if err != nil {
+		if route.workspaceDir != "" {
+			slog.Error("failed to create workspace agent", "workspace", route.workspaceDir, "err", err)
 			e.reply(p, msg.ReplyCtx, fmt.Sprintf("Failed to initialize workspace: %v", err))
-			return
-		}
-		resolvedWorkspace = forcedWorkDir
-	} else if e.multiWorkspace {
-		channelID := effectiveChannelID(msg)
-		channelKey := effectiveWorkspaceChannelKey(msg)
-		workspace, channelName, err := e.resolveWorkspace(p, channelID)
-		if err != nil {
+		} else {
 			slog.Error("workspace resolution failed", "err", err)
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
-			return
 		}
-		if workspace == "" {
-			// No workspace — handle init flow (unless it's a /workspace command)
-			if !strings.HasPrefix(content, "/workspace") && !strings.HasPrefix(content, "/ws ") {
-				if e.handleWorkspaceInitFlow(p, msg, channelName) {
-					return
-				}
-			} else {
-				// Workspace command bypassed the init flow; clean up any stale flow
-				// so it doesn't interfere if the channel becomes unbound again later.
-				e.initFlowsMu.Lock()
-				delete(e.initFlows, channelKey)
-				e.initFlowsMu.Unlock()
-			}
-			// If init flow didn't consume, only workspace commands work
-			if !strings.HasPrefix(content, "/") {
+		return
+	}
+	if e.multiWorkspace && route.workspaceDir == "" {
+		// No workspace — handle init flow (unless it's a /workspace command).
+		if !strings.HasPrefix(content, "/workspace") && !strings.HasPrefix(content, "/ws ") {
+			if e.handleWorkspaceInitFlow(p, msg, channelName) {
 				return
 			}
 		} else {
-			// Touch for idle tracking
-			if ws := e.workspacePool.Get(workspace); ws != nil {
-				ws.Touch()
-			}
-
-			var effectiveWorkspace string
-			wsAgent, wsSessions, _, effectiveWorkspace, err = e.workspaceContext(workspace, msg.SessionKey)
-			if err != nil {
-				slog.Error("failed to create workspace agent", "workspace", workspace, "err", err)
-				e.reply(p, msg.ReplyCtx, fmt.Sprintf("Failed to initialize workspace: %v", err))
-				return
-			}
-			resolvedWorkspace = effectiveWorkspace
+			// A workspace command bypasses the init flow. Remove stale state.
+			e.initFlowsMu.Lock()
+			delete(e.initFlows, effectiveWorkspaceChannelKey(msg))
+			e.initFlowsMu.Unlock()
 		}
-	}
-
-	// Select session manager and agent based on workspace mode
-	sessions := e.sessions
-	agent := e.agent
-	interactiveKey := msg.SessionKey
-	if resolvedWorkspace != "" && wsSessions != nil {
-		sessions = wsSessions
-		agent = wsAgent
-		interactiveKey = resolvedWorkspace + ":" + msg.SessionKey
-	}
-
-	if len(msg.Images) == 0 && strings.HasPrefix(content, "/") {
-		if e.handleCommand(p, msg, content) {
+		if !strings.HasPrefix(content, "/") {
 			return
 		}
-		// Unrecognized slash command — fall through to agent as normal message
+	}
+
+	sessions, agent := route.sessions, route.agent
+	interactiveKey, resolvedWorkspace := route.interactiveKey, route.workspaceDir
+	if len(msg.Images) == 0 && strings.HasPrefix(content, "/") {
+		if e.handleCommand(p, msg, content, route) {
+			return
+		}
+		// Unrecognized slash command — fall through to agent as normal message.
 	}
 
 	// Permission responses bypass the session lock.
@@ -4271,6 +4231,50 @@ func (e *Engine) resolveChannelWorkDir(workspace, interactiveKey string) string 
 	e.projectState.ClearWorkspaceDirOverride(interactiveKey)
 	e.projectState.Save()
 	return workspace
+}
+
+type foregroundRoute struct {
+	agent          Agent
+	sessions       *SessionManager
+	interactiveKey string
+	workspaceDir   string
+}
+
+// resolveForegroundRoute selects the backend and state identity used by a
+// user message. Channel overrides are stored under the binding key, while
+// the foreground state is keyed by the effective working directory.
+func (e *Engine) resolveForegroundRoute(p Platform, msg *Message) (foregroundRoute, string, error) {
+	route := foregroundRoute{agent: e.agent, sessions: e.sessions, interactiveKey: msg.SessionKey}
+	if e.multiWorkspace {
+		e.migrateLegacyWorkspaceBindings(msg)
+	}
+
+	var channelName string
+	if forcedWorkDir := e.sendWorkDirForSession(msg.SessionKey); forcedWorkDir != "" {
+		e.bindSendWorkDir(msg.SessionKey, forcedWorkDir)
+		route.workspaceDir = forcedWorkDir
+	} else if e.multiWorkspace {
+		workspace, name, err := e.resolveWorkspace(p, effectiveChannelID(msg))
+		channelName = name
+		if err != nil || workspace == "" {
+			return route, channelName, err
+		}
+		if ws := e.workspacePool.Get(workspace); ws != nil {
+			ws.Touch()
+		}
+		route.workspaceDir = e.resolveChannelWorkDir(workspace, workspace+":"+msg.SessionKey)
+	}
+	if route.workspaceDir == "" {
+		return route, channelName, nil
+	}
+
+	agent, sessions, err := e.getOrCreateWorkspaceAgent(route.workspaceDir)
+	if err != nil {
+		return route, channelName, err
+	}
+	route.agent, route.sessions = agent, sessions
+	route.interactiveKey = route.workspaceDir + ":" + msg.SessionKey
+	return route, channelName, nil
 }
 
 func (e *Engine) workspaceContext(workspace, sessionKey string) (Agent, *SessionManager, string, string, error) {
@@ -7386,7 +7390,7 @@ func splitCommandArgs(s string) []string {
 	return tokens
 }
 
-func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
+func (e *Engine) handleCommand(p Platform, msg *Message, raw string, routes ...foregroundRoute) bool {
 	parts := splitCommandArgs(raw)
 	cmd := strings.ToLower(strings.TrimPrefix(parts[0], "/"))
 	args := parts[1:]
@@ -7473,7 +7477,7 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 			return false
 		}
 	case "compress":
-		e.cmdCompress(p, msg)
+		e.cmdCompress(p, msg, routes...)
 	case "stop":
 		e.cmdStop(p, msg)
 	case "cancel":
@@ -11261,12 +11265,19 @@ normalCleanup:
 	return true
 }
 
-func (e *Engine) cmdCompress(p Platform, msg *Message) {
-	agent, sessions, iKey, workspaceDir, err := e.commandContextWithWorkspace(p, msg)
-	if err != nil {
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
-		return
+func (e *Engine) cmdCompress(p Platform, msg *Message, routes ...foregroundRoute) {
+	var route foregroundRoute
+	if len(routes) != 0 {
+		route = routes[0]
+	} else {
+		var err error
+		route, _, err = e.resolveForegroundRoute(p, msg)
+		if err != nil {
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
+			return
+		}
 	}
+	agent, sessions, iKey, workspaceDir := route.agent, route.sessions, route.interactiveKey, route.workspaceDir
 
 	compressor, ok := agent.(ContextCompressor)
 	if !ok || compressor.CompressCommand() == "" {
