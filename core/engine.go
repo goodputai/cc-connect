@@ -5240,6 +5240,38 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
 	state.mu.Unlock()
 
+	// A queued turn or a recovered attempt starts with fresh display state.
+	// The caller owns the logical turn and its tool-step budget.
+	resetPresentation := func(platform Platform, target any) {
+		textParts = nil
+		segmentStart = 0
+		silentHold = false
+		cardMessageID = nil
+		toolSteps = nil
+		partialText = ""
+		lastRichCardUpdate = time.Time{}
+		lastRichCardLen = 0
+		cardToolCalls = nil
+		cardThinkingText = ""
+		cardAnswerText.Reset()
+		turnSendsFailed.Store(false)
+		unconfirmedPreviewSegment = false
+
+		render := func(content string) string {
+			return e.renderOutgoingContentForWorkspace(platform, content, workspaceDir)
+		}
+		sp = newStreamPreview(e.streamPreview, platform, target, e.ctx, render)
+		cp = newCompactProgressWriter(e.ctx, platform, target, e.agent.Name(), e.i18n.CurrentLang(), render)
+		streamCard = nil
+		if scp, ok := platform.(StreamingCardPlatform); ok {
+			if sc, err := scp.CreateStreamingCard(e.ctx, target); err != nil {
+				slog.Warn("streaming card creation failed", "error", err)
+			} else {
+				streamCard = sc
+			}
+		}
+	}
+
 	// Send instant confirmation reply if enabled and no streaming card is active.
 	// Streaming cards provide their own "processing" indicator, so instant reply
 	// is only needed when the platform doesn't support cards or card creation failed.
@@ -6533,6 +6565,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.mu.Lock()
 				as := state.agentSession // capture under lock to avoid race with cleanup
 				state.mu.Unlock()
+				turnBackend = as
+				events = nil
+				if as != nil {
+					events = as.Events()
+				}
 
 				turnStart = time.Now()
 				state.mu.Lock()
@@ -6562,8 +6599,6 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 				// Reset per-turn state for the next turn
 				msgID = queued.messageID
-				textParts = nil
-				segmentStart = 0
 				toolCount = 0
 				toolLimit = int(e.maxToolStepsPerTurn.Load())
 				inQueuedTurn = true
@@ -6577,37 +6612,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// it for the reply quote. Without this reassignment, msg2's
 				// reply would quote msg1's bubble.
 				replyCtx = queued.replyCtx
-				// Rich-mode per-turn state must reset too — otherwise EventText for
-				// the queued message would StreamRichCardText against the previous
-				// turn's cardID, overwriting that card's body with the new turn's
-				// content. Same risk for partialText/toolSteps leaking across turns.
-				cardMessageID = nil
-				toolSteps = nil
-				partialText = ""
-				lastRichCardUpdate = time.Time{}
-				lastRichCardLen = 0
-				queuedRenderer := func(content string) string {
-					return e.renderOutgoingContentForWorkspace(queued.platform, content, workspaceDir)
-				}
-				sp = newStreamPreview(e.streamPreview, queued.platform, queued.replyCtx, e.ctx, queuedRenderer)
-				cp = newCompactProgressWriter(e.ctx, queued.platform, queued.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), queuedRenderer)
-
-				// Reset streaming card state for the next turn
-				streamCard = nil
-				cardToolCalls = nil
-				cardThinkingText = ""
-				cardAnswerText.Reset()
-				turnSendsFailed.Store(false)
-				unconfirmedPreviewSegment = false
-
-				// Try to create a new streaming card for the queued turn
-				if scp, ok := queued.platform.(StreamingCardPlatform); ok {
-					if sc, err := scp.CreateStreamingCard(e.ctx, queued.replyCtx); err != nil {
-						slog.Warn("streaming card creation failed for queued turn", "error", err)
-					} else {
-						streamCard = sc
-					}
-				}
+				resetPresentation(queued.platform, queued.replyCtx)
 
 				// Send instant reply for queued turn if no streaming card is active.
 				if e.instantReply.Enabled && streamCard == nil {
@@ -6665,10 +6670,27 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if fresh, err := e.restartRejectedAgentHistory(state, session, sessions, sessionKey); err == nil {
 					slog.Warn("agent history rejected; continuing in a fresh backend conversation",
 						"session_key", sessionKey, "session", session.ID, "error", event.Error)
-					e.send(p, replyCtx, e.i18n.T(MsgAgentHistoryRecovered))
 					prompt := input.handoff(session.GetHistory(historyRecoveryEntries+1), strings.Join(textParts, ""))
+					notice := e.i18n.T(MsgAgentHistoryRecovered)
+					cp.Finalize(ProgressCardStateFailed)
+					sp.discard()
+					if hasRichCard && cardMessageID != nil {
+						if updater, ok := p.(MessageUpdater); ok {
+							card := buildResolvedRichCard(CardStatusError, "", toolSteps, partialText, false,
+								e.composeRichStatusFooter(false, turnStart, replyAgent, turnBackend, workspaceDir))
+							if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
+								slog.Debug("rich card: failed to finalize rejected attempt", "error", err)
+							}
+						}
+					}
+					if streamCard == nil || streamCard.Failed() || streamCard.Finalize(e.ctx, notice) != nil {
+						e.send(p, replyCtx, notice)
+					}
+					resetPresentation(p, replyCtx)
+
 					retrySend := make(chan error, 1)
 					pendingSend = retrySend
+					turnBackend = fresh
 					events = fresh.Events()
 					go func() {
 						retrySend <- sendForegroundMessage(state, fresh, prompt, msgID, input.images, input.files)

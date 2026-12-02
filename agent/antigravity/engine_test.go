@@ -350,7 +350,7 @@ func TestAntigravityEngine_SignatureHistoryRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, expected := range []string{"Previous request with useful state", "OK-1", "GSIG-RECOVER current request", "Check the current state before repeating"} {
+	for _, expected := range []string{"Previous request with useful state", "OK-1", "GSIG-RECOVER current request", "Check the current state before repeating", "Partial assistant output before the failure", "Prior attempt emitted text"} {
 		if !strings.Contains(string(handoff), expected) {
 			t.Errorf("handoff missing %q", expected)
 		}

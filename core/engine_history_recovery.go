@@ -35,7 +35,7 @@ func recoveryTail(text string) string {
 		return text
 	}
 	offset := len(text) - historyRecoveryEntryBytes
-	for !utf8.RuneStart(text[offset]) {
+	for offset < len(text) && !utf8.RuneStart(text[offset]) {
 		offset++
 	}
 	return "… " + text[offset:]
