@@ -47,10 +47,11 @@ func TestR2ManualCompactInterleavesWithIdleReap(t *testing.T) {
 			const token = 42
 			idleCtx, idleCancel := context.WithCancel(context.Background())
 			defer idleCancel()
-			state := &interactiveState{agentSession: backend, platform: p, replyCtx: "ctx",
+			session := e.sessions.GetOrCreateActive(key)
+			session.SetAgentSessionID(backend.CurrentSessionID(), e.agent.Name())
+			state := &interactiveState{agentSession: backend, platform: p, replyCtx: "ctx", logicalSessionID: session.ID,
 				agentSessionIdleCancel: idleCancel, agentSessionIdleToken: token}
 			e.interactiveStates[key] = state
-			session := e.sessions.GetOrCreateActive(key)
 			msg := &Message{SessionKey: key, Content: "/compact", ReplyCtx: "ctx"}
 			reap := func() { e.cleanupInteractiveStateForIdleToken(key, state, token, time.Second) }
 			if reapFirst {

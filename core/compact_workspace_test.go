@@ -13,6 +13,7 @@ type workspaceCompactAgent struct {
 	stubCompressorAgent
 	dir              string
 	initial, resumed *queuingAgentSession
+	fresh            []*queuingAgentSession
 	starts           chan string
 }
 
@@ -21,13 +22,19 @@ func (a *workspaceCompactAgent) SetWorkDir(dir string) { a.dir = dir }
 
 func (a *workspaceCompactAgent) StartSession(_ context.Context, id string) (AgentSession, error) {
 	a.starts <- id
-	if id == "" {
-		return a.initial, nil
+	if id == "" && len(a.fresh) != 0 {
+		backend := a.fresh[0]
+		a.fresh = a.fresh[1:]
+		return backend, nil
 	}
 	if id == a.initial.CurrentSessionID() {
 		return a.resumed, nil
 	}
 	return nil, fmt.Errorf("unexpected resume ID %q", id)
+}
+
+func (a *workspaceCompactAgent) ListSessions(_ context.Context) ([]AgentSessionInfo, error) {
+	return []AgentSessionInfo{{ID: a.initial.CurrentSessionID(), Summary: "first workspace conversation"}}, nil
 }
 
 func installCompactWorkspace(e *Engine, dir string) (*workspaceCompactAgent, *SessionManager) {
@@ -41,6 +48,7 @@ func installCompactWorkspace(e *Engine, dir string) (*workspaceCompactAgent, *Se
 		starts: make(chan string, 2),
 	}
 	sessions := NewSessionManager(filepath.Join(dir, "sessions.json"))
+	a.fresh = []*queuingAgentSession{a.initial}
 	w.agent, w.sessions = a, sessions
 	return a, sessions
 }
@@ -223,4 +231,129 @@ func TestR4CompactDoesNotReuseReboundChannelState(t *testing.T) {
 	if sent != 1 {
 		t.Fatalf("old workspace got %d calls after rebinding, want 1", sent)
 	}
+}
+
+func TestR5CompactAfterChannelCDAndNew(t *testing.T) {
+	e, p, agent, sessions, key, stateKey, send := newCompactChannel(t)
+	send("first workspace turn")
+	first := finishCompactWorkspaceTurn(t, agent, agent.initial, sessions, key, "first workspace turn")
+
+	send("/new fresh")
+	fresh := sessions.GetOrCreateActive(key)
+	if fresh == first || fresh.GetAgentSessionID() != "" {
+		t.Fatalf("/new did not select an unbound logical session: id=%q agent=%q", fresh.ID, fresh.GetAgentSessionID())
+	}
+
+	assertCompactRejectsStaleBackend(t, e, p, stateKey, agent.initial, first, fresh, send)
+}
+
+func TestR5CompactAfterChannelCDAndSwitch(t *testing.T) {
+	e, p, agent, sessions, key, stateKey, send := newCompactChannel(t)
+	secondBackend := newQueuingSession("agent-second")
+	agent.fresh = append(agent.fresh, secondBackend)
+
+	send("first workspace turn")
+	first := finishCompactWorkspaceTurn(t, agent, agent.initial, sessions, key, "first workspace turn")
+	firstAgentID := first.GetAgentSessionID()
+
+	send("/new fresh")
+	send("second workspace turn")
+	second := finishCompactWorkspaceTurn(t, agent, secondBackend, sessions, key, "second workspace turn")
+	if second == first {
+		t.Fatal("the second turn reused the first logical session")
+	}
+
+	send("/switch " + firstAgentID)
+	switched := sessions.GetOrCreateActive(key)
+	if switched == second || switched.GetAgentSessionID() != firstAgentID {
+		t.Fatalf("/switch did not select the first agent conversation: logical=%q agent=%q", switched.ID, switched.GetAgentSessionID())
+	}
+
+	assertCompactRejectsStaleBackend(t, e, p, stateKey, secondBackend, second, switched, send)
+}
+
+func newCompactChannel(t *testing.T) (*Engine, *stubPlatformEngine, *workspaceCompactAgent, *SessionManager, string, string, func(string)) {
+	t.Helper()
+	const key = "test:workspace-channel:user"
+	dir := t.TempDir()
+	bound, effective := normalizeWorkspacePath(t.TempDir()), normalizeWorkspacePath(t.TempDir())
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubCompressorAgent{cmd: "/compact"}, []Platform{p}, filepath.Join(dir, "root.json"), LangEnglish)
+	t.Cleanup(e.cancel)
+	e.SetAdminFrom("workspace-admin")
+	e.SetMultiWorkspace(dir, filepath.Join(dir, "bindings.json"))
+	e.SetProjectStateStore(NewProjectStateStore(filepath.Join(dir, "state.json")))
+	e.SetAgentSessionIdleTimeout(time.Minute)
+	channel := workspaceChannelKey("test", "workspace-channel")
+	e.workspaceBindings.Bind("project:test", channel, "workspace-channel", bound)
+	installCompactWorkspace(e, bound)
+	agent, sessions := installCompactWorkspace(e, effective)
+	stateKey := effective + ":" + key
+	t.Cleanup(func() { e.cleanupInteractiveState(stateKey) })
+	send := func(content string) {
+		e.ReceiveMessage(p, &Message{Platform: "test", ChannelKey: "workspace-channel", SessionKey: key,
+			UserID: "workspace-admin", Content: content, ReplyCtx: "ctx"})
+	}
+	send("/cd " + effective)
+	if got := e.projectState.WorkspaceDirOverride(bound + ":" + key); got != effective {
+		t.Fatalf("channel /cd stored %q, want %q. Replies: %v", got, effective, p.getSent())
+	}
+	return e, p, agent, sessions, key, stateKey, send
+}
+
+func finishCompactWorkspaceTurn(t *testing.T, agent *workspaceCompactAgent, backend *queuingAgentSession, sessions *SessionManager, key, prompt string) *Session {
+	t.Helper()
+	readCompactStart(t, agent, "")
+	waitCompactSend(t, backend, 1, prompt)
+	backend.events <- Event{Type: EventResult, Done: true, Content: "ready"}
+	session := sessions.GetOrCreateActive(key)
+	tfWait(t, func() bool { return !session.Busy() })
+	if got, want := session.GetAgentSessionID(), backend.CurrentSessionID(); got != want {
+		t.Fatalf("saved agent session = %q, want %q", got, want)
+	}
+	return session
+}
+
+func assertCompactRejectsStaleBackend(t *testing.T, e *Engine, p *stubPlatformEngine, stateKey string, backend *queuingAgentSession, old, active *Session, send func(string)) {
+	t.Helper()
+	e.interactiveMu.Lock()
+	state := e.interactiveStates[stateKey]
+	e.interactiveMu.Unlock()
+	if state == nil {
+		t.Fatal("the stale backend's workspace state was removed before /compact")
+	}
+	state.mu.Lock()
+	token, owner, live := state.agentSessionIdleToken, state.logicalSessionID, state.agentSession
+	state.mu.Unlock()
+	if token == 0 || owner != old.ID || live != backend {
+		t.Fatalf("expected the old conversation's idle backend: owner=%q token=%d backend=%t", owner, token, live == backend)
+	}
+
+	replies := len(p.getSent())
+	send("/compact")
+	if !strings.Contains(strings.Join(p.getSent()[replies:], "\n"), e.i18n.T(MsgCompressNoSession)) {
+		// The pre-fix command starts an asynchronous send while holding the
+		// new reservation. Let it finish before reporting the reproducer.
+		waitCompactSend(t, backend, 2, "/compact")
+		oldBusy, activeBusy := old.Busy(), active.Busy()
+		backend.events <- Event{Type: EventResult, Done: true}
+		tfWait(t, func() bool { return !active.Busy() })
+		t.Fatalf("stale backend received /compact: old logical lock=%t, active logical lock=%t", oldBusy, activeBusy)
+	}
+	backend.sendMu.Lock()
+	sends := len(backend.sendCalls)
+	backend.sendMu.Unlock()
+	if sends != 1 || old.Busy() || active.Busy() {
+		t.Fatalf("rejected /compact changed sends or locks: sends=%d old=%t active=%t", sends, old.Busy(), active.Busy())
+	}
+	state.mu.Lock()
+	stillIdle := state.agentSession == backend && state.agentSessionIdleToken == token && state.agentSessionIdleCancel != nil
+	state.mu.Unlock()
+	if !stillIdle {
+		t.Fatal("rejected /compact changed the old backend's idle reservation")
+	}
+
+	// Fire the original callback without waiting out the full idle timeout.
+	e.cleanupInteractiveStateForIdleToken(stateKey, state, token, time.Minute)
+	waitCompactClosed(t, backend)
 }

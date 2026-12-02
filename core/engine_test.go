@@ -9978,10 +9978,13 @@ func TestCmdCompress_Success_SendsCompressDone(t *testing.T) {
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 
 	key := "test:user1"
+	session := e.sessions.GetOrCreateActive(key)
+	session.SetAgentSessionID(sess.CurrentSessionID(), agent.Name())
 	state := &interactiveState{
-		agentSession: sess,
-		platform:     p,
-		replyCtx:     "ctx",
+		logicalSessionID: session.ID,
+		agentSession:     sess,
+		platform:         p,
+		replyCtx:         "ctx",
 	}
 	e.interactiveMu.Lock()
 	e.interactiveStates[key] = state
@@ -10036,10 +10039,13 @@ func TestCmdCompress_WithText_SendsResult(t *testing.T) {
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 
 	key := "test:user1"
+	session := e.sessions.GetOrCreateActive(key)
+	session.SetAgentSessionID(sess.CurrentSessionID(), agent.Name())
 	state := &interactiveState{
-		agentSession: sess,
-		platform:     p,
-		replyCtx:     "ctx",
+		logicalSessionID: session.ID,
+		agentSession:     sess,
+		platform:         p,
+		replyCtx:         "ctx",
 	}
 	e.interactiveMu.Lock()
 	e.interactiveStates[key] = state
@@ -10095,10 +10101,13 @@ func TestCmdCompress_DrainsQueueAfterSuccess(t *testing.T) {
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 
 	key := "test:user1"
+	session := e.sessions.GetOrCreateActive(key)
+	session.SetAgentSessionID(sess.CurrentSessionID(), agent.Name())
 	state := &interactiveState{
-		agentSession: sess,
-		platform:     p,
-		replyCtx:     "ctx",
+		logicalSessionID: session.ID,
+		agentSession:     sess,
+		platform:         p,
+		replyCtx:         "ctx",
 		pendingMessages: []queuedMessage{
 			{platform: p, replyCtx: "ctx-q1", content: "queued-after-compress"},
 		},

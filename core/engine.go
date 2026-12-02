@@ -6391,7 +6391,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if triggerAutoCompress {
 				compressor, ok := e.agent.(ContextCompressor)
 				if ok && compressor.CompressCommand() != "" {
-					if backend := state.claimCompressSession(); backend != nil {
+					if backend := state.claimCompressSession(nil); backend != nil {
 						if pendingSend != nil {
 							if err := <-pendingSend; err != nil {
 								slog.Debug("async send error before compress", "error", err)
@@ -11300,17 +11300,17 @@ func (e *Engine) cmdCompress(p Platform, msg *Message, routes ...foregroundRoute
 		return
 	}
 
-	backend := state.claimCompressSession()
+	backend := state.claimCompressSession(session)
 	if backend == nil {
 		state.mu.Lock()
-		resumeStopped := state.toolLimitStopped && !state.stopped && state.logicalSessionID == session.ID
+		resumeStopped := state.agentSession == nil && state.toolLimitStopped && !state.stopped && state.logicalSessionID == session.ID
 		state.mu.Unlock()
 		if resumeStopped && session.GetAgentSessionID() != "" {
 			state = e.getOrCreateInteractiveStateWith(iKey, p, msg.ReplyCtx, session, sessions, agent, msg.SessionKey)
 			state.mu.Lock()
 			state.workspaceDir = workspaceDir
 			state.mu.Unlock()
-			backend = state.claimCompressSession()
+			backend = state.claimCompressSession(session)
 		}
 		if backend == nil {
 			session.Unlock()
@@ -11326,11 +11326,17 @@ func (e *Engine) cmdCompress(p Platform, msg *Message, routes ...foregroundRoute
 // claimCompressSession transfers ownership from the idle timer while the
 // caller holds the logical session lock. A callback already waiting on mu
 // sees the invalidated token; a callback that won leaves no backend to claim.
-func (state *interactiveState) claimCompressSession() AgentSession {
+// The manual command must verify ownership because the workspace can still
+// hold another conversation's backend. Inline compression already owns the
+// foreground backend and passes nil.
+func (state *interactiveState) claimCompressSession(session *Session) AgentSession {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	backend := state.agentSession
 	if state.stopped || backend == nil || !backend.Alive() {
+		return nil
+	}
+	if session != nil && (state.logicalSessionID != session.ID || backend.CurrentSessionID() != session.GetAgentSessionID()) {
 		return nil
 	}
 	state.agentSessionIdleToken = 0
