@@ -4084,7 +4084,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 
 	marker := restartMarker
 	restartMarker = ""
-	turnErr = e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, interactiveTurnTracking{queueTurn: msg.queueTurn, restartMarker: marker})
+	turnErr = e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, interactiveTurnTracking{queueTurn: msg.queueTurn, restartMarker: marker, recoveryInput: newHistoryRecoveryInput(msg.goalObjective, promptContent, msg.Images, msg.Files)})
 	if elapsed := time.Since(sendStart); elapsed >= slowAgentSend {
 		slog.Warn("slow agent send", "elapsed", elapsed, "session", msg.SessionKey, "content_len", len(msg.Content))
 	}
@@ -5131,6 +5131,7 @@ var agentErrorHandlers = []agentErrorHandler{
 type interactiveTurnTracking struct {
 	queueTurn     *queueTurnObservation
 	restartMarker string
+	recoveryInput *historyRecoveryInput
 }
 
 func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any, tracking ...interactiveTurnTracking) (turnErr error) {
@@ -5184,6 +5185,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var partialText string
 	triggerAutoCompress := false
 	pendingSend := sendDone
+	recoveryInput := turn.recoveryInput
 
 	// stopTyping tracks the current turn's typing indicator so it can be
 	// stopped when a queued message starts a new turn.
@@ -6552,6 +6554,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 				}()
 				pendingSend = nextSend
+				recoveryInput = newHistoryRecoveryInput(queued.goalObjective, queuedPrompt, queued.images, queued.files)
 
 				// Detect language now (deferred from queue time to avoid
 				// flipping locale while the previous turn is still running).
@@ -6656,6 +6659,25 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			return
 
 		case EventError:
+			if recoveryInput != nil && errors.Is(event.Error, ErrAgentHistoryRejected) {
+				input := recoveryInput
+				recoveryInput = nil // retry at most once for this input, even if fresh also fails
+				if fresh, err := e.restartRejectedAgentHistory(state, session, sessions, sessionKey); err == nil {
+					slog.Warn("agent history rejected; continuing in a fresh backend conversation",
+						"session_key", sessionKey, "session", session.ID, "error", event.Error)
+					e.send(p, replyCtx, e.i18n.T(MsgAgentHistoryRecovered))
+					prompt := input.handoff(session.GetHistory(historyRecoveryEntries+1), strings.Join(textParts, ""))
+					retrySend := make(chan error, 1)
+					pendingSend = retrySend
+					events = fresh.Events()
+					go func() {
+						retrySend <- sendForegroundMessage(state, fresh, prompt, msgID, input.images, input.files)
+					}()
+					continue
+				} else {
+					slog.Warn("failed to replace rejected agent history", "session_key", sessionKey, "error", err)
+				}
+			}
 			cp.Finalize(ProgressCardStateFailed)
 			sp.discard()
 			state.mu.Lock()
@@ -7000,7 +7022,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 
 		slog.Info("processing queued message", "session", sessionKey)
-		e.processInteractiveEvents(state, session, sessions, sessionKey, queued.messageID, started, stopTyping, sendDone, queued.replyCtx, interactiveTurnTracking{restartMarker: marker})
+		e.processInteractiveEvents(state, session, sessions, sessionKey, queued.messageID, started, stopTyping, sendDone, queued.replyCtx, interactiveTurnTracking{restartMarker: marker, recoveryInput: newHistoryRecoveryInput(queued.goalObjective, prompt, queued.images, queued.files)})
 		if e.finishScheduledRotation(state, session, sessions, sessionKey, state.workspaceDir, queued.msgSessionKey) {
 			session.Unlock()
 			return true
