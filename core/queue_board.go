@@ -305,6 +305,9 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		if executor == nil || next.lane() != it.lane() {
 			next.clearCompletionPreempt()
 		}
+		if next.RetryHeld && executor != nil {
+			next.LastError = ""
+		}
 		next.RetryHeld, next.CheckRestart, next.RestartPending = false, false, false
 		if executor != nil {
 			if strings.TrimSpace(next.Prompt) == "" {

@@ -350,3 +350,31 @@ func TestR2HeldOrdersConsumeAllAdmissionSlots(t *testing.T) {
 	}
 	enqueue("p0-restored-slot", "P0", http.StatusTooManyRequests)
 }
+
+func TestR3ReassignClearsHeldError(t *testing.T) {
+	dir := t.TempDir()
+	board := newQCEnv(t, dir)
+	id, _ := holdR2Order(t, board, "reassign held", "P2", nil)
+	old := board.c.lookup(id)
+	if old.LastError == "" {
+		t.Fatal("held order has no pause reason")
+	}
+	assignment, err := json.Marshal(old.Executor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, code, err := board.c.patch(id, queuePatchRequest{Executor: assignment}); code != http.StatusOK || err != nil {
+		t.Fatalf("reassign HTTP %d: %v", code, err)
+	}
+	recovered := newQCEnv(t, dir).c.lookup(id)
+	if recovered.RetryHeld || recovered.LastError != "" || recovered.appendCount() != 1 {
+		t.Fatalf("reassignment retained stale pause error or lost the append: held=%t error=%q appends=%d",
+			recovered.RetryHeld, recovered.LastError, recovered.appendCount())
+	}
+	for _, event := range recovered.History {
+		if event.Note == old.LastError {
+			return
+		}
+	}
+	t.Fatal("reassignment erased the historical pause reason")
+}

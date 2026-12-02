@@ -6406,7 +6406,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						}
 						e.send(p, replyCtx, compressNotice)
 
-						// Run compress inline while the session is still locked.
+						// Run inline. The owning turn handles the queue, reader,
+						// timer and session unlock after this returns.
 						e.runCompress(state, backend, compressor.CompressCommand(), session, sessions, sessionKey, p, replyCtx, true)
 						return
 					}
@@ -11261,7 +11262,7 @@ normalCleanup:
 }
 
 func (e *Engine) cmdCompress(p Platform, msg *Message) {
-	agent, sessions, workspaceDir, err := e.commandContext(p, msg)
+	agent, sessions, iKey, workspaceDir, err := e.commandContextWithWorkspace(p, msg)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
@@ -11273,19 +11274,9 @@ func (e *Engine) cmdCompress(p Platform, msg *Message) {
 		return
 	}
 
-	iKey := e.interactiveKeyForSessionKey(msg.SessionKey)
 	e.interactiveMu.Lock()
 	state, hasState := e.interactiveStates[iKey]
 	e.interactiveMu.Unlock()
-
-	if !hasState || state == nil {
-		// Fallback: suffix scan for multi-workspace key mismatch
-		if found := e.findInteractiveKeyForSession(msg.SessionKey); found != "" && found != iKey {
-			e.interactiveMu.Lock()
-			state, hasState = e.interactiveStates[found]
-			e.interactiveMu.Unlock()
-		}
-	}
 
 	if !hasState || state == nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCompressNoSession))
@@ -11318,7 +11309,7 @@ func (e *Engine) cmdCompress(p Platform, msg *Message) {
 	}
 
 	e.send(p, msg.ReplyCtx, e.i18n.T(MsgCompressing))
-	go e.runCompress(state, backend, compressor.CompressCommand(), session, sessions, iKey, p, msg.ReplyCtx, false)
+	go e.runManualCompress(state, backend, compressor.CompressCommand(), session, sessions, iKey, p, msg.ReplyCtx)
 }
 
 // claimCompressSession transfers ownership from the idle timer while the
@@ -11339,28 +11330,26 @@ func (state *interactiveState) claimCompressSession() AgentSession {
 	return backend
 }
 
-// runCompress sends the agent's compress command and handles results.
-// If autoTriggered is true, suppress user-visible "compressing" and completion messages.
-func (e *Engine) runCompress(state *interactiveState, backend AgentSession, cmd string, session *Session, sessions *SessionManager, iKey string, p Platform, replyCtx any, auto bool) {
-	// session.Unlock() is called inside drainQueuedMessagesAfterCompress
-	// while holding state.mu to close the race window. Deferred fallback
-	// ensures the lock is released on early-return paths.
-	compressUnlocked := false
-	defer func() {
-		if !compressUnlocked {
-			e.restartUnsolicitedReaderIfClean(state, session, sessions, iKey)
-			e.scheduleAgentSessionIdleClose(iKey, state)
-			session.Unlock()
-		}
-	}()
+// runManualCompress owns the command's session reservation and its handoff.
+func (e *Engine) runManualCompress(state *interactiveState, backend AgentSession, cmd string, session *Session, sessions *SessionManager, iKey string, p Platform, replyCtx any) {
+	canDrain := e.runCompress(state, backend, cmd, session, sessions, iKey, p, replyCtx, false)
+	e.restartUnsolicitedReaderIfClean(state, session, sessions, iKey)
+	e.scheduleAgentSessionIdleClose(iKey, state)
+	if !canDrain || !e.drainPendingMessages(state, session, sessions, iKey) {
+		session.Unlock()
+	}
+}
 
+// runCompress owns the event stream for the command. The caller keeps the
+// logical session reservation and handles reader, timer and queue handoff.
+func (e *Engine) runCompress(state *interactiveState, backend AgentSession, cmd string, session *Session, sessions *SessionManager, iKey string, p Platform, replyCtx any, auto bool) bool {
 	// Stop unsolicited reader before taking event channel ownership.
 	e.stopUnsolicitedReader(state)
 
 	state.mu.Lock()
 	if state.stopped || state.agentSession != backend {
 		state.mu.Unlock()
-		return
+		return false
 	}
 	state.platform = p
 	state.replyCtx = replyCtx
@@ -11374,17 +11363,16 @@ func (e *Engine) runCompress(state *interactiveState, backend AgentSession, cmd 
 		if !backend.Alive() {
 			e.cleanupInteractiveState(iKey, state)
 		}
-		return
+		return false
 	}
 
-	e.processCompressEvents(state, backend, session, sessions, iKey, p, replyCtx, &compressUnlocked, auto)
+	return e.processCompressEvents(state, backend, iKey, p, replyCtx, auto)
 }
 
 // processCompressEvents drains agent events after a compress command.
 // Unlike processInteractiveEvents it does NOT record history and treats
 // an empty result as success rather than "(empty response)".
-func (e *Engine) processCompressEvents(state *interactiveState, backend AgentSession, session *Session, sessions *SessionManager, sessionKey string, p Platform, replyCtx any, unlocked *bool, auto bool) {
-
+func (e *Engine) processCompressEvents(state *interactiveState, backend AgentSession, sessionKey string, p Platform, replyCtx any, auto bool) bool {
 	var textParts []string
 	events := backend.Events()
 	stopCh := state.stopSignal()
@@ -11403,7 +11391,7 @@ func (e *Engine) processCompressEvents(state *interactiveState, backend AgentSes
 
 		select {
 		case <-stopCh:
-			return
+			return false
 		case event, ok = <-events:
 			if !ok {
 				e.cleanupInteractiveState(sessionKey, state)
@@ -11415,7 +11403,7 @@ func (e *Engine) processCompressEvents(state *interactiveState, backend AgentSes
 					}
 				}
 				e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent process exited during compress"))
-				return
+				return false
 			}
 		case <-idleCh:
 			if !auto {
@@ -11423,13 +11411,13 @@ func (e *Engine) processCompressEvents(state *interactiveState, backend AgentSes
 			}
 			e.cleanupInteractiveState(sessionKey, state)
 			e.notifyDroppedQueuedMessages(state, fmt.Errorf("compress timed out"))
-			return
+			return false
 		case <-e.ctx.Done():
-			return
+			return false
 		}
 
 		if state.isStopped() {
-			return
+			return false
 		}
 
 		if idleTimer != nil {
@@ -11480,38 +11468,24 @@ func (e *Engine) processCompressEvents(state *interactiveState, backend AgentSes
 			state.mu.Lock()
 			state.eventsNeedResync = false
 			state.mu.Unlock()
-			e.drainQueuedMessagesAfterCompress(state, session, sessions, sessionKey, unlocked)
-			return
+			return true
 		case EventError:
 			if !auto && event.Error != nil {
 				e.reply(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), event.Error))
 			}
 			// Only drop queued messages if the agent is dead; some agents
 			// emit per-turn EventError while staying alive.
-			if !backend.Alive() {
-				e.notifyDroppedQueuedMessages(state, event.Error)
-			} else {
-				// Agent survived — try to process queued messages.
-				e.drainQueuedMessagesAfterCompress(state, session, sessions, sessionKey, unlocked)
+			if backend.Alive() {
+				return true
 			}
-			return
+			e.notifyDroppedQueuedMessages(state, event.Error)
+			return false
 		case EventPermissionRequest:
 			_ = backend.RespondPermission(event.RequestID, PermissionResult{
 				Behavior:     "allow",
 				UpdatedInput: event.ToolInputRaw,
 			})
 		}
-	}
-}
-
-// drainQueuedMessagesAfterCompress processes any messages that were queued
-// during a /compress operation. It sends each one to the agent and runs the
-// full interactive event loop for it.
-func (e *Engine) drainQueuedMessagesAfterCompress(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, unlocked *bool) {
-	e.restartUnsolicitedReaderIfClean(state, session, sessions, sessionKey)
-	e.scheduleAgentSessionIdleClose(sessionKey, state)
-	if e.drainPendingMessages(state, session, sessions, sessionKey) {
-		*unlocked = true
 	}
 }
 

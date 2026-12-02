@@ -11,10 +11,10 @@ import (
 )
 
 func startAgyProcess(cmd *exec.Cmd) (func() error, func() error, error) {
-	return startAgyProcessGroup(cmd, syscall.Kill)
+	return startAgyProcessGroup(cmd, waitAgyLeaderExit, syscall.Kill)
 }
 
-func startAgyProcessGroup(cmd *exec.Cmd, kill func(int, syscall.Signal) error) (stop, wait func() error, err error) {
+func startAgyProcessGroup(cmd *exec.Cmd, observe func(int) error, kill func(int, syscall.Signal) error) (stop, wait func() error, err error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var mu sync.Mutex
 	retired := false
@@ -38,19 +38,22 @@ func startAgyProcessGroup(cmd *exec.Cmd, kill func(int, syscall.Signal) error) (
 		return nil, nil, err
 	}
 	wait = func() error {
-		observed := waitAgyLeaderExit(cmd.Process.Pid)
+		observed := observe(cmd.Process.Pid)
 		mu.Lock()
-		retired = true
 		var cleanupErr error
-		if observed == nil {
-			// Our sole reaper is cmd.Wait below. The exited leader still
-			// owns its PID/PGID until then, even if its group has no peers.
+		ownsGroup := cmd.Process.Pid > 0 && !errors.Is(observed, syscall.ECHILD)
+		if ownsGroup {
+			// cmd.Wait below is the sole reaper. Even if observation fails,
+			// the unreaped child still owns the PID/PGID assigned at start.
 			cleanupErr = signalGroup(syscall.SIGKILL)
 		}
+		retired = true
 		mu.Unlock()
 		if observed != nil {
 			slog.Warn("antigravitySession: cannot observe group leader before reap", "error", observed)
-			_ = cmd.Process.Kill()
+			if ownsGroup && cleanupErr != nil {
+				_ = cmd.Process.Kill()
+			}
 		}
 		if cleanupErr != nil {
 			slog.Warn("antigravitySession: clean up process group", "error", cleanupErr)
