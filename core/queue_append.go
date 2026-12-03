@@ -348,6 +348,9 @@ func takeoverStopNeeded(it *queueItem) bool {
 	if it == nil || it.TakeoverStopAccepted || it.TakeoverStopFailures >= takeoverStopRetryLimit {
 		return false
 	}
+	if it.CancelStopPending {
+		return it.Status == queueStatusCancelled && it.Attempt != ""
+	}
 	if it.Kind == queueKindCompletion {
 		return it.Status == queueStatusQueued && it.PreemptStopAttempt != "" && it.PreemptStopTurnID != ""
 	}
@@ -357,13 +360,13 @@ func takeoverStopNeeded(it *queueItem) bool {
 // claimTakeoverStopLocked reserves the RPC before dispatch can inspect the lane.
 func (c *queueCenter) claimTakeoverStopLocked(it *queueItem) (queueStopRequest, bool) {
 	req := queueStopRequest{ItemID: it.ID, Attempt: it.Attempt, TurnID: it.TurnID, Takeover: true}
-	if it.Kind == queueKindCompletion {
+	if it.Kind == queueKindCompletion && !it.CancelStopPending {
 		req.Attempt, req.TurnID = it.PreemptStopAttempt, it.PreemptStopTurnID
 	}
 	current := c.items[it.ID]
 	if c.stopTurn == nil || req.Attempt == "" || req.TurnID == "" ||
 		!matchesTakeoverStop(current, req) || c.takeoverStops[it.ID] ||
-		(current.Kind == queueKindCompletion && c.preemptLaneRunningLocked(current)) {
+		(current.Kind == queueKindCompletion && !current.CancelStopPending && c.preemptLaneRunningLocked(current)) {
 		return queueStopRequest{}, false
 	}
 	if c.takeoverStops == nil {
@@ -396,19 +399,32 @@ func (c *queueCenter) stopSupersededTurn(ctx context.Context, instance string, r
 		return
 	}
 	next := current.clone()
-	note := "takeover stop accepted"
+	action := "takeover stop"
+	if next.CancelStopPending {
+		action = "cancel stop"
+	}
+	note := action + " accepted"
 	var wakes []queuePendingWake
 	if err == nil {
 		next.TakeoverStopAccepted = true
+		next.CancelStopPending, next.StopRecheckAfter = false, nil
 		next.PreemptStopAttempt, next.PreemptStopTurnID = "", ""
 	} else {
 		next.TakeoverStopFailures++
-		note = fmt.Sprintf("takeover stop failed (%d/%d): %v", next.TakeoverStopFailures, takeoverStopRetryLimit, err)
+		if next.CancelStopPending {
+			now := c.now()
+			next.StopRecheckAfter = &now
+		}
+		note = fmt.Sprintf("%s failed (%d/%d): %v", action, next.TakeoverStopFailures, takeoverStopRetryLimit, err)
 		if next.TakeoverStopFailures == takeoverStopRetryLimit {
-			next.LastError = takeoverStopLimitError
 			note += ", retry limit reached"
-			if next.Kind == queueKindOrder {
-				wakes = append(wakes, c.prepareWakeLocked(next, next.Source, ":takeover-stop-failed:"+req.Attempt, nil))
+			if next.CancelStopPending {
+				next.LastError = note
+			} else {
+				next.LastError = takeoverStopLimitError
+				if next.Kind == queueKindOrder {
+					wakes = append(wakes, c.prepareWakeLocked(next, next.Source, ":takeover-stop-failed:"+req.Attempt, nil))
+				}
 			}
 		}
 	}

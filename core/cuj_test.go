@@ -32,6 +32,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -2730,5 +2731,67 @@ func TestCUJ_TF2_NativeGoalInterjectClearStopReleasesNextTopic(t *testing.T) {
 			t.Fatalf("missing/reordered %q: %s", marker, visible)
 		}
 		last = pos
+	}
+}
+
+// A commander can stop a running order and hand work to another executor.
+// The stopped order leaves the open board and its source receives no retry.
+func TestCUJ_Q1_ManualStopCancelsQueueOrder(t *testing.T) {
+	for _, side := range []bool{false, true} {
+		t.Run(fmt.Sprintf("new_session_%t", side), func(t *testing.T) {
+			env, engine, platform, agent, reports := queueCancelHarness(t)
+			id := env.mustEnqueue("F1 in progress", cancelFixtureItem, withWake, func(req *queueEnqueueRequest) {
+				req.NewSession = side
+			})
+			env.c.step(context.Background())
+			turn := tfNext(t, agent, "F1 in progress")
+			awaitQueueCancelReport(t, reports, id, "started")
+
+			engine.ReceiveMessage(platform, &Message{
+				Platform: platform.Name(), SessionKey: cancelTestKey, UserID: "commander", Content: "/stop",
+				ReplyCtx: tfContext{"chat", "", "root"},
+			})
+			tfWait(t, func() bool { return !turn.s.Alive() })
+			awaitQueueCancelReport(t, reports, id, "finished")
+			if item := env.c.lookup(id); item.Status != queueStatusCancelled || item.Reason != "manual /stop" {
+				t.Errorf("manual /stop left order %s/%s (%s), want terminal cancellation", item.Status, item.LastError, item.Reason)
+			}
+			if out := strings.Join(platform.getSent(), "\n"); !strings.Contains(out, engine.i18n.T(MsgExecutionStopped)) {
+				t.Errorf("commander did not see the stop acknowledgement: %s", out)
+			}
+			for _, path := range []string{"/v1/queue/items?board=A&open=true", "/v1/queue/bottleneck?board=A"} {
+				w := queueCancelHTTP(env.c, http.MethodGet, path, "")
+				if w.Code != http.StatusOK || strings.Contains(w.Body.String(), id) {
+					t.Errorf("open queue view %s = HTTP %d %s; cancelled item should be absent", path, w.Code, w.Body)
+				}
+			}
+			var snapshot strings.Builder
+			env.c.mu.Lock()
+			env.c.writeBoardSnapshotLocked(&queueItem{BoardSnapshot: "A"}, &snapshot)
+			env.c.mu.Unlock()
+			if !strings.Contains(snapshot.String(), `"id":"`+id+`","state":"取消"`) ||
+				strings.Contains(snapshot.String(), "error_or_interrupted") {
+				t.Errorf("board snapshot contains a resumable order instead of a terminal record: %s", snapshot.String())
+			}
+			for _, wake := range env.completions() {
+				t.Errorf("source was woken after stopping the order: %s", wake.Prompt)
+			}
+			if t.Failed() {
+				return
+			}
+			// A different order in the same lane can now execute normally.
+			next := env.mustEnqueue("new instructions", cancelFixtureItem)
+			tfWait(t, func() bool {
+				env.c.step(context.Background())
+				return env.status(next) == queueStatusRunning
+			})
+			follow := tfNext(t, agent, "new instructions")
+			awaitQueueCancelReport(t, reports, next, "started")
+			follow.s.finish("new instructions delivered")
+			awaitQueueCancelReport(t, reports, next, "finished")
+			if env.status(id) != queueStatusCancelled || env.status(next) != queueStatusDone {
+				t.Fatal("subsequent work changed the cancelled order or failed to finish")
+			}
+		})
 	}
 }

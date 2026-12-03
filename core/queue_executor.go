@@ -49,6 +49,7 @@ type queueTurnObservation struct {
 	lastEventAt time.Time
 	stallAfter  time.Duration
 	stopStarted bool
+	manualStop  bool
 	finished    bool
 }
 
@@ -68,6 +69,18 @@ func (o *queueTurnObservation) recordReplyID(id string) {
 // first: older centers automatically retry unread appends on this report.
 // Before rolling back the center, disable executor guards and drain in-flight reports.
 const queueReasonToolStepLimit = "tool_step_limit"
+
+// Upgrade the center before executors. Older centers read this as a failure
+// and return the order to the pending list. The report schema is unchanged.
+const queueReasonManualStop = "manual_stop"
+
+func (o *queueTurnObservation) markManualStop() {
+	o.mu.Lock()
+	if !o.finished {
+		o.manualStop = true
+	}
+	o.mu.Unlock()
+}
 
 // queueFinishStatus classifies the full (untruncated) turn reply on the executor.
 func queueFinishStatus(status, reason, content string) (string, string) {
@@ -123,8 +136,12 @@ func (o *queueTurnObservation) finish(status, reason, content string) {
 		o.mu.Lock()
 		id := o.replyID
 		o.finished = true
+		manualStop := o.manualStop
 		o.mu.Unlock()
 		status, reason := queueFinishStatus(status, reason, content)
+		if manualStop {
+			status, reason, content = queueReportFailed, queueReasonManualStop, ""
+		}
 		firstLine, _, _ := strings.Cut(content, "\n")
 		if !strings.HasPrefix(firstLine, "【阻塞】") {
 			firstLine = ""
