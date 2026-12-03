@@ -879,8 +879,10 @@ func (c *queueCenter) step(ctx context.Context) {
 				takeovers = append(takeovers, claimedStop{active.Instance, req})
 			}
 		}
-		if (it.PreemptStopAttempt != "" || it.CancelStopPending) && (c.inflight[it.ID] || c.takeoverStops[it.ID]) {
-			// Do not dispatch while the old start or stop RPC can still update this receipt.
+		if it.CancelStopPending && takeoverStopNeeded(it) ||
+			it.PreemptStopAttempt != "" && (c.inflight[it.ID] || c.takeoverStops[it.ID]) {
+			// Cancellation keeps the lane reserved between stop attempts, even
+			// when no RPC is in flight and the cached view still looks idle.
 			busy[it.lane()] = true
 		}
 		if it.CheckRestart {
@@ -1089,6 +1091,12 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 			report.Attempt = snapshot.Attempt
 			if err := c.reconcileCancelledTurnLocked(it, "started", report); err != nil {
 				slog.Warn("queue cancelled start not persisted", "item_id", it.ID, "error", err)
+			}
+		} else if status >= http.StatusBadRequest && status < http.StatusInternalServerError && it.TurnID == "" {
+			next := it.clone()
+			next.CancelStopPending, next.StopRecheckAfter = false, nil
+			if storeErr := c.commitLocked("cancelled start rejected", next); storeErr != nil {
+				slog.Warn("queue cancelled start rejection not persisted", "item_id", it.ID, "error", storeErr)
 			}
 		}
 		delete(c.inflight, snapshot.ID)

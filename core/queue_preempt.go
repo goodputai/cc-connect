@@ -82,9 +82,10 @@ func (c *queueCenter) takeoverStopFromViewLocked(it *queueItem, view queueView) 
 		return nil
 	}
 	if it.CancelStopPending {
-		// Retry only after a new fleet observation. Three requests against
-		// the same stale view can all race ahead of backend startup.
-		if it.StopRecheckAfter != nil && (view.FetchedAt == nil || !view.FetchedAt.After(*it.StopRecheckAfter)) {
+		// A live local view can be refreshed as quickly as the scheduler
+		// can loop. Wait for the deadline and for a view fetched after it.
+		if it.StopRecheckAfter != nil && (c.now().Before(*it.StopRecheckAfter) ||
+			view.FetchedAt == nil || !view.FetchedAt.After(*it.StopRecheckAfter)) {
 			return nil
 		}
 		if it.TurnID != "" && it.TakeoverStopFailures == 0 {
