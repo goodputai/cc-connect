@@ -322,3 +322,79 @@ func TestIndependentReview_ManualCompactRearmsIdleReaping(t *testing.T) {
 		})
 	}
 }
+
+func TestAntigravityEngine_SignatureHistoryRecovery(t *testing.T) {
+	h := newAgyEngineTest(t)
+	h.engine.SetAgentSessionIdleTimeout(150 * time.Millisecond)
+	const key = "agy-test:signature-test-group:user"
+	h.message(key, "Previous request with useful state")
+	first := h.started(t)
+	h.reply(t, "OK-1")
+	assertAgyClosed(t, first)
+
+	h.message(key, "GSIG-RECOVER current request")
+	poisoned := h.started(t)
+	fresh := h.started(t)
+	if notice := h.reply(t, "fresh conversation"); notice.key != key {
+		t.Fatalf("recovery notice escaped the test group: %+v", notice)
+	}
+	if reply := h.reply(t, "RECOVERY-OK"); reply.key != key {
+		t.Fatalf("handoff reply escaped the test group: %+v", reply)
+	}
+	assertAgyResumed(t, first, poisoned)
+	assertAgyClosed(t, poisoned)
+	if fresh.CurrentSessionID() == "" || fresh.CurrentSessionID() == first.CurrentSessionID() {
+		t.Fatalf("fresh conversation ID = %q; previous was %q", fresh.CurrentSessionID(), first.CurrentSessionID())
+	}
+	handoff, err := os.ReadFile(filepath.Join(h.agent.workDir, "signature-handoff"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{"Previous request with useful state", "OK-1", "GSIG-RECOVER current request", "Check the current state before repeating", "Partial assistant output before the failure", "Prior attempt emitted text"} {
+		if !strings.Contains(string(handoff), expected) {
+			t.Errorf("handoff missing %q", expected)
+		}
+	}
+	if strings.Count(string(handoff), "GSIG-RECOVER current request") != 1 {
+		t.Fatal("handoff duplicated the current request")
+	}
+
+	assertAgyClosed(t, fresh)
+	h.message(key, "continue after idle")
+	next := h.started(t)
+	h.reply(t, "OK-1")
+	assertAgyResumed(t, fresh, next)
+}
+
+func TestAntigravityEngine_SignatureRecoveryGuards(t *testing.T) {
+	for _, tc := range []struct {
+		name, prompt, want string
+		candidates         int
+	}{
+		{"unrelated 400", "GSIG-OTHER-400", "invalid model", 0},
+		{"second signature rejection", "GSIG-REPEAT", "missing a thought_signature", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAgyEngineTest(t)
+			h.engine.SetAgentSessionIdleTimeout(150 * time.Millisecond)
+			const key = "agy-test:signature-test-group:user"
+			h.message(key, "Warm up")
+			start := h.started(t)
+			h.reply(t, "OK-1")
+			assertAgyClosed(t, start)
+
+			h.message(key, tc.prompt)
+			rejected := h.started(t)
+			for range tc.candidates {
+				h.started(t)
+			}
+			h.reply(t, tc.want)
+			assertAgyResumed(t, start, rejected)
+			select {
+			case next := <-h.agent.started:
+				t.Fatalf("unexpected recovery process PID %d", next.cmd.Process.Pid)
+			case <-time.After(75 * time.Millisecond):
+			}
+		})
+	}
+}

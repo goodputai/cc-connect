@@ -493,6 +493,7 @@ const (
 
 	MsgNewSessionCreated      MsgKey = "new_session_created"
 	MsgRotationSwitched       MsgKey = "rotation_switched"
+	MsgAgentHistoryRecovered  MsgKey = "agent_history_recovered"
 	MsgRotationFailed         MsgKey = "rotation_failed"
 	MsgRotationUncertain      MsgKey = "rotation_uncertain"
 	MsgNewSessionCreatedName  MsgKey = "new_session_created_name"
@@ -3215,6 +3216,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "✅ 新會話已建立",
 		LangJapanese:           "✅ 新しいセッションを作成しました",
 		LangSpanish:            "✅ Nueva sesión creada",
+	},
+	MsgAgentHistoryRecovered: {
+		LangEnglish:            "The agent could not replay this conversation. Continuing the turn in a fresh conversation with a handoff.",
+		LangChinese:            "模型无法重放该会话，正在将本轮交接到新会话继续。",
+		LangTraditionalChinese: "模型無法重播此會話，正在將本輪交接至新會話繼續。",
+		LangJapanese:           "エージェントがこの会話を再生できなかったため、内容を引き継いで新しい会話でこのターンを続けます。",
+		LangSpanish:            "El agente no pudo reproducir esta conversación. Continuará el turno en una nueva conversación con el contexto anterior.",
 	},
 	MsgRotationSwitched: {
 		LangEnglish:            "Session switched to %s; processing the handoff.",

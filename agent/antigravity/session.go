@@ -483,7 +483,7 @@ func (as *antigravitySession) handleReadLoopLine(line []byte, usage *agyUsage) {
 			if detail == "" {
 				detail = fmt.Sprintf("turn ended with status %q", result.Status)
 			}
-			event = core.Event{Type: core.EventError, Error: fmt.Errorf("antigravity: %s", detail)}
+			event = core.Event{Type: core.EventError, Error: turnResultError(detail)}
 		}
 		as.emit(event)
 	default:
@@ -574,6 +574,16 @@ func (as *antigravitySession) emitToolStep(index *int, state, name string) {
 	if count {
 		as.emit(core.Event{Type: core.EventToolUse, ToolName: name, SessionID: as.CurrentSessionID()})
 	}
+}
+
+// Cloud Code rejects replay of a damaged tool-call history with this specific
+// INVALID_ARGUMENT. Other 400s (request size, invalid model, etc.) are terminal.
+func turnResultError(detail string) error {
+	const missingSignature = "INVALID_ARGUMENT (code 400): Function call is missing a thought_signature in functionCall parts."
+	if strings.HasPrefix(strings.TrimSpace(detail), missingSignature) {
+		return fmt.Errorf("antigravity: %w: %s", core.ErrAgentHistoryRejected, detail)
+	}
+	return fmt.Errorf("antigravity: %s", detail)
 }
 
 func (as *antigravitySession) setConversationID(id string) {

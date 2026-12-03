@@ -84,6 +84,8 @@ func TestBuildAntigravityArgs_StreamAndWrapper(t *testing.T) {
 
 const fixtureConversationID = "00000000-0000-4000-8000-000000000001"
 
+const fixtureMissingSignature = "INVALID_ARGUMENT (code 400): Function call is missing a thought_signature in functionCall parts. Additional data, function call `default_api:read_file`, position 2."
+
 func TestAgyHelperProcess(t *testing.T) {
 	if os.Getenv("GO_WANT_AGY_HELPER") != "1" {
 		return
@@ -98,8 +100,10 @@ func TestAgyHelperProcess(t *testing.T) {
 	}
 
 	id := fmt.Sprintf("fixture-pid-%d", os.Getpid())
+	resumed := false
 	for i, arg := range os.Args {
 		if arg == "--conversation" {
+			resumed = true
 			id = os.Args[i+1]
 		}
 	}
@@ -127,6 +131,22 @@ func TestAgyHelperProcess(t *testing.T) {
 			printRecord(recordings[0])
 		}
 		switch {
+		case strings.Contains(prompt, "GSIG-RECOVER") && resumed, strings.Contains(prompt, "GSIG-REPEAT"):
+			if strings.Contains(prompt, "GSIG-RECOVER") {
+				fmt.Println(`{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Prior attempt emitted text"}}`)
+				fmt.Println(`{"event":"step_update","step_update":{"step_type":"run_command","step_index":8,"state":"ACTIVE","tool_info":{"name":"run_command"}}}`)
+			}
+			fmt.Printf(`{"event":"result","result":{"conversation_id":%q,"status":"ERROR","error":%q}}`+"\n", id, fixtureMissingSignature)
+			continue
+		case strings.Contains(prompt, "GSIG-OTHER-400"):
+			fmt.Printf(`{"event":"result","result":{"conversation_id":%q,"status":"ERROR","error":%q}}`+"\n", id, "INVALID_ARGUMENT (code 400): invalid model")
+			continue
+		case strings.Contains(prompt, "GSIG-RECOVER"):
+			if err := os.WriteFile(filepath.Join(".", "signature-handoff"), []byte(prompt), 0600); err != nil {
+				t.Fatal(err)
+			}
+			fmt.Printf(`{"event":"result","result":{"conversation_id":%q,"status":"SUCCESS","response":"RECOVERY-OK"}}`+"\n", id)
+			continue
 		case strings.Contains(prompt, "TOOL-STEPS-20"), strings.Contains(prompt, "TOOL-STEPS-25"):
 			n := 20
 			if strings.Contains(prompt, "TOOL-STEPS-25") {
