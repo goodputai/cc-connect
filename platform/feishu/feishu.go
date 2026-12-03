@@ -277,6 +277,7 @@ type imageBatchEntry struct {
 
 // compile-time interface assertions
 var _ core.RelayGroupVisibilityTarget = (*Platform)(nil)
+var _ core.ScheduledSessionRouteClassifier = (*Platform)(nil)
 
 type interactivePlatform struct {
 	*Platform
@@ -3701,6 +3702,29 @@ func stripMentions(text string, mentions []*larkim.MentionEvent, botOpenID strin
 		}
 	}
 	return strings.TrimSpace(text)
+}
+
+// ScheduledSessionGroup groups keys by chat ID, including p2p chats that
+// use the same chat ID format. Topic keys target independent conversations.
+func (p *Platform) ScheduledSessionGroup(sessionKey string) (string, bool) {
+	platform, chat, suffix := core.ParseSessionKey(sessionKey)
+	_, id, _ := strings.Cut(chat, ":")
+	if platform != p.platformName || !strings.HasPrefix(id, "oc_") || len(id) == len("oc_") ||
+		strings.ContainsAny(id, " \t\r\n") {
+		return "", false
+	}
+	kind, anchor, ok := strings.Cut(suffix, ":")
+	if !ok || strings.ContainsAny(anchor, ": \t\r\n") {
+		return chat, false
+	}
+	switch kind {
+	case "thread":
+		return chat, strings.HasPrefix(anchor, "omt_") && len(anchor) > len("omt_")
+	case "root":
+		return chat, strings.HasPrefix(anchor, "om_") && len(anchor) > len("om_")
+	default:
+		return chat, false
+	}
 }
 
 // TODO: Session-key derivation and reply-thread behavior are split across multiple code paths here.

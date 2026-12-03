@@ -300,7 +300,7 @@ func (s *CronStore) Update(id string, field string, value any) bool {
 	return s.updateFields(id, map[string]any{field: value}) == nil
 }
 
-func (s *CronStore) updateFields(id string, fields map[string]any) error {
+func (s *CronStore) updateFields(id string, fields map[string]any, checks ...func(*CronJob) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for index, job := range s.jobs {
@@ -319,6 +319,11 @@ func (s *CronStore) updateFields(id string, fields map[string]any) error {
 		}
 		if err := validateCronQueue(&next); err != nil {
 			return err
+		}
+		for _, check := range checks {
+			if err := check(&next); err != nil {
+				return err
+			}
 		}
 		s.jobs[index] = &next
 		if err := s.save(); err != nil {

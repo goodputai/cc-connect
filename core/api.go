@@ -402,38 +402,14 @@ func (s *APIServer) handleCronAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Resolve project: use provided, or pick single engine
-	project := req.Project
-	if project == "" {
-		s.mu.RLock()
-		if len(s.engines) == 1 {
-			for name := range s.engines {
-				project = name
-			}
-		}
-		s.mu.RUnlock()
-	}
-	if project == "" {
-		http.Error(w, "project is required (multiple projects configured)", http.StatusBadRequest)
+	registrations, err := s.scheduledSessions()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-
-	// Resolve session_key: use provided, or auto-detect from active sessions
-	sessionKey := req.SessionKey
-	if sessionKey == "" {
-		s.mu.RLock()
-		engine := s.engines[project]
-		s.mu.RUnlock()
-		if engine != nil {
-			keys := engine.ActiveSessionKeys()
-			if len(keys) == 1 {
-				sessionKey = keys[0]
-				slog.Debug("auto-detected session_key for cron job", "session_key", sessionKey)
-			}
-		}
-	}
-	if sessionKey == "" {
-		http.Error(w, "session_key is required: set CC_SESSION_KEY env, pass --session-key, or ensure exactly one active session exists", http.StatusBadRequest)
+	project, sessionKey, err := registrations.resolve(req.Project, req.SessionKey)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
@@ -587,7 +563,19 @@ func (s *APIServer) handleCronEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.cron.UpdateJob(req.ID, req.Field, req.Value); err != nil {
+	var err error
+	if req.Field == "project" || req.Field == "session_key" {
+		var registrations scheduledSessions
+		registrations, err = s.scheduledSessions()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		err = s.cron.Store().updateFields(req.ID, map[string]any{req.Field: req.Value}, registrations.checkCronBinding)
+	} else {
+		err = s.cron.UpdateJob(req.ID, req.Field, req.Value)
+	}
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -649,35 +637,14 @@ func (s *APIServer) handleTimerAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	project := req.Project
-	if project == "" {
-		s.mu.RLock()
-		if len(s.engines) == 1 {
-			for name := range s.engines {
-				project = name
-			}
-		}
-		s.mu.RUnlock()
-	}
-	if project == "" {
-		http.Error(w, "project is required (multiple projects configured)", http.StatusBadRequest)
+	registrations, err := s.scheduledSessions()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-
-	sessionKey := req.SessionKey
-	if sessionKey == "" {
-		s.mu.RLock()
-		engine := s.engines[project]
-		s.mu.RUnlock()
-		if engine != nil {
-			keys := engine.ActiveSessionKeys()
-			if len(keys) == 1 {
-				sessionKey = keys[0]
-			}
-		}
-	}
-	if sessionKey == "" {
-		http.Error(w, "session_key is required", http.StatusBadRequest)
+	project, sessionKey, err := registrations.resolve(req.Project, req.SessionKey)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 

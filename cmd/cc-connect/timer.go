@@ -406,7 +406,7 @@ Create a one-shot timer (fires once after the specified delay).
 
 Options:
   -p, --project <name>       Target project (auto-detected from CC_PROJECT env)
-  -s, --session-key <key>    Target session (auto-detected from CC_SESSION_KEY env)
+  -s, --session-key <key>    Target session (CC_SESSION_KEY or the project's only registered session)
   -d, --delay <duration>     Delay from now (e.g. 30m, 2h, 1h30m)
   -a, --at <time>            Absolute ISO time (e.g. 2026-05-16T09:00, local timezone)
       --prompt <text>        Task prompt (runs through agent)
