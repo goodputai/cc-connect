@@ -11155,27 +11155,51 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 	if n := e.clearDeferredMessageQueue(e.interactiveKeyForSessionKey(msg.SessionKey)); n > 0 {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgDeferredQueueCleared, n))
 	}
-	// /stop only tears down the live agent process; it preserves the stored
-	// AgentSessionID so the next message can --resume the conversation. This
-	// matches the card-button stop path (see executeCardAction "/stop"). The
-	// session-tracking write-back keeps AgentSessionID pointing at Claude's
-	// latest forked session, so resuming after /stop is safe and no longer
-	// triggers the recycling loop from issue #830.
-	iKey := e.interactiveKeyForSessionKey(msg.SessionKey)
-	if !e.stopInteractiveSession(iKey, p, msg.ReplyCtx) {
-		// Fallback: try suffix scan in case interactiveKeyForSessionKey
-		// resolved a different key than the one used to store the state
-		// (e.g. workspace binding lookup inconsistency).
-		if found := e.findInteractiveKeyForSession(msg.SessionKey); found != "" && found != iKey {
-			if e.stopInteractiveSession(found, p, msg.ReplyCtx) {
-				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
-				return
-			}
-		}
+	// Preserve the backend session ID for ordinary conversation resumption.
+	// A queue order stopped by the user has its own terminal outcome.
+	if !e.stopManualInteractiveSession(msg.SessionKey, e.interactiveKeyForSessionKey(msg.SessionKey)) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNoExecution))
 		return
 	}
 	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+}
+
+func (e *Engine) stopManualInteractiveSession(sessionKey, interactiveKey string) bool {
+	match := func(state *interactiveState) bool {
+		if state.queueTurn != nil {
+			state.queueTurn.markManualStop()
+		}
+		return true
+	}
+	// A queue order running in a fresh side session owns the foreground slot.
+	// Its backend has a distinct key, so the ordinary session may be idle.
+	e.interactiveMu.Lock()
+	var sideKey string
+	var side *interactiveState
+	for key, state := range e.interactiveStates {
+		if !strings.HasPrefix(key, interactiveKey+"#queue:") {
+			continue
+		}
+		state.mu.Lock()
+		active := !state.stopped && state.queueTurn != nil
+		state.mu.Unlock()
+		if active {
+			sideKey, side = key, state
+			break
+		}
+	}
+	e.interactiveMu.Unlock()
+	closed := func() {}
+	if side != nil && e.stopInteractiveSessionMatching(sideKey, true, func(state *interactiveState) bool {
+		return state == side && match(state)
+	}, closed) {
+		return true
+	}
+	if e.stopInteractiveSessionMatching(interactiveKey, true, match, closed) {
+		return true
+	}
+	found := e.findInteractiveKeyForSession(sessionKey)
+	return found != "" && found != interactiveKey && e.stopInteractiveSessionMatching(found, true, match, closed)
 }
 
 // cmdCancel stops the current execution and starts a fresh session.
@@ -13507,7 +13531,7 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 		}
 
 	case "/stop":
-		e.stopInteractiveSession(interactiveKey, nil, nil)
+		e.stopManualInteractiveSession(sessionKey, interactiveKey)
 
 	case "/heartbeat":
 		if e.heartbeatScheduler == nil {

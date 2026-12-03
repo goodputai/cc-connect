@@ -502,12 +502,14 @@ func (s *APIServer) queueSessions(instance string) []queueSession {
 	for name, engine := range engines {
 		for key, row := range engine.queueSessionSnapshot() {
 			row.Instance, row.Project, row.SessionKey = instance, name, key
-			row.Halted, _ = queueGroupHalted(key)
 			result = append(result, row)
 		}
 	}
 	if s.queueTurns != nil {
-		s.queueTurns.applySessions(result)
+		result = s.queueTurns.applySessions(instance, result)
+	}
+	for i := range result {
+		result[i].Halted, _ = queueGroupHalted(result[i].SessionKey)
 	}
 	sort.Slice(result, func(i, j int) bool {
 		if result[i].Project != result[j].Project {
