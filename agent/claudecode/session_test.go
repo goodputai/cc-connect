@@ -775,3 +775,35 @@ func TestHelperProcess(t *testing.T) {
 		os.Exit(2)
 	}
 }
+
+func TestClaudeResultCarriesOnlyCurrentTurnContextUsage(t *testing.T) {
+	cs := &claudeSession{ctx: context.Background(), events: make(chan core.Event, 4)}
+	cs.sessionID.Store("usage-test")
+	cs.handleAssistant(map[string]any{"message": map[string]any{
+		"usage": map[string]any{"input_tokens": float64(20), "cache_read_input_tokens": float64(100)},
+	}})
+	cs.handleResult(map[string]any{"result": "first finished"})
+	if got := (<-cs.events).ContextUsage; got == nil || got.UsedTokens != 120 {
+		t.Fatalf("first turn context usage = %+v, want 120", got)
+	}
+	cs.handleAssistant(map[string]any{"message": map[string]any{"content": []any{}}})
+	cs.handleResult(map[string]any{"result": "second finished", "usage": map[string]any{"input_tokens": float64(300)}})
+	if got := (<-cs.events).ContextUsage; got != nil {
+		t.Fatalf("turn without per-call usage inherited previous or aggregate usage: %+v", got)
+	}
+}
+
+func TestClaudeAskUserQuestionReportsToolUse(t *testing.T) {
+	cs := &claudeSession{ctx: context.Background(), events: make(chan core.Event, 2)}
+	cs.handleAssistant(map[string]any{"message": map[string]any{"content": []any{
+		map[string]any{"type": "tool_use", "name": "AskUserQuestion", "input": map[string]any{}},
+	}}})
+	select {
+	case got := <-cs.events:
+		if got.Type != core.EventToolUse || got.ToolName != "AskUserQuestion" {
+			t.Fatalf("question emitted %+v instead of a tool-use event", got)
+		}
+	default:
+		t.Fatal("AskUserQuestion was omitted from tool-step events")
+	}
+}

@@ -263,11 +263,17 @@ func (c *queueCenter) continueAfterAppendLocked(it *queueItem, body queueTurnRep
 
 func (c *queueCenter) finishQueueTurnLocked(it *queueItem, body queueTurnReport, late bool, views map[string]queueView) error {
 	receipt := body.QueueReceipt
+	stepLimited := body.Reason == queueReasonToolStepLimit
+	if stepLimited {
+		// A guard notice reports a terminal interruption, with no claim
+		// that appended or co-dispatched work was processed.
+		receipt = nil
+	}
 	readThrough := it.ReadThrough
 	if receipt != nil && !receipt.Invalid && receipt.ReadThrough <= it.appendOfferedThrough(false) {
 		readThrough = max(readThrough, receipt.ReadThrough)
 	}
-	if !c.disableAppend && it.appendCount() > readThrough {
+	if !stepLimited && !c.disableAppend && it.appendCount() > readThrough {
 		next := it.clone()
 		next.ReadThrough = readThrough
 		return c.continueAfterAppendLocked(next, body, views)
@@ -282,6 +288,18 @@ func (c *queueCenter) finishQueueTurnLocked(it *queueItem, body queueTurnReport,
 		next.assign(&queueSource{Instance: it.Instance, Project: it.Project, SessionKey: it.SessionKey})
 	}
 	next.ReadThrough = readThrough
+	if stepLimited && it.appendCount() > readThrough {
+		// Keep the original order and its append journal available for
+		// explicit append or reassignment. Keep dependents blocked.
+		// Verify the center's hold behavior before enabling executor guards.
+		// Disable guards and drain their reports before rolling back the center.
+		next.Status, next.Result, next.FinishedAt = queueStatusQueued, "", nil
+		next.DispatchedAt = nil
+		next.RetryHeld = true
+		next.LastError = fmt.Sprintf("超步数中止，追加已读 %d/%d，待改派", readThrough, it.appendCount())
+		next.note(c.now(), next.Status, next.LastError)
+		return c.finishWakeLocked(next, queueReasonToolStepLimit, suffix, true)
+	}
 	next.note(c.now(), next.Status, next.Result)
 	force := late || strings.TrimSpace(body.Reason) != ""
 	if receipt == nil || c.disableQueueBrief || it.Kind != queueKindOrder {

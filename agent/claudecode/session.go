@@ -50,8 +50,9 @@ type claudeSession struct {
 	activeModel atomic.Value // stores string
 
 	// usageMu guards lastUsage. Populated from the most recent result event.
-	usageMu   sync.Mutex
-	lastUsage *core.ContextUsage
+	usageMu      sync.Mutex
+	lastUsage    *core.ContextUsage
+	turnHasUsage bool
 
 	// gracefulStopTimeout is how long Close() waits for a clean exit
 	// (stdin close → Stop hooks → process exit) before escalating to
@@ -692,6 +693,7 @@ func (cs *claudeSession) handleAssistant(raw map[string]any) {
 			if cs.lastUsage != nil {
 				prevOutput = cs.lastUsage.OutputTokens
 			}
+			cs.turnHasUsage = true
 			cs.lastUsage = &core.ContextUsage{
 				UsedTokens:               used,
 				TotalTokens:              used + prevOutput,
@@ -718,9 +720,6 @@ func (cs *claudeSession) handleAssistant(raw map[string]any) {
 		switch contentType {
 		case "tool_use":
 			toolName, _ := item["name"].(string)
-			if toolName == "AskUserQuestion" {
-				continue
-			}
 			inputSummary := summarizeInput(toolName, item["input"])
 			evt := core.Event{Type: core.EventToolUse, ToolName: toolName, ToolInput: inputSummary}
 			select {
@@ -842,17 +841,24 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 	if usage, ok := raw["usage"].(map[string]any); ok {
 		inputTokens, outputTokens, cacheCreationTokens, cacheReadTokens = parseClaudeUsage(usage)
 	}
-	if outputTokens > 0 {
-		cs.usageMu.Lock()
-		if cs.lastUsage != nil {
+	cs.usageMu.Lock()
+	var turnUsage *core.ContextUsage
+	if cs.turnHasUsage {
+		if outputTokens > 0 {
 			cs.lastUsage.OutputTokens = outputTokens
 			cs.lastUsage.TotalTokens = cs.lastUsage.UsedTokens + outputTokens
 		}
-		cs.usageMu.Unlock()
+		snapshot := *cs.lastUsage
+		turnUsage = &snapshot
 	}
+	// A mid-turn compaction changes the window. The next response needs
+	// its own prompt snapshot as well.
+	cs.turnHasUsage = false
+	cs.usageMu.Unlock()
 
 	evt := core.Event{
 		Type:                     core.EventResult,
+		ContextUsage:             turnUsage,
 		Content:                  content,
 		SessionID:                cs.CurrentSessionID(),
 		Done:                     !isCompaction,
@@ -954,7 +960,7 @@ func (cs *claudeSession) handleControlRequest(raw map[string]any) {
 // SendMidTurn uses Claude Code's stream-json input to fold a user message into
 // the current turn at the next tool boundary, using the same attachment format.
 func (cs *claudeSession) SendMidTurn(prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
-	return cs.Send(prompt, messageID, images, files)
+	return cs.send(prompt, messageID, images, files)
 }
 
 // Send writes a user message (with optional images and files) to the Claude process stdin.
@@ -962,6 +968,13 @@ func (cs *claudeSession) SendMidTurn(prompt, messageID string, images []core.Ima
 // Files are saved to local temp files and referenced in the text prompt
 // so Claude Code can read them with its built-in tools.
 func (cs *claudeSession) Send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
+	cs.usageMu.Lock()
+	cs.turnHasUsage = false
+	cs.usageMu.Unlock()
+	return cs.send(prompt, messageID, images, files)
+}
+
+func (cs *claudeSession) send(prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
 	if !cs.alive.Load() {
 		return fmt.Errorf("session process is not running")
 	}

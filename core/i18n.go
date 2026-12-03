@@ -165,6 +165,7 @@ const (
 
 	MsgStarting                  MsgKey = "starting"
 	MsgThinking                  MsgKey = "thinking"
+	MsgToolStepLimit             MsgKey = "tool_step_limit"
 	MsgTool                      MsgKey = "tool"
 	MsgToolResult                MsgKey = "tool_result"
 	MsgToolResultFmtStatus       MsgKey = "tool_result_fmt_status"
@@ -676,6 +677,13 @@ var messages = map[MsgKey]map[Language]string{
 	MsgThinking: {
 		LangEnglish: "💭 %s",
 		LangChinese: "💭 %s",
+	},
+	MsgToolStepLimit: {
+		LangEnglish:            "This turn stopped after exceeding %d tool calls. 超步数，请把剩余执行写成令派给 codex。",
+		LangChinese:            "本回合工具调用已超过 %d 步，已中止。超步数，请把剩余执行写成令派给 codex。",
+		LangTraditionalChinese: "本回合工具呼叫已超過 %d 步，已中止。超步数，请把剩余执行写成令派给 codex。",
+		LangJapanese:           "ツール呼び出しが %d 回を超えたため、このターンを停止しました。超步数，请把剩余执行写成令派给 codex。",
+		LangSpanish:            "Turno detenido al superar %d llamadas a herramientas. 超步数，请把剩余执行写成令派给 codex。",
 	},
 	MsgTool: {
 		LangEnglish:            "🔧 **Tool #%d: %s**\n---\n%s",

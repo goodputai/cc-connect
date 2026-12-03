@@ -64,6 +64,11 @@ func (o *queueTurnObservation) recordReplyID(id string) {
 	o.mu.Unlock()
 }
 
+// The existing wire fields carry this outcome. Upgrade and verify the center
+// first: older centers automatically retry unread appends on this report.
+// Before rolling back the center, disable executor guards and drain in-flight reports.
+const queueReasonToolStepLimit = "tool_step_limit"
+
 // queueFinishStatus also validates completion reports from older executors.
 func queueFinishStatus(status, reason, content string) (string, string) {
 	if status != queueReportDone {

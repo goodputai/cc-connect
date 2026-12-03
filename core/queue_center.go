@@ -347,7 +347,7 @@ func (c *queueCenter) laneOrderLocked(lane string) []*queueItem {
 	var queued []*queueItem
 	replacementPriority := make(map[string]string)
 	for _, it := range c.items {
-		if it.Status == queueStatusQueued && it.Executor != nil && it.lane() == lane {
+		if it.Status == queueStatusQueued && !it.RetryHeld && it.Executor != nil && it.lane() == lane {
 			queued = append(queued, it)
 			if id := c.preemptReplacementLocked(it); id != "" {
 				priority := c.items[id].Priority
@@ -733,7 +733,11 @@ func (c *queueCenter) doneItem(it *queueItem, body queueTurnReport, evidencePref
 	next.Evidence = append(next.Evidence, evidencePrefix+next.Tail)
 	if w := strings.TrimSpace(body.Reason); w != "" {
 		next.CoalescedCompletions = nil
-		next.Evidence = append(next.Evidence, "警告："+w)
+		if w == queueReasonToolStepLimit {
+			next.Reason = w
+		} else {
+			next.Evidence = append(next.Evidence, "警告："+w)
+		}
 	}
 	return next
 }

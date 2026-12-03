@@ -305,12 +305,15 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		if executor == nil || next.lane() != it.lane() {
 			next.clearCompletionPreempt()
 		}
+		if next.RetryHeld && executor != nil {
+			next.LastError = ""
+		}
 		next.RetryHeld, next.CheckRestart, next.RestartPending = false, false, false
 		if executor != nil {
 			if strings.TrimSpace(next.Prompt) == "" {
 				return bad("an assigned item requires a prompt")
 			}
-			keepsLane := it.Executor != nil && it.lane() == next.lane()
+			keepsLane := !it.RetryHeld && it.Executor != nil && it.lane() == next.lane()
 			if !keepsLane && !queueLaneAdmits(c.laneOrderLocked(next.lane()), next.Priority) {
 				return nil, http.StatusTooManyRequests, errors.New("session queue is full")
 			}
@@ -337,7 +340,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		}
 		changed = append(changed, "state")
 	}
-	keepsQueuedLane := it.Status == queueStatusQueued && next.Status == queueStatusQueued &&
+	keepsQueuedLane := !it.RetryHeld && it.Status == queueStatusQueued && next.Status == queueStatusQueued &&
 		it.Executor != nil && next.Executor != nil && it.lane() == next.lane()
 	if keepsQueuedLane && isHighQueuePriority(it.Priority) && !isHighQueuePriority(next.Priority) &&
 		len(c.laneOrderLocked(next.lane())) > queueLaneNormalLimit {
