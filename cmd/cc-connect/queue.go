@@ -123,7 +123,7 @@ func runQueue(args []string) {
 func queueCommand(args []string, out io.Writer) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 		fmt.Fprintln(out, "Usage: cc-connect queue add|move|cancel|due|list|bottleneck|dag|trains|precheck [flags]")
-		fmt.Fprintln(out, "       cc-connect queue cancel <q_ID> --reason <reason> [--center URL]")
+		fmt.Fprintln(out, "       cc-connect queue cancel <q_ID> --reason <reason> [--center URL] [--board BOARD]")
 		return nil
 	}
 	cmd := args[0]
@@ -214,24 +214,11 @@ func queueCommand(args []string, out io.Writer) error {
 		f.StringVar(&baseBranch, "base-branch", "", "PR base branch")
 		f.StringVar(&headBranch, "head-branch", "", "PR head branch")
 	}
-	flags := args[1:]
-	if cmd == "cancel" && len(flags) > 0 && !strings.HasPrefix(flags[0], "-") {
-		id, flags = flags[0], flags[1:]
-	}
-	if err := f.Parse(flags); err != nil {
-		return err
-	}
-	positional := f.Args()
-	if cmd == "cancel" && id == "" && len(positional) == 1 {
-		id, positional = positional[0], nil
-	}
-	if len(positional) != 0 {
-		return fmt.Errorf("unexpected argument %q", positional[0])
-	}
-	if prNumber < 0 {
-		return errors.New("--pr must be >= 0")
-	}
 	if cmd == "cancel" {
+		var err error
+		if id, err = parseQueueCancel(f, args[1:]); err != nil {
+			return err
+		}
 		if len(id) <= len("q_") || !strings.HasPrefix(id, "q_") ||
 			strings.Trim(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != "" {
 			return errors.New("queue cancel requires a valid <q_ID>")
@@ -239,6 +226,16 @@ func queueCommand(args []string, out io.Writer) error {
 		if reason = strings.TrimSpace(reason); reason == "" {
 			return errors.New("--reason is required")
 		}
+	} else {
+		if err := f.Parse(args[1:]); err != nil {
+			return err
+		}
+		if f.NArg() != 0 {
+			return fmt.Errorf("unexpected argument %q", f.Arg(0))
+		}
+	}
+	if prNumber < 0 {
+		return errors.New("--pr must be >= 0")
 	}
 	if *board == "" && cmd != "bottleneck" && cmd != "cancel" && cmd != "dag" && cmd != "trains" && cmd != "precheck" {
 		return errors.New("--board is required")
@@ -437,6 +434,40 @@ func queueCommand(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "%s [%s] %s %s | %s\n", row.Item.ID, row.Item.displayStatus(), row.Item.Line, row.Item.Title, row.Reason)
 	}
 	return nil
+}
+
+// parseQueueCancel allows flag parsing to resume once after the item ID.
+func parseQueueCancel(f *flag.FlagSet, args []string) (string, error) {
+	var id string
+	var haveID bool
+	for len(args) > 0 {
+		if err := f.Parse(args); err != nil {
+			return "", err
+		}
+		rest := f.Args()
+		if len(rest) == 0 {
+			break
+		}
+		if haveID {
+			return "", fmt.Errorf("unexpected argument %q", rest[0])
+		}
+		id, haveID = rest[0], true
+		// All cancellation flags take one string value. Skip those values
+		// when looking for a standalone end-of-flags marker.
+		for i := 0; i < len(args)-len(rest); i++ {
+			if args[i] == "--" {
+				if len(rest) > 1 {
+					return "", fmt.Errorf("unexpected argument %q", rest[1])
+				}
+				return id, nil
+			}
+			if !strings.Contains(args[i], "=") {
+				i++
+			}
+		}
+		args = rest[1:]
+	}
+	return id, nil
 }
 
 func queueCommandWaits(value string) []string {

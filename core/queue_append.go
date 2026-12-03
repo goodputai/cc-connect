@@ -378,11 +378,14 @@ func (c *queueCenter) claimTakeoverStopLocked(it *queueItem) (queueStopRequest, 
 
 // stopSupersededTurn executes an already claimed stop without holding c.mu.
 func (c *queueCenter) stopSupersededTurn(ctx context.Context, instance string, req queueStopRequest) {
+	wakeScheduler := false
 	defer func() {
 		c.mu.Lock()
 		delete(c.takeoverStops, req.ItemID)
 		c.mu.Unlock()
-		c.signal()
+		if wakeScheduler {
+			c.signal()
+		}
 	}()
 	if ctx.Err() != nil {
 		return
@@ -391,11 +394,12 @@ func (c *queueCenter) stopSupersededTurn(ctx context.Context, instance string, r
 	stopCtx, cancel := context.WithTimeout(ctx, queueHTTPTimeout)
 	err := c.stopTurn(stopCtx, instance, req)
 	cancel()
+	accepted := err == nil || errors.Is(err, errQueueStopPending)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	current := c.items[req.ItemID]
-	if !matchesTakeoverStop(current, req) || (err != nil && ctx.Err() != nil) {
+	if !matchesTakeoverStop(current, req) || (!accepted && ctx.Err() != nil) {
 		return
 	}
 	next := current.clone()
@@ -405,15 +409,19 @@ func (c *queueCenter) stopSupersededTurn(ctx context.Context, instance string, r
 	}
 	note := action + " accepted"
 	var wakes []queuePendingWake
-	if err == nil {
+	if accepted {
 		next.TakeoverStopAccepted = true
 		next.CancelStopPending, next.StopRecheckAfter = false, nil
 		next.PreemptStopAttempt, next.PreemptStopTurnID = "", ""
 	} else {
 		next.TakeoverStopFailures++
 		if next.CancelStopPending {
-			now := c.now()
-			next.StopRecheckAfter = &now
+			interval := c.tick
+			if interval <= 0 {
+				interval = queuePollInterval
+			}
+			recheck := c.now().Add(interval)
+			next.StopRecheckAfter = &recheck
 		}
 		note = fmt.Sprintf("%s failed (%d/%d): %v", action, next.TakeoverStopFailures, takeoverStopRetryLimit, err)
 		if next.TakeoverStopFailures == takeoverStopRetryLimit {
@@ -429,10 +437,19 @@ func (c *queueCenter) stopSupersededTurn(ctx context.Context, instance string, r
 		}
 	}
 	next.note(c.now(), next.Status, note)
-	if storeErr := c.commitWakesLocked(note, []*queueItem{next}, wakes); storeErr != nil {
-		slog.Warn("queue takeover stop outcome not persisted", "item_id", req.ItemID, "error", storeErr)
+	var storeErr error
+	if len(wakes) == 0 {
+		// Intermediate failures are retried by the scheduler tick. Do not
+		// wake it from the commit while a local view is being regenerated.
+		storeErr = c.commitLocked(note, next)
+	} else {
+		storeErr = c.commitWakesLocked(note, []*queueItem{next}, wakes)
+	}
+	if storeErr != nil {
+		slog.Warn("queue forced stop outcome not persisted", "item_id", req.ItemID, "error", storeErr)
 		return
 	}
+	wakeScheduler = accepted || next.TakeoverStopFailures == takeoverStopRetryLimit
 	if next.TakeoverStopFailures == takeoverStopRetryLimit {
 		slog.Warn("queue takeover stop retry limit reached", "item_id", req.ItemID, "turn_id", req.TurnID, "error", err)
 	}
