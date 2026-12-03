@@ -82,16 +82,13 @@ func (c *queueCenter) takeoverStopFromViewLocked(it *queueItem, view queueView) 
 		return nil
 	}
 	if it.CancelStopPending {
-		// A live local view can be refreshed as quickly as the scheduler
-		// can loop. Wait for the deadline and for a view fetched after it.
-		if it.StopRecheckAfter != nil && (c.now().Before(*it.StopRecheckAfter) ||
-			view.FetchedAt == nil || !view.FetchedAt.After(*it.StopRecheckAfter)) {
-			return nil
-		}
 		if it.TurnID != "" && it.TakeoverStopFailures == 0 {
 			// The first request can use the start acknowledgement even
 			// when the cached session view still predates dispatch.
 			return it
+		}
+		if !cancelledStopRecheckReady(it, view, c.now()) {
+			return nil
 		}
 	}
 	row, ok := view.session(it.Project, it.SessionKey)
