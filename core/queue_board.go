@@ -595,7 +595,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 			return nil, http.StatusBadRequest, err
 		}
 		if reconciledStale == "" {
-			next.prepareCancelledStop(it)
+			c.prepareCancelledStop(next, it)
 		}
 		if err := c.cancelDependenciesLocked(next, note, views); err != nil {
 			return nil, http.StatusServiceUnavailable, fmt.Errorf("queue state not persisted: %w", err)

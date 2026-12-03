@@ -416,12 +416,7 @@ func (c *queueCenter) stopSupersededTurn(ctx context.Context, instance string, r
 	} else {
 		next.TakeoverStopFailures++
 		if next.CancelStopPending {
-			interval := c.tick
-			if interval <= 0 {
-				interval = queuePollInterval
-			}
-			recheck := c.now().Add(interval)
-			next.StopRecheckAfter = &recheck
+			next.StopRecheckAfter = c.nextCancelledStopRecheck(c.now())
 		}
 		note = fmt.Sprintf("%s failed (%d/%d): %v", action, next.TakeoverStopFailures, takeoverStopRetryLimit, err)
 		if next.TakeoverStopFailures == takeoverStopRetryLimit {
