@@ -188,6 +188,9 @@ type queuePatchRequest struct {
 }
 
 func (c *queueCenter) cancel(id, reason string) (*queueItem, int, error) {
+	if strings.TrimSpace(reason) == "" {
+		return nil, http.StatusBadRequest, errors.New("cancellation requires a reason")
+	}
 	return c.patch(id, queuePatchRequest{State: queueStatusCancelled, Reason: reason})
 }
 
@@ -213,6 +216,9 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	}
 	var executor *queueSource
 	if req.Executor != nil {
+		if req.State == queueStatusCancelled {
+			return bad("cannot change executor while cancelling")
+		}
 		if err := json.Unmarshal(req.Executor, &executor); err != nil || (executor != nil && !queueTargetValid(executor)) {
 			return bad("executor must have instance, project and session_key")
 		}
@@ -235,11 +241,15 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		return nil, http.StatusNotFound, errors.New("item not found")
 	}
 	conflict := func(text string) (*queueItem, int, error) { return nil, http.StatusConflict, errors.New(text) }
+	if it.Status == queueStatusCancelled && req.State == queueStatusCancelled {
+		// Repeat cancellations acknowledge the original outcome and reason.
+		return it.clone(), http.StatusOK, nil
+	}
 	if it.Status == queueStatusDone || it.Status == queueStatusCancelled {
 		return conflict("finished items cannot be changed")
 	}
 	if it.Status == queueStatusRunning && it.DispatchedAt != nil &&
-		(req.State != "" || req.Prompt != nil || req.Priority != nil || req.Executor != nil || req.WaitsOn != nil) {
+		((req.State != "" && req.State != queueStatusCancelled) || req.Prompt != nil || req.Priority != nil || req.Executor != nil || req.WaitsOn != nil) {
 		return conflict("turn is running; use /stop")
 	}
 	if req.State == queueStatusRunning && it.Status == queueStatusQueued && (it.Executor != nil || executor != nil) {
@@ -320,7 +330,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		}
 		changed = append(changed, "executor")
 	}
-	if req.State != "" && req.State != next.Status {
+	if req.State != "" && req.State != queueStatusCancelled && req.State != next.Status {
 		next.Status = req.State
 		next.clearCompletionPreempt()
 		next.CoalescedCompletions = nil
@@ -332,11 +342,6 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 			next.StartedAt = nil
 		case queueStatusDone:
 			next.Result, next.FinishedAt, next.Reason = queueResultDelivered, &now, reason
-		case queueStatusCancelled:
-			next.FinishedAt, next.Reason = &now, reason
-			if reason == "" {
-				next.Reason = added[0]
-			}
 		}
 		changed = append(changed, "state")
 	}
@@ -353,6 +358,17 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	if err := next.validateBoard(); err != nil {
 		return nil, http.StatusBadRequest, err
 	}
+	if req.State == queueStatusCancelled {
+		if reason == "" {
+			reason = added[0]
+		}
+		note := c.markCancelled(next, reason)
+		next.prepareCancelledStop(it)
+		if err := c.cancelDependenciesLocked(next, note, views); err != nil {
+			return nil, http.StatusServiceUnavailable, fmt.Errorf("queue state not persisted: %w", err)
+		}
+		return next.clone(), http.StatusOK, nil
+	}
 	if len(changed) == 0 {
 		return it.clone(), http.StatusOK, nil
 	}
@@ -360,8 +376,6 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	next.note(now, next.Status, note)
 	var err error
 	switch req.State {
-	case queueStatusCancelled:
-		err = c.cancelDependenciesLocked(next, note, views)
 	case queueStatusDone:
 		err = c.finishLocked(next, note)
 	default:

@@ -120,6 +120,7 @@ type queueItem struct {
 	Batch                 string               `json:"batch,omitempty"`
 	TakeoverStopFailures  int                  `json:"takeover_stop_failures,omitempty"`
 	TakeoverStopAccepted  bool                 `json:"takeover_stop_accepted,omitempty"`
+	CancelStopPending     bool                 `json:"cancel_stop_pending,omitempty"`
 	SupersededBy          string               `json:"superseded_by,omitempty"`
 	PreemptedBy           string               `json:"preempted_by,omitempty"`
 	PreemptStopAttempt    string               `json:"preempt_stop_attempt,omitempty"`
@@ -787,6 +788,12 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 	if it == nil {
 		return http.StatusNotFound, errors.New("item not found")
 	}
+	if it.Status == queueStatusCancelled {
+		if err := c.reconcileCancelledTurnLocked(it, event, body); err != nil {
+			return http.StatusServiceUnavailable, err
+		}
+		return http.StatusOK, nil
+	}
 	if event == "finished" && body.Status == queueReportDone && lateAfterLostFinish(it, body) {
 		if body.QueueReceipt == nil && it.appendCount() == 0 {
 			return c.acceptLateDoneLocked(it, body)
@@ -804,6 +811,15 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 	}
 	var err error
 	switch {
+	case event == "finished" && body.Status == queueReportFailed && body.Reason == queueReasonManualStop:
+		if body.Attempt != "" && body.Attempt == it.Attempt && body.TurnID != "" {
+			next := it.clone()
+			next.TurnID = body.TurnID
+			const reason = "manual /stop"
+			note := c.markCancelled(next, reason)
+			next.Evidence = queueEvidence(next.Evidence, nil, reason)
+			err = c.cancelDependenciesLocked(next, note, views)
+		}
 	// A matching terminal failure confirms the turn ended, even when
 	// stopping the agent process raced with another interruption.
 	case event == "finished" && body.Status == queueReportFailed && it.StopRequestedAt != nil &&
@@ -863,7 +879,7 @@ func (c *queueCenter) step(ctx context.Context) {
 				takeovers = append(takeovers, claimedStop{active.Instance, req})
 			}
 		}
-		if it.PreemptStopAttempt != "" && (c.inflight[it.ID] || c.takeoverStops[it.ID]) {
+		if (it.PreemptStopAttempt != "" || it.CancelStopPending) && (c.inflight[it.ID] || c.takeoverStops[it.ID]) {
 			// Do not dispatch while the old start or stop RPC can still update this receipt.
 			busy[it.lane()] = true
 		}
@@ -1064,6 +1080,20 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 		if claimed {
 			c.stopSupersededTurn(ctx, stop.Instance, req)
 		}
+		return
+	}
+	if it != nil && it.Status == queueStatusCancelled && it.CancelStopPending && it.Attempt == snapshot.Attempt {
+		if err == nil {
+			// Cancel can beat the start response. Reconcile and stop only the
+			// attempt that was actually accepted by the executor.
+			report.Attempt = snapshot.Attempt
+			if err := c.reconcileCancelledTurnLocked(it, "started", report); err != nil {
+				slog.Warn("queue cancelled start not persisted", "item_id", it.ID, "error", err)
+			}
+		}
+		delete(c.inflight, snapshot.ID)
+		c.mu.Unlock()
+		c.signal()
 		return
 	}
 	defer c.mu.Unlock()

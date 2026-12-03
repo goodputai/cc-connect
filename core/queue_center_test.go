@@ -458,12 +458,13 @@ func TestQueueCenterCancelAndPatch(t *testing.T) {
 	running := e.mustEnqueue("C1")
 	e.c.step(context.Background())
 	queued := e.mustEnqueue("C2")
-	if _, code, _ := e.c.cancel(running, "operator cancelled"); code != http.StatusConflict {
-		t.Fatalf("cancel running: HTTP %d, want 409", code)
-	}
 	prompt, high := "new prompt", "high"
 	if _, code, _ := e.c.patch(running, queuePatchRequest{Prompt: &prompt}); code != http.StatusConflict {
 		t.Fatalf("patch running: HTTP %d, want 409", code)
+	}
+	if it, code, _ := e.c.cancel(running, "operator cancelled"); code != http.StatusOK ||
+		it.Status != queueStatusCancelled || !it.CancelStopPending {
+		t.Fatalf("cancel running: HTTP %d %+v", code, it)
 	}
 	it, code, _ := e.c.patch(queued, queuePatchRequest{Prompt: &prompt, Priority: &high})
 	if code != http.StatusOK || it.Prompt != prompt || it.Priority != "P0" ||
@@ -473,8 +474,10 @@ func TestQueueCenterCancelAndPatch(t *testing.T) {
 	if _, code, _ := e.c.cancel(queued, "operator cancelled"); code != http.StatusOK || e.status(queued) != queueStatusCancelled {
 		t.Fatalf("cancel queued: HTTP %d status %s", code, e.status(queued))
 	}
-	if _, code, _ := e.c.cancel(queued, "operator cancelled"); code != http.StatusConflict {
-		t.Fatalf("cancel again: HTTP %d, want 409", code)
+	before := e.c.lookup(queued)
+	if after, code, _ := e.c.cancel(queued, "different retry reason"); code != http.StatusOK ||
+		after.Revision != before.Revision || after.Reason != before.Reason {
+		t.Fatalf("cancel again changed the original result: HTTP %d %+v", code, after)
 	}
 }
 

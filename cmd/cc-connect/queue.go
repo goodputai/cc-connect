@@ -86,6 +86,21 @@ func (c *queueCommandClient) call(method, path string, payload any) (json.RawMes
 	return raw, nil
 }
 
+func (c *queueCommandClient) itemOnBoard(path, id, board string) (queueCommandItem, error) {
+	var item queueCommandItem
+	raw, err := c.call(http.MethodGet, path, nil)
+	if err != nil {
+		return item, err
+	}
+	if err := json.Unmarshal(raw, &item); err != nil {
+		return item, err
+	}
+	if item.Board != board {
+		return item, fmt.Errorf("item %s is on board %q", id, item.Board)
+	}
+	return item, nil
+}
+
 func runQueue(args []string) {
 	if err := queueCommand(args, os.Stdout); err != nil && !errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, err)
@@ -96,6 +111,7 @@ func runQueue(args []string) {
 func queueCommand(args []string, out io.Writer) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 		fmt.Fprintln(out, "Usage: cc-connect queue add|move|due|list|bottleneck [flags]")
+		fmt.Fprintln(out, "       cc-connect queue cancel <q_ID> --reason <reason> [--center URL]")
 		return nil
 	}
 	cmd := args[0]
@@ -123,6 +139,8 @@ func queueCommand(args []string, out io.Writer) error {
 		f.StringVar(&state, "to", "", "new state (待办, 进行中, 完成 or 取消)")
 		f.StringVar(&evidence, "evidence", "", "completion evidence or cancellation reason")
 		f.StringVar(&waiting, "waiting", "", "dependency IDs, comma-separated")
+	case "cancel":
+		f.StringVar(&reason, "reason", "", "why the item is being cancelled (required)")
 	case "due":
 		f.StringVar(&id, "id", "", "item ID")
 		f.StringVar(&due, "due", "", "new due date (Beijing YYYY-MM-DD HH:MM or RFC3339)")
@@ -146,13 +164,30 @@ func queueCommand(args []string, out io.Writer) error {
 		f.StringVar(&session, "session", "", "executor session key")
 		f.StringVar(&prompt, "prompt", "", "instructions to send to the executor")
 	}
-	if err := f.Parse(args[1:]); err != nil {
+	flags := args[1:]
+	if cmd == "cancel" && len(flags) > 0 && !strings.HasPrefix(flags[0], "-") {
+		id, flags = flags[0], flags[1:]
+	}
+	if err := f.Parse(flags); err != nil {
 		return err
 	}
-	if f.NArg() != 0 {
-		return fmt.Errorf("unexpected argument %q", f.Arg(0))
+	positional := f.Args()
+	if cmd == "cancel" && id == "" && len(positional) == 1 {
+		id, positional = positional[0], nil
 	}
-	if *board == "" && cmd != "bottleneck" {
+	if len(positional) != 0 {
+		return fmt.Errorf("unexpected argument %q", positional[0])
+	}
+	if cmd == "cancel" {
+		if len(id) <= len("q_") || !strings.HasPrefix(id, "q_") ||
+			strings.Trim(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != "" {
+			return errors.New("queue cancel requires a valid <q_ID>")
+		}
+		if reason = strings.TrimSpace(reason); reason == "" {
+			return errors.New("--reason is required")
+		}
+	}
+	if *board == "" && cmd != "bottleneck" && cmd != "cancel" {
 		return errors.New("--board is required")
 	}
 	var executor map[string]string
@@ -198,21 +233,26 @@ func queueCommand(args []string, out io.Writer) error {
 		}
 		fmt.Fprintln(out, item.ID)
 		return nil
+	case "cancel":
+		path := "items/" + url.PathEscape(id)
+		if *board != "" {
+			if _, err := client.itemOnBoard(path, id, *board); err != nil {
+				return err
+			}
+		}
+		if _, err := client.call(http.MethodPost, path+"/cancel", map[string]string{"reason": reason}); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, id)
+		return nil
 	case "move", "due":
 		if id == "" {
 			return errors.New("--id is required")
 		}
 		path := "items/" + url.PathEscape(id)
-		raw, err := client.call(http.MethodGet, path, nil)
+		prior, err := client.itemOnBoard(path, id, *board)
 		if err != nil {
 			return err
-		}
-		var prior queueCommandItem
-		if err := json.Unmarshal(raw, &prior); err != nil {
-			return err
-		}
-		if prior.Board != *board {
-			return fmt.Errorf("item %s is on board %q", id, prior.Board)
 		}
 		body := map[string]any{}
 		if cmd == "move" {
