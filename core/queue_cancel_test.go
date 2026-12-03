@@ -541,3 +541,242 @@ func TestQueueManualStopCancelsDependencyViaChatOrCard(t *testing.T) {
 		})
 	}
 }
+
+func TestQueueCancelConvergesBeforeDispatch(t *testing.T) {
+	ctx := context.Background()
+	env := newQCEnv(t, t.TempDir())
+	id := env.mustEnqueue("cancel before dispatch goroutine")
+	follow := env.mustEnqueue("successor")
+	var dispatch func()
+	env.c.spawn = func(fn func()) { dispatch = fn }
+	env.c.step(ctx)
+	if dispatch == nil {
+		t.Fatal("scheduler did not reserve the first dispatch")
+	}
+	env.c.spawn = func(fn func()) { fn() }
+	cancelForObservationTest(t, env, id)
+	env.advance(2 * env.c.tick)
+	env.c.step(ctx)
+	assertCancelHoldsSuccessor(t, env, id, follow)
+
+	dispatch()
+	if sent := env.sentIDs(); len(sent) != 0 {
+		t.Fatalf("cancelled dispatch sent a start request: %v", sent)
+	}
+	env.advance(env.c.tick + time.Nanosecond)
+	assertCancelReleasesSuccessor(t, env, id, follow)
+}
+
+func TestQueueCancelConvergesAfterExecutorLosesTurn(t *testing.T) {
+	ctx := context.Background()
+	env := newQCEnv(t, t.TempDir())
+	id := env.mustEnqueue("running before executor restart")
+	env.c.step(ctx)
+	follow := env.mustEnqueue("successor")
+	calls := 0
+	env.c.stopTurn = func(_ context.Context, _ string, req queueStopRequest) error {
+		calls++
+		if req.ItemID != id {
+			t.Fatalf("stop targeted %s, want %s", req.ItemID, id)
+		}
+		return errQueueTurnChanged
+	}
+	cancelForObservationTest(t, env, id)
+	env.idle(qcProject, qcKey)
+	env.c.step(ctx)
+	if it := env.c.lookup(id); calls != 1 || it.TakeoverStopFailures != 1 || it.StopRecheckAfter == nil {
+		t.Fatalf("expected a failed first stop with a retry deadline: calls=%d, item=%+v", calls, it)
+	}
+	fetch := env.c.views
+	stale := fetch()
+	env.advance(env.c.tick)
+	env.c.step(ctx)
+	assertCancelHoldsSuccessor(t, env, id, follow)
+
+	env.advance(time.Nanosecond)
+	env.c.views = func() map[string]queueView { return stale }
+	env.c.step(ctx)
+	assertCancelHoldsSuccessor(t, env, id, follow)
+
+	env.c.views = func() map[string]queueView {
+		views := fetch()
+		view := views[qcLocal]
+		// Even a timestamped view cannot attest to absence while disconnected.
+		view.Reachable = false
+		views[qcLocal] = view
+		return views
+	}
+	env.c.step(ctx)
+	assertCancelHoldsSuccessor(t, env, id, follow)
+
+	env.c.views = fetch
+	env.busy(qcProject, qcKey, id) // a matching row with no turn ID
+	env.c.step(ctx)
+	assertCancelHoldsSuccessor(t, env, id, follow)
+	env.idle(qcProject, qcKey)
+	assertCancelReleasesSuccessor(t, env, id, follow)
+	if calls != 1 {
+		t.Fatalf("stop resent against an absent or incomplete turn: %d calls", calls)
+	}
+}
+
+func TestQueueCancelConvergesAfterAmbiguousStart(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		err    error
+	}{
+		{"server error", http.StatusBadGateway, fmt.Errorf("executor unavailable")},
+		{"timeout", 0, context.DeadlineExceeded},
+		{"missing turn ID", http.StatusAccepted, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			env := newQCEnv(t, t.TempDir())
+			id := env.mustEnqueue("uncertain start")
+			follow := env.mustEnqueue("successor")
+			start, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			startTurn := env.c.startTurn
+			env.c.startTurn = func(ctx context.Context, instance string, req queueTurnRequest) (queueTurnReport, int, error) {
+				if req.ItemID != id {
+					return startTurn(ctx, instance, req)
+				}
+				close(start)
+				<-release
+				return queueTurnReport{}, tc.status, tc.err
+			}
+			go func() {
+				defer close(done)
+				env.c.step(ctx)
+			}()
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+				<-done
+			}()
+			select {
+			case <-start:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no start RPC")
+			}
+			cancelForObservationTest(t, env, id)
+			env.advance(2 * env.c.tick)
+			env.c.step(ctx)
+			assertCancelHoldsSuccessor(t, env, id, follow)
+			close(release)
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("start RPC did not settle")
+			}
+			env.c.step(ctx)
+			assertCancelHoldsSuccessor(t, env, id, follow)
+			env.advance(env.c.tick + time.Nanosecond)
+			assertCancelReleasesSuccessor(t, env, id, follow)
+		})
+	}
+}
+
+func TestQueueCancelConvergesAfterLegacyWALReplay(t *testing.T) {
+	for _, known := range []bool{false, true} {
+		t.Run(fmt.Sprintf("known_turn_%t", known), func(t *testing.T) {
+			ctx := context.Background()
+			env := newQCEnv(t, t.TempDir())
+			id := env.mustEnqueue("cancel stored in legacy WAL")
+			env.c.step(ctx)
+			follow := env.mustEnqueue("successor")
+			cancelForObservationTest(t, env, id)
+
+			env.c.mu.Lock()
+			legacy := env.c.items[id].clone()
+			legacy.StopRecheckAfter = nil
+			if known {
+				legacy.TakeoverStopFailures = 1
+			} else {
+				legacy.TurnID = ""
+			}
+			err := env.c.commitLocked("legacy cancelled turn", legacy)
+			env.c.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			restarted := newQCEnv(t, env.c.dir)
+			if item := restarted.c.lookup(id); !item.CancelStopPending || item.StopRecheckAfter != nil {
+				t.Fatalf("test did not replay the legacy stop intent: %+v", item)
+			}
+			restarted.c.step(ctx)
+			assertCancelHoldsSuccessor(t, restarted, id, follow)
+			if deadline := restarted.c.lookup(id).StopRecheckAfter; deadline == nil || !deadline.After(restarted.c.now()) {
+				t.Fatalf("legacy WAL entry lacks a future observation deadline: %v", deadline)
+			}
+			// An executor can omit a logical session after deletion. The
+			// new snapshot still exposes it for as long as it owns the turn.
+			delete(restarted.rows, qcProject+"\x00"+qcKey)
+			restarted.advance(restarted.c.tick + time.Nanosecond)
+			assertCancelReleasesSuccessor(t, restarted, id, follow)
+			replayed := newQCEnv(t, restarted.c.dir)
+			if item := replayed.c.lookup(id); item.CancelStopPending || item.StopRecheckAfter != nil ||
+				item.Status != queueStatusCancelled || replayed.status(follow) != queueStatusDone {
+				t.Fatalf("cancellation convergence did not survive WAL replay: %+v", item)
+			}
+		})
+	}
+}
+
+func TestQueueExecutorSnapshotRetainsTurnWithoutLogicalRow(t *testing.T) {
+	started := time.Now()
+	executor := &queueExecutor{items: map[string]*queueExecution{
+		"q_active": {
+			request:     queueTurnRequest{ItemID: "q_active", Project: qcProject, SessionKey: qcKey},
+			start:       queueTurnReport{TurnID: "t_active", StartedAt: started},
+			observation: &queueTurnObservation{lastEventAt: started},
+		},
+	}}
+	server := &APIServer{queueTurns: executor}
+	rows := server.queueSessions(qcLocal)
+	if len(rows) != 1 {
+		t.Fatalf("snapshot lost the executor's turn without a manager row: %+v", rows)
+	}
+	row := rows[0]
+	if row.Instance != qcLocal || row.Project != qcProject || row.SessionKey != qcKey ||
+		row.ItemID != "q_active" || row.TurnID != "t_active" || row.State != "busy" || row.TurnSource != "center" ||
+		row.TurnStartedAt == nil || !row.TurnStartedAt.Equal(started) || row.LastEventAt == nil || !row.LastEventAt.Equal(started) {
+		t.Fatalf("synthetic executor row has incomplete turn identity: %+v", row)
+	}
+}
+
+func cancelForObservationTest(t *testing.T, env *qcEnv, id string) {
+	t.Helper()
+	item, code, err := env.c.cancel(id, "withdrawn while executor status is uncertain")
+	if code != http.StatusOK || err != nil || !item.CancelStopPending || item.Status != queueStatusCancelled {
+		t.Fatalf("cancel failed to persist stop intent: HTTP %d %v %+v", code, err, item)
+	}
+}
+
+func assertCancelHoldsSuccessor(t *testing.T, env *qcEnv, id, follow string) {
+	t.Helper()
+	item := env.c.lookup(id)
+	if !item.CancelStopPending || env.status(follow) != queueStatusQueued {
+		t.Fatalf("lane released before the original turn could be ruled out: pending=%t successor=%s",
+			item.CancelStopPending, env.status(follow))
+	}
+}
+
+func assertCancelReleasesSuccessor(t *testing.T, env *qcEnv, id, follow string) {
+	t.Helper()
+	env.c.step(context.Background())
+	item := env.c.lookup(id)
+	if item.Status != queueStatusCancelled || item.CancelStopPending || item.StopRecheckAfter != nil ||
+		env.status(follow) != queueStatusRunning {
+		t.Fatalf("fresh executor view did not release lane: cancelled status=%s pending=%t successor=%s sent=%v",
+			item.Status, item.CancelStopPending, env.status(follow), env.sentIDs())
+	}
+	env.finish(follow, queueReportDone, "successor completed")
+	if env.status(follow) != queueStatusDone {
+		t.Fatalf("successor did not complete: %+v", env.c.lookup(follow))
+	}
+}

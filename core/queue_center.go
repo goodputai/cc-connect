@@ -874,7 +874,9 @@ func (c *queueCenter) step(ctx context.Context) {
 	sessionStops := c.sessionStallsLocked(items, views, now)
 	busy := make(map[string]bool)
 	for _, it := range items {
-		if active := c.takeoverStopFromViewLocked(it, views[it.Instance]); active != nil {
+		view := views[it.Instance]
+		it = c.reconcileCancelledStopViewLocked(it, view, now)
+		if active := c.takeoverStopFromViewLocked(it, view); active != nil {
 			if req, ok := c.claimTakeoverStopLocked(active); ok {
 				takeovers = append(takeovers, claimedStop{active.Instance, req})
 			}
@@ -891,7 +893,7 @@ func (c *queueCenter) step(ctx context.Context) {
 		if it.Status != queueStatusRunning || it.Executor == nil || it.DispatchedAt == nil {
 			continue
 		}
-		if c.checkRunningLocked(it, views[it.Instance], now) {
+		if c.checkRunningLocked(it, view, now) {
 			continue
 		}
 		if c.updateStallLocked(it, views, now) {
@@ -899,7 +901,6 @@ func (c *queueCenter) step(ctx context.Context) {
 		}
 		busy[it.lane()] = true
 		if it.StartedAt == nil && !c.inflight[it.ID] {
-			view := views[it.Instance]
 			if !view.Reachable {
 				continue
 			}
@@ -1024,6 +1025,11 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 	c.mu.Lock()
 	current := c.items[snapshot.ID]
 	if current == nil || current.Status != queueStatusRunning || current.Attempt != snapshot.Attempt {
+		if current != nil && current.CancelStopPending && current.Attempt == snapshot.Attempt && current.TurnID == "" {
+			// This launch did not send a start request, but an earlier
+			// request for the same attempt may have been ambiguous.
+			c.deferCancelledStopRecheckLocked(current, c.now())
+		}
 		delete(c.inflight, snapshot.ID)
 		c.mu.Unlock()
 		return
@@ -1085,19 +1091,24 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 		return
 	}
 	if it != nil && it.Status == queueStatusCancelled && it.CancelStopPending && it.Attempt == snapshot.Attempt {
-		if err == nil {
+		switch {
+		case err == nil && report.TurnID != "":
 			// Cancel can beat the start response. Reconcile and stop only the
 			// attempt that was actually accepted by the executor.
 			report.Attempt = snapshot.Attempt
 			if err := c.reconcileCancelledTurnLocked(it, "started", report); err != nil {
 				slog.Warn("queue cancelled start not persisted", "item_id", it.ID, "error", err)
 			}
-		} else if status >= http.StatusBadRequest && status < http.StatusInternalServerError && it.TurnID == "" {
+		case err != nil && status >= http.StatusBadRequest && status < http.StatusInternalServerError && it.TurnID == "":
 			next := it.clone()
 			next.CancelStopPending, next.StopRecheckAfter = false, nil
 			if storeErr := c.commitLocked("cancelled start rejected", next); storeErr != nil {
 				slog.Warn("queue cancelled start rejection not persisted", "item_id", it.ID, "error", storeErr)
 			}
+		case it.TurnID == "":
+			// A snapshot fetched while the start was outstanding cannot
+			// establish absence. Recheck from when the request settled.
+			c.deferCancelledStopRecheckLocked(it, c.now())
 		}
 		delete(c.inflight, snapshot.ID)
 		c.mu.Unlock()
