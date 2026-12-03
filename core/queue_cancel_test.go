@@ -265,9 +265,279 @@ func TestQueueCancelStopRetriesAfterFreshObservation(t *testing.T) {
 	if calls != 1 || env.status(id) != queueStatusCancelled {
 		t.Fatalf("cancel retried against stale session view: %d calls", calls)
 	}
-	env.advance(time.Second)
+	fetch := env.c.views
+	stale := fetch()
+	env.advance(env.c.tick)
+	env.c.views = func() map[string]queueView { return stale }
+	env.c.step(context.Background())
+	if calls != 1 {
+		t.Fatal("deadline alone allowed a retry with an older fleet view")
+	}
+	env.c.views = fetch
+	env.c.step(context.Background())
+	if calls != 1 {
+		t.Fatal("a view stamped exactly at the deadline allowed a retry")
+	}
+	env.advance(time.Nanosecond)
 	env.c.step(context.Background())
 	if it := env.c.lookup(id); calls != 2 || it.CancelStopPending || !it.TakeoverStopAccepted || it.Status != queueStatusCancelled {
 		t.Fatalf("fresh view did not settle the force stop: %d calls, %+v", calls, it)
+	}
+}
+
+func TestQueueCancelStartingTurnUsesTickWithLiveLocalViews(t *testing.T) {
+	env := newQCEnv(t, t.TempDir())
+	id := env.mustEnqueue("starting backend")
+	env.c.step(context.Background())
+	active := env.c.lookup(id)
+	env.mu.Lock()
+	env.rows[qcProject+"\x00"+qcKey] = queueSession{
+		Project: qcProject, SessionKey: qcKey, State: "busy", ItemID: id, TurnID: active.TurnID,
+	}
+	env.mu.Unlock()
+	views := env.c.views
+	env.c.views = func() map[string]queueView {
+		// As with a local center, every read creates a fresh FetchedAt,
+		// even when the executor is still registering the same backend.
+		env.advance(time.Microsecond)
+		return views()
+	}
+
+	var calls []time.Time
+	backendReady, backendStopped := false, false
+	env.c.stopTurn = func(_ context.Context, _ string, req queueStopRequest) error {
+		if req.Attempt != active.Attempt || req.TurnID != active.TurnID {
+			t.Fatalf("stop targeted another turn: %+v", req)
+		}
+		calls = append(calls, env.c.now())
+		if !backendReady {
+			return errQueueTurnChanged
+		}
+		backendStopped = true
+		return nil
+	}
+	if _, code, err := env.c.cancel(id, "withdraw while starting"); code != http.StatusOK || err != nil {
+		t.Fatalf("cancel: HTTP %d %v", code, err)
+	}
+	// Consume the cancellation wake and emulate run's wake-driven loop.
+	<-env.c.kick
+	env.c.step(context.Background())
+	if len(env.c.kick) != 0 {
+		t.Error("a failed stop woke the scheduler before the next tick")
+	}
+	for range takeoverStopRetryLimit {
+		select {
+		case <-env.c.kick:
+			env.c.step(context.Background())
+		default:
+		}
+	}
+	if len(calls) == 0 {
+		t.Fatal("no initial stop request")
+	}
+	if len(calls) != 1 {
+		t.Errorf("before any tick: %d stop requests in %s, want one", len(calls), calls[len(calls)-1].Sub(calls[0]))
+	}
+	if it := env.c.lookup(id); it.StopRecheckAfter == nil || it.StopRecheckAfter.Before(calls[0].Add(env.c.tick)) {
+		t.Errorf("stop retry deadline = %v; want at least one scheduling tick", it.StopRecheckAfter)
+	}
+
+	// The backend registers before the next tick. Fresh but early views
+	// still must not start a retry.
+	backendReady = true
+	env.advance(env.c.tick / 2)
+	env.c.step(context.Background())
+	if backendStopped {
+		t.Error("stop retried before its deadline")
+	}
+	env.advance(env.c.tick / 2)
+	env.c.step(context.Background())
+	if it := env.c.lookup(id); !backendStopped || len(calls) != 2 || !it.TakeoverStopAccepted ||
+		it.CancelStopPending || it.Status != queueStatusCancelled {
+		t.Fatalf("cancelled backend was not stopped at the tick: stopped=%t calls=%d failures=%d pending=%t",
+			backendStopped, len(calls), it.TakeoverStopFailures, it.CancelStopPending)
+	}
+}
+
+func TestQueueCancelHoldsLaneUntilStopSettles(t *testing.T) {
+	for _, outcome := range []string{"accepted", "exhausted", "already_stopping"} {
+		t.Run(outcome, func(t *testing.T) {
+			env := newQCEnv(t, t.TempDir())
+			id := env.mustEnqueue("running order")
+			env.c.step(context.Background())
+			active := env.c.lookup(id)
+			follow := env.mustEnqueue("successor")
+			calls := 0
+			env.c.stopTurn = func(_ context.Context, _ string, _ queueStopRequest) error {
+				calls++
+				switch {
+				case outcome == "already_stopping":
+					return fmt.Errorf("executor: %w", errQueueStopPending)
+				case calls == 1 || outcome == "exhausted":
+					return errQueueTurnChanged
+				default:
+					return nil
+				}
+			}
+			if _, code, err := env.c.cancel(id, "cancelled before handoff"); code != http.StatusOK || err != nil {
+				t.Fatalf("cancel: HTTP %d %v", code, err)
+			}
+			// A stale idle view cannot release the lane during the
+			// first stop request or while waiting for a retry.
+			env.idle(qcProject, qcKey)
+			env.c.step(context.Background())
+			if outcome != "already_stopping" {
+				env.c.step(context.Background())
+			}
+			if calls != 1 || env.status(follow) != queueStatusQueued || len(env.sentIDs()) != 1 {
+				t.Fatalf("stop did not reserve the lane: calls=%d dispatched=%v", calls, env.sentIDs())
+			}
+			if outcome != "already_stopping" {
+				env.mu.Lock()
+				env.rows[qcProject+"\x00"+qcKey] = queueSession{
+					Project: qcProject, SessionKey: qcKey, State: "busy", ItemID: id, TurnID: active.TurnID,
+				}
+				env.mu.Unlock()
+				env.advance(env.c.tick + time.Nanosecond)
+				env.c.step(context.Background())
+			}
+			if outcome == "exhausted" {
+				env.advance(env.c.tick + time.Nanosecond)
+				env.c.step(context.Background())
+			}
+			it := env.c.lookup(id)
+			if outcome == "already_stopping" && (!it.TakeoverStopAccepted || it.TakeoverStopFailures != 0 ||
+				it.CancelStopPending || it.StopRecheckAfter != nil || it.LastError != "") {
+				t.Fatalf("stop already pending was treated as a failure: %+v", it)
+			}
+			if it.Status != queueStatusCancelled || takeoverStopNeeded(it) {
+				t.Fatalf("stop did not settle: %+v", it)
+			}
+			env.idle(qcProject, qcKey)
+			env.c.step(context.Background())
+			if ids := env.sentIDs(); len(ids) != 2 || ids[1] != follow {
+				t.Fatalf("successor did not dispatch once lane was released: %v", ids)
+			}
+		})
+	}
+}
+
+func TestQueueCancelClearsIntentAfterStartRejection(t *testing.T) {
+	env := newQCEnv(t, t.TempDir())
+	id := env.mustEnqueue("dispatch rejected")
+	follow := env.mustEnqueue("successor")
+	start := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	env.c.startTurn = func(_ context.Context, _ string, _ queueTurnRequest) (queueTurnReport, int, error) {
+		close(start)
+		<-release
+		return queueTurnReport{}, http.StatusConflict, fmt.Errorf("executor is busy")
+	}
+	go func() {
+		defer close(done)
+		env.c.step(context.Background())
+	}()
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		<-done
+	}()
+	select {
+	case <-start:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no start request")
+	}
+	if it, code, err := env.c.cancel(id, "withdraw during dispatch"); code != http.StatusOK ||
+		err != nil || !it.CancelStopPending {
+		t.Fatalf("cancel did not persist the stop intent: HTTP %d %v %+v", code, err, it)
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("start rejection did not settle")
+	}
+	restarted := newQCEnv(t, env.c.dir)
+	it := restarted.c.lookup(id)
+	if it.Status != queueStatusCancelled || it.CancelStopPending || it.StopRecheckAfter != nil {
+		t.Fatalf("cancel stop lingered after confirmed rejection: %+v", it)
+	}
+	restarted.c.step(context.Background())
+	if ids := restarted.sentIDs(); len(ids) != 1 || ids[0] != follow {
+		t.Fatalf("successor not dispatched after confirmed rejection: %v", ids)
+	}
+}
+
+func TestQueueCancelRepeatedPatchRequiresReasonAndPreservesTerminalItem(t *testing.T) {
+	env := newQCEnv(t, t.TempDir())
+	id := env.mustEnqueue("cancelled item")
+	before := requireQueuePatch(t, env.c, id, setQueueState(queueStatusCancelled, "original"), http.StatusOK)
+	path := "/v1/queue/items/" + id
+	for _, tc := range []struct {
+		name, data string
+		want       int
+	}{
+		{"missing_reason", `{"state":"取消"}`, http.StatusBadRequest},
+		{"blank_reason_and_evidence", `{"state":"取消","reason":" ","evidence":[" "]}`, http.StatusBadRequest},
+		{"prompt", `{"state":"取消","reason":"x","prompt":"new"}`, http.StatusConflict},
+		{"priority", `{"state":"取消","reason":"x","priority":"P0"}`, http.StatusConflict},
+		{"board", `{"state":"取消","reason":"x","board":{"name":"A"}}`, http.StatusConflict},
+		{"line", `{"state":"取消","reason":"x","line":"next"}`, http.StatusConflict},
+		{"due", `{"state":"取消","reason":"x","due":"2026-12-04 12:00"}`, http.StatusConflict},
+		{"waits_on", `{"state":"取消","reason":"x","waits_on":["q_other"]}`, http.StatusConflict},
+		{"executor", `{"state":"取消","reason":"x","executor":null}`, http.StatusConflict},
+		{"pure_retry", `{"state":"取消","reason":"retry"}`, http.StatusOK},
+		{"evidence_retry", `{"state":"取消","evidence":["retry"]}`, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := queueCancelHTTP(env.c, http.MethodPatch, path, tc.data)
+			if w.Code != tc.want || (tc.want == http.StatusConflict && !strings.Contains(w.Body.String(), "finished items cannot be changed")) {
+				t.Fatalf("repeat patch = HTTP %d %s, want %d", w.Code, w.Body, tc.want)
+			}
+			if after := env.c.lookup(id); after.Revision != before.Revision || after.Reason != before.Reason ||
+				after.Status != queueStatusCancelled {
+				t.Fatalf("repeat patch changed cancelled state: %+v", after)
+			}
+		})
+	}
+}
+
+func TestQueueManualStopCancelsDependencyViaChatOrCard(t *testing.T) {
+	for _, action := range []string{"chat", "card"} {
+		t.Run(action, func(t *testing.T) {
+			env, engine, platform, agent, reports := queueCancelHarness(t)
+			id := env.mustEnqueue("dependency", cancelFixtureItem, withWake)
+			child := env.mustEnqueue("downstream", cancelFixtureItem, withWake, func(req *queueEnqueueRequest) {
+				req.WaitsOn = &queueWaits{IDs: []string{id}}
+			})
+			env.c.step(context.Background())
+			turn := tfNext(t, agent, "dependency")
+			awaitQueueCancelReport(t, reports, id, "started")
+			if action == "card" {
+				engine.executeCardAction("/stop", "", cancelTestKey)
+			} else {
+				engine.ReceiveMessage(platform, &Message{
+					Platform: platform.Name(), SessionKey: cancelTestKey, UserID: "commander",
+					Content: "/stop", ReplyCtx: tfContext{"chat", "", "root"},
+				})
+			}
+			tfWait(t, func() bool { return !turn.s.Alive() })
+			awaitQueueCancelReport(t, reports, id, "finished")
+			item := env.c.lookup(id)
+			downstream := env.c.lookup(child)
+			if item.Status != queueStatusCancelled || item.Reason != "manual /stop" ||
+				downstream.Status != queueStatusQueued || !strings.Contains(downstream.LastError, id+" 已取消") {
+				t.Fatalf("%s stop did not propagate cancellation: %+v %+v", action, item, downstream)
+			}
+			wakes := env.completions()
+			if len(wakes) != 1 || !strings.Contains(wakes[0].Prompt, child) ||
+				!strings.Contains(wakes[0].Prompt, id+" 已取消") {
+				t.Fatalf("want only the downstream notification; got %+v", wakes)
+			}
+		})
 	}
 }

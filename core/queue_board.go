@@ -213,23 +213,14 @@ func (c *queueCenter) cancel(id, reason string) (*queueItem, int, error) {
 
 func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, error) {
 	bad := func(text string) (*queueItem, int, error) { return nil, http.StatusBadRequest, errors.New(text) }
-	if req.Prompt != nil && strings.TrimSpace(*req.Prompt) == "" {
-		return bad("prompt cannot be empty")
-	}
-	if req.Priority != nil && !validQueuePriority(*req.Priority) {
-		return bad("priority must be P0, P1, P2 or P3")
-	}
 	if req.State != "" && !validQueueState(req.State) {
 		return bad("unknown state")
 	}
 	reason := strings.TrimSpace(req.Reason)
 	added := queueEvidence(nil, req.Evidence, "")
-	if req.Due != nil && reason == "" {
-		return bad("changing due requires a reason")
-	}
-	var waits *queueWaits
-	if req.WaitsOn != nil && json.Unmarshal(req.WaitsOn, &waits) != nil {
-		return bad("waits_on must be a list of item IDs")
+	cancelling := req.State == queueStatusCancelled
+	if cancelling && reason == "" && len(added) == 0 {
+		return bad("cancellation requires a reason")
 	}
 	soloEvidenceNull := req.SoloEvidence != nil && strings.TrimSpace(string(req.SoloEvidence)) == "null"
 	var soloEvidence *queueSoloEvidence
@@ -258,10 +249,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		repoRef = repoRef.normalize()
 	}
 	var executor *queueSource
-	if req.Executor != nil {
-		if req.State == queueStatusCancelled {
-			return bad("cannot change executor while cancelling")
-		}
+	if req.Executor != nil && !cancelling {
 		if err := json.Unmarshal(req.Executor, &executor); err != nil || (executor != nil && !queueTargetValid(executor)) {
 			return bad("executor must have instance, project and session_key")
 		}
@@ -285,8 +273,12 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		return nil, http.StatusNotFound, errors.New("item not found")
 	}
 	conflict := func(text string) (*queueItem, int, error) { return nil, http.StatusConflict, errors.New(text) }
-	if it.Status == queueStatusCancelled && req.State == queueStatusCancelled {
-		// Repeat cancellations acknowledge the original outcome and reason.
+	if it.Status == queueStatusCancelled && cancelling &&
+		req.Prompt == nil && req.Priority == nil && req.Board == nil && req.Line == nil &&
+		req.Due == nil && req.WaitsOn == nil && req.Executor == nil &&
+		req.Stage == nil && req.DocOnly == nil && req.SoloEvidence == nil &&
+		req.LinearOrder == nil && req.TrainID == nil && req.RepoRef == nil {
+		// Only a pure repeat cancellation acknowledges the original outcome.
 		return it.clone(), http.StatusOK, nil
 	}
 	if it.Status == queueStatusCancelled {
@@ -334,6 +326,22 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 			}
 		}
 	}
+	if req.Prompt != nil && strings.TrimSpace(*req.Prompt) == "" {
+		return bad("prompt cannot be empty")
+	}
+	if req.Priority != nil && !validQueuePriority(*req.Priority) {
+		return bad("priority must be P0, P1, P2 or P3")
+	}
+	if req.Due != nil && reason == "" {
+		return bad("changing due requires a reason")
+	}
+	var waits *queueWaits
+	if req.WaitsOn != nil && json.Unmarshal(req.WaitsOn, &waits) != nil {
+		return bad("waits_on must be a list of item IDs")
+	}
+	if req.Executor != nil && cancelling {
+		return bad("cannot change executor while cancelling")
+	}
 	reconciledStale := ""
 	if it.hasDispatchedTurn() &&
 		((req.State != "" && req.State != queueStatusCancelled) || req.Prompt != nil || req.Priority != nil || req.Executor != nil || req.WaitsOn != nil) {
@@ -348,7 +356,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	if req.State == queueStatusRunning && it.Status == queueStatusQueued && (it.Executor != nil || executor != nil) {
 		return conflict("assigned items enter 进行中 through dispatch")
 	}
-	if (req.State == queueStatusDone || req.State == queueStatusCancelled) && reason == "" && len(added) == 0 {
+	if req.State == queueStatusDone && reason == "" && len(added) == 0 {
 		return bad("completion or cancellation requires evidence or a reason")
 	}
 
