@@ -71,6 +71,7 @@ func (c *queueCenter) claimDirectPreemptLocked(instance, lane string, row queueS
 		return queueSessionStop{}, false
 	}
 	send := !stop.inFlight && !stop.accepted && stop.attempts < queueDirectPreemptMaxAttempts && !now.Before(stop.retryAt)
+	active := send || stop.inFlight || stop.accepted || stop.attempts < queueDirectPreemptMaxAttempts
 	var changes []*queueItem
 	for _, it := range matching {
 		if !send && it.PreemptTurnStartedAt != nil {
@@ -89,11 +90,11 @@ func (c *queueCenter) claimDirectPreemptLocked(instance, lane string, row queueS
 	if len(changes) != 0 {
 		if err := c.commitLocked("direct turn preempt", changes...); err != nil {
 			slog.Error("queue direct preempt not persisted", "session_key", row.SessionKey, "error", err)
-			return queueSessionStop{}, true
+			return queueSessionStop{}, active
 		}
 	}
 	if !send {
-		return queueSessionStop{}, true
+		return queueSessionStop{}, active
 	}
 	stop.inFlight = true
 	stop.attempts++

@@ -5142,10 +5142,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		turn = tracking[0]
 	}
 	queueTurn := turn.queueTurn
+	inQueuedTurn := false
 	defer func() {
 		state.mu.Lock()
 		state.midTurnReady = false
-		if state.directPreempted && turnErr == nil {
+		if !inQueuedTurn && state.directPreempted && turnErr == nil {
 			turnErr = errDirectTurnPreempted
 		}
 		state.mu.Unlock()
@@ -5180,7 +5181,6 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	silentHold := false  // true while accumulated segment text could still resolve to a bare NO_REPLY marker
 	toolCount := 0
 	toolLimit := int(e.maxToolStepsPerTurn.Load())
-	inQueuedTurn := false
 	waitStart := time.Now()
 	firstEventLogged := false
 	var toolSteps []ToolStep
@@ -6553,6 +6553,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if !state.stopped && len(state.pendingMessages) > 0 {
 				queued := state.pendingMessages[0]
 				turnStart = time.Now()
+				inQueuedTurn = true
 				session.setQueueTurn(turnStart, queued.userID, "", e.queueStallThreshold())
 				state.pendingMessages = state.pendingMessages[1:]
 				remainingQueue := len(state.pendingMessages)
@@ -6637,7 +6638,6 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				msgID = queued.messageID
 				toolCount = 0
 				toolLimit = int(e.maxToolStepsPerTurn.Load())
-				inQueuedTurn = true
 
 				firstEventLogged = false
 				waitStart = time.Now()

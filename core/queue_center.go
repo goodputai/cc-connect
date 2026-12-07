@@ -669,7 +669,8 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		it.note(it.CreatedAt, it.Status, "direct turn preempt requested")
 		view := views[it.Instance]
 		if row, found := view.session(it.Project, it.SessionKey); view.Reachable && found &&
-			row.State == "busy" && row.TurnStartedAt != nil && !row.TurnStartedAt.IsZero() {
+			row.State == "busy" && row.ItemID == "" && isPreemptibleDirectTurnSource(row.TurnSource) &&
+			row.TurnStartedAt != nil && !row.TurnStartedAt.IsZero() {
 			// A different turn may own this lane by the first scheduling pass.
 			it.PreemptTurnStartedAt = row.TurnStartedAt
 			it.note(it.CreatedAt, it.Status, "direct turn preempt targeted "+row.TurnStartedAt.Format(time.RFC3339Nano))
