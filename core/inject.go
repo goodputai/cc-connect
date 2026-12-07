@@ -152,6 +152,9 @@ func (e *Engine) injectUserMessageForBusySession(p Platform, msg *Message, key s
 		}
 		return false
 	}
+	// The same foreground turn now contains human input. Publish that
+	// protection while still holding the lock used by the stop matcher.
+	session.protectQueueTurnWithHumanInput()
 	session.AddHistory("user", msg.Content)
 	session.TouchUserActivity()
 	if msg.UserMessageTimeMs > state.currentTurnUserMessageTimeMs {

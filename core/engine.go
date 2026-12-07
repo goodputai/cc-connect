@@ -568,6 +568,7 @@ type interactiveState struct {
 	agent                    Agent
 	mu                       sync.Mutex
 	stopCh                   chan struct{}
+	directPreempted          bool
 	stopped                  bool
 	pending                  *pendingPermission
 	pendingMessages          []queuedMessage // messages queued while session was busy
@@ -1896,6 +1897,8 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 // ErrToolStepLimit reports an interrupted turn to synchronous schedulers.
 var ErrToolStepLimit = errors.New("tool step limit exceeded")
 
+var errDirectTurnPreempted = errors.New("direct turn preempted by queue order")
+
 // ErrQueuedForBusySession reports that a scheduled prompt (timer, cron) found
 // its session busy and was appended to the session's pending queue instead of
 // being rejected. The running turn's drain loop delivers it after the current
@@ -2380,8 +2383,7 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 		return fmt.Errorf("session %q is busy", sessionKey)
 	}
 
-	e.processInteractiveMessage(targetPlatform, msg, session)
-	return nil
+	return e.processInteractiveMessage(targetPlatform, msg, session)
 }
 
 func (e *Engine) Start() error {
@@ -3847,8 +3849,8 @@ func isDenyResponse(s string) bool {
 // Interactive agent processing
 // ──────────────────────────────────────────────────────────────
 
-func (e *Engine) processInteractiveMessage(p Platform, msg *Message, session *Session) {
-	e.processInteractiveMessageWith(p, msg, session, e.agent, e.sessions, msg.SessionKey, "", "")
+func (e *Engine) processInteractiveMessage(p Platform, msg *Message, session *Session) error {
+	return e.processInteractiveMessageWith(p, msg, session, e.agent, e.sessions, msg.SessionKey, "", "")
 }
 
 // processInteractiveMessageWith is the core interactive processing loop.
@@ -5143,6 +5145,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	defer func() {
 		state.mu.Lock()
 		state.midTurnReady = false
+		if state.directPreempted && turnErr == nil {
+			turnErr = errDirectTurnPreempted
+		}
 		state.mu.Unlock()
 	}()
 	input := ""
@@ -6545,8 +6550,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					"dropped", droppedStale,
 				)
 			}
-			if len(state.pendingMessages) > 0 {
+			if !state.stopped && len(state.pendingMessages) > 0 {
 				queued := state.pendingMessages[0]
+				turnStart = time.Now()
+				session.setQueueTurn(turnStart, queued.userID, "", e.queueStallThreshold())
 				state.pendingMessages = state.pendingMessages[1:]
 				remainingQueue := len(state.pendingMessages)
 				state.platform = queued.platform
@@ -6602,9 +6609,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					events = as.Events()
 				}
 
-				turnStart = time.Now()
 				state.mu.Lock()
-				session.setQueueTurn(turnStart, queued.userID, "", e.queueStallThreshold())
 				state.queueTurn = nil
 				state.mu.Unlock()
 				queueTurn = nil
@@ -6988,7 +6993,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			e.rotationMu.Lock()
 		}
 		state.mu.Lock()
-		if len(state.pendingMessages) == 0 {
+		if state.stopped || len(state.pendingMessages) == 0 {
 			session.Unlock()
 			state.mu.Unlock()
 			e.rotationMu.Unlock()
@@ -7014,6 +7019,8 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		e.rotationMu.Unlock()
 		queued := state.pendingMessages[0]
 		state.pendingMessages = state.pendingMessages[1:]
+		started := time.Now()
+		session.setQueueTurn(started, queued.userID, "", e.queueStallThreshold())
 		cancelIdle := state.agentSessionIdleCancel
 		state.agentSessionIdleCancel = nil
 		state.agentSessionIdleToken = 0
@@ -7053,15 +7060,11 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 
 		session.AddHistory("user", queued.content)
 
-		started := time.Now()
 		restartKey := queued.msgSessionKey
 		if restartKey == "" {
 			restartKey = sessionKey
 		}
 		marker := e.recordInterruptibleTurn(restartKey, started)
-		state.mu.Lock()
-		session.setQueueTurn(started, queued.userID, "", e.queueStallThreshold())
-		state.mu.Unlock()
 		sendDone := make(chan error, 1)
 		go func() {
 			if as == nil {

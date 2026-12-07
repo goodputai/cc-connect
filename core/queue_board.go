@@ -481,6 +481,9 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 			return conflict("only pending items can be reassigned")
 		}
 		next.assign(executor)
+		if next.lane() != it.lane() {
+			next.clearDirectPreempt()
+		}
 		if executor == nil || next.lane() != it.lane() {
 			next.clearCompletionPreempt()
 		}

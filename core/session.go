@@ -117,6 +117,7 @@ type Session struct {
 	queueStallAfter   time.Duration
 	queueTurnSource   string
 	queueItemID       string
+	directPreemptDone chan struct{} // closed when the stopped turn releases the session
 	// historyAdded counts AddHistory calls (not persisted). Unlike
 	// len(History) it keeps growing once the entry cap is reached.
 	historyAdded uint64
@@ -156,8 +157,21 @@ func (s *Session) unlock(update bool) {
 	s.queueLastEventAt = time.Time{}
 	s.queueStallAfter = 0
 	s.queueTurnSource, s.queueItemID = "", ""
+	if s.directPreemptDone != nil {
+		close(s.directPreemptDone)
+		s.directPreemptDone = nil
+	}
 	if update {
 		s.UpdatedAt = time.Now()
+	}
+}
+
+func isPreemptibleDirectTurnSource(source string) bool {
+	switch source {
+	case "timer", "cron", "heartbeat", "webhook", "batch-inbox":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -166,7 +180,7 @@ func (s *Session) setQueueTurn(start time.Time, sender, itemID string, stallAfte
 	switch {
 	case itemID != "":
 		source = "center"
-	case sender == "timer" || sender == "cron":
+	case isPreemptibleDirectTurnSource(sender):
 		source = sender
 	}
 	s.mu.Lock()
@@ -174,6 +188,14 @@ func (s *Session) setQueueTurn(start time.Time, sender, itemID string, stallAfte
 	s.queueTurnSource, s.queueItemID = source, itemID
 	s.queueStallAfter = stallAfter
 	s.mu.Unlock()
+}
+
+func (s *Session) protectQueueTurnWithHumanInput() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if isPreemptibleDirectTurnSource(s.queueTurnSource) {
+		s.queueTurnSource = "human"
+	}
 }
 
 func (s *Session) recordQueueEvent(at time.Time) {

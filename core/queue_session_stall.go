@@ -15,6 +15,7 @@ type queueSessionStopRequest struct {
 	SessionKey    string    `json:"session_key"`
 	TurnStartedAt time.Time `json:"turn_started_at"`
 	LastEventAt   time.Time `json:"last_event_at"`
+	Preempt       bool      `json:"preempt,omitempty"`
 }
 
 type queueSessionStall struct {
@@ -33,7 +34,7 @@ const sessionStallReceiptPrefix = "session-stall:"
 
 // Detect direct turns in the same poll that gates dispatch. Queue turns
 // already have an item-scoped lifecycle and must stay on that path.
-func (c *queueCenter) sessionStallsLocked(items []*queueItem, views map[string]queueView, now time.Time) []queueSessionStop {
+func (c *queueCenter) sessionStallsLocked(items []*queueItem, views map[string]queueView, now time.Time, preempting map[string]bool) []queueSessionStop {
 	latest := make(map[string]*queueSource)
 	waiting := make(map[string]bool)
 	for _, it := range items {
@@ -44,7 +45,7 @@ func (c *queueCenter) sessionStallsLocked(items []*queueItem, views map[string]q
 		if queueTargetValid(it.Source) {
 			latest[lane] = it.Source // items are ordered by sequence
 		}
-		if c.queueItemDispatchableLocked(it) {
+		if !it.Preempt && c.queueItemDispatchableLocked(it) {
 			waiting[lane] = true
 		}
 	}
@@ -59,7 +60,7 @@ func (c *queueCenter) sessionStallsLocked(items []*queueItem, views map[string]q
 			}
 			lane := instance + "\x00" + row.Project + "\x00" + row.SessionKey
 			present[lane] = true
-			if !view.Reachable || row.Halted || now.Sub(*row.LastEventAt) <= c.stallAfter {
+			if !view.Reachable || row.Halted || preempting[lane] || now.Sub(*row.LastEventAt) <= c.stallAfter {
 				continue
 			}
 			stall := c.sessionStalls[lane]
@@ -147,8 +148,21 @@ func (c *queueCenter) requestSessionStop(ctx context.Context, stop queueSessionS
 	}
 }
 
+func (x *queueExecutor) serveSessionStop(w http.ResponseWriter, r *http.Request) {
+	var req queueSessionStopRequest
+	if !decodeQueueJSON(w, r, &req) {
+		return
+	}
+	status, err := x.stopSession(r.Context(), req)
+	if err != nil {
+		queueHTTPError(w, status, err)
+		return
+	}
+	apiJSON(w, status, map[string]bool{"ok": true})
+}
+
 func (x *queueExecutor) stopSession(ctx context.Context, req queueSessionStopRequest) (int, error) {
-	if req.Project == "" || req.SessionKey == "" || req.TurnStartedAt.IsZero() || req.LastEventAt.Before(req.TurnStartedAt) {
+	if req.Project == "" || req.SessionKey == "" || req.TurnStartedAt.IsZero() || (!req.Preempt && req.LastEventAt.Before(req.TurnStartedAt)) {
 		return http.StatusBadRequest, errors.New("project, session_key, turn_started_at and last_event_at are required")
 	}
 	halted, err := x.halt(req.SessionKey)
@@ -172,21 +186,50 @@ func (x *queueExecutor) stopSession(ctx context.Context, req queueSessionStopReq
 	key := engine.interactiveKeyForSessionKey(req.SessionKey)
 	// Close the matched state through the existing stop lifecycle. Graceful
 	// cancellation can re-read the agent's current turn after the match.
+	var turnDone, backendClosed chan struct{}
 	stopped := engine.stopMatchedInteractiveSession(key, true, func(state *interactiveState) bool {
 		session.mu.Lock()
 		defer session.mu.Unlock()
 		if ctx.Err() != nil || state.stopped || state.queueTurn != nil || !session.busy || session.queueItemID != "" ||
-			!session.queueTurnStart.Equal(req.TurnStartedAt) || session.queueLastEventAt.After(req.LastEventAt) {
+			!session.queueTurnStart.Equal(req.TurnStartedAt) {
+			return false
+		}
+		if req.Preempt {
+			if !isPreemptibleDirectTurnSource(session.queueTurnSource) || state.logicalSessionID != session.ID {
+				return false
+			}
+			for _, pending := range state.pendingMessages {
+				if !isPreemptibleDirectTurnSource(pending.userID) {
+					return false // preserve human input already buffered on the backend
+				}
+			}
+			turnDone = make(chan struct{})
+			backendClosed = make(chan struct{})
+			session.directPreemptDone = turnDone
+			state.directPreempted = true
+		} else if session.queueLastEventAt.After(req.LastEventAt) {
 			return false
 		}
 		state.markStoppedLocked()
 		return true
-	}, func() {}, true)
+	}, func() {
+		if backendClosed != nil {
+			close(backendClosed)
+		}
+	}, true)
 	if !stopped {
 		return http.StatusConflict, errQueueTurnChanged
 	}
-	slog.Info("queue session automatic stop accepted", "project", req.Project, "session_key", req.SessionKey,
-		"turn_started_at", req.TurnStartedAt)
+	if req.Preempt {
+		for _, done := range []<-chan struct{}{turnDone, backendClosed} {
+			select {
+			case <-done:
+			case <-ctx.Done():
+			}
+		}
+	}
+	slog.Info("queue session stop accepted", "project", req.Project, "session_key", req.SessionKey,
+		"turn_started_at", req.TurnStartedAt, "preempt", req.Preempt)
 	return http.StatusAccepted, nil
 }
 
