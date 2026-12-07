@@ -399,3 +399,273 @@ func TestQueueDirectPreemptActiveBatchInbox(t *testing.T) {
 	tfWait(t, func() bool { return c.lookup(id).Status == queueStatusDone })
 	qxIdle(t, e, directPreemptTestKey)
 }
+
+func TestQueueDirectPreemptHandsBackToStallAfterExhaustionAndStalledHuman(t *testing.T) {
+	t.Run("exhausted_timer_hands_back_to_stall", func(t *testing.T) {
+		env := newQCEnv(t, t.TempDir())
+		ctx := context.Background()
+		old := env.clock
+		env.rows[qcProject+"\x00"+qcKey] = queueSession{
+			Project: qcProject, SessionKey: qcKey,
+			State: "busy", TurnSource: "timer", TurnStartedAt: &old, LastEventAt: &old,
+		}
+		var preemptCalls, stallStopCalls int
+		env.c.stopSession = func(_ context.Context, _ string, req queueSessionStopRequest) error {
+			if req.Preempt {
+				preemptCalls++
+				return errors.New("executor unavailable")
+			}
+			stallStopCalls++
+			env.idle(qcProject, qcKey)
+			return nil
+		}
+		env.mustEnqueue("preempt-exhaust", func(req *queueEnqueueRequest) {
+			req.Preempt = true
+			req.Source = &queueSource{Instance: "vps", Project: "commander", SessionKey: "feishu:oc_target:ou_cmd"}
+		})
+		for range queueDirectPreemptMaxAttempts {
+			env.c.step(ctx)
+			env.advance(env.c.tick)
+		}
+		if preemptCalls != queueDirectPreemptMaxAttempts || stallStopCalls != 0 {
+			t.Fatalf("after exhaustion: preempt=%d stall=%d", preemptCalls, stallStopCalls)
+		}
+		env.advance(env.c.stopAfter + time.Second)
+		env.c.step(ctx)
+		if stallStopCalls != 1 {
+			t.Fatalf("exhausted direct preempt shielded stall stop: stallCalls=%d", stallStopCalls)
+		}
+		env.c.mu.Lock()
+		var warned bool
+		for _, it := range env.c.items {
+			if strings.HasPrefix(it.IdempotencyKey, sessionStallReceiptPrefix) {
+				warned = true
+			}
+		}
+		env.c.mu.Unlock()
+		if !warned {
+			t.Fatal("exhausted direct preempt shielded stall warning")
+		}
+	})
+
+	t.Run("preempt_order_waiting_on_stalled_human", func(t *testing.T) {
+		env := newQCEnv(t, t.TempDir())
+		ctx := context.Background()
+		old := env.clock
+		env.rows[qcProject+"\x00"+qcKey] = queueSession{
+			Project: qcProject, SessionKey: qcKey,
+			State: "busy", TurnSource: "human", TurnStartedAt: &old, LastEventAt: &old,
+		}
+		var preemptCalls, stallStopCalls int
+		var stallReq queueSessionStopRequest
+		env.c.stopSession = func(_ context.Context, _ string, req queueSessionStopRequest) error {
+			if req.Preempt {
+				preemptCalls++
+				return errors.New("unexpected direct preempt for human")
+			}
+			stallStopCalls++
+			stallReq = req
+			return nil
+		}
+		env.mustEnqueue("preempt-wait-human", func(req *queueEnqueueRequest) { req.Preempt = true })
+		env.c.step(ctx)
+		if preemptCalls != 0 || stallStopCalls != 0 {
+			t.Fatalf("unexpected early stop: preempt=%d stall=%d", preemptCalls, stallStopCalls)
+		}
+		env.advance(env.c.stopAfter + time.Second)
+		env.c.step(ctx)
+		if preemptCalls != 0 || stallStopCalls != 1 || stallReq.Preempt || !stallReq.LastEventAt.Equal(old) {
+			t.Fatalf("stalled human behind preempt order did not trigger stopAfter: preempt=%d stall=%d req=%+v",
+				preemptCalls, stallStopCalls, stallReq)
+		}
+	})
+}
+
+func TestQueueDirectPreemptIgnoresStaleQueueAndHumanAtEnqueue(t *testing.T) {
+	t.Run("stale_queue_row_does_not_fence_new_timer", func(t *testing.T) {
+		env := newQCEnv(t, t.TempDir())
+		ctx := context.Background()
+		oldQueueTs := env.clock
+		env.rows[qcProject+"\x00"+qcKey] = queueSession{
+			Project: qcProject, SessionKey: qcKey,
+			State: "busy", ItemID: "q_finished_old", TurnSource: "center",
+			TurnStartedAt: &oldQueueTs, LastEventAt: &oldQueueTs,
+		}
+		id := env.mustEnqueue("preempt-after-queue", func(req *queueEnqueueRequest) { req.Preempt = true })
+		got := env.c.lookup(id)
+		if got.PreemptTurnStartedAt != nil {
+			t.Fatalf("enqueue bound stale queue item timestamp: %+v", got)
+		}
+		for _, h := range got.History {
+			if strings.Contains(h.Note, "direct turn preempt targeted") {
+				t.Fatalf("unexpected targeting history for queue row: %+v", h)
+			}
+		}
+		env.advance(time.Second)
+		timerTs := env.clock
+		env.rows[qcProject+"\x00"+qcKey] = queueSession{
+			Project: qcProject, SessionKey: qcKey,
+			State: "busy", ItemID: "", TurnSource: "timer",
+			TurnStartedAt: &timerTs, LastEventAt: &timerTs,
+		}
+		var stopped []queueSessionStopRequest
+		env.c.stopSession = func(_ context.Context, _ string, req queueSessionStopRequest) error {
+			stopped = append(stopped, req)
+			env.idle(qcProject, qcKey)
+			return nil
+		}
+		env.c.step(ctx)
+		if len(stopped) != 1 || !stopped[0].Preempt || !stopped[0].TurnStartedAt.Equal(timerTs) {
+			t.Fatalf("new timer after stale queue cache was not preempted: %+v", stopped)
+		}
+	})
+
+	t.Run("human_row_at_enqueue_not_targeted", func(t *testing.T) {
+		env := newQCEnv(t, t.TempDir())
+		humanTs := env.clock
+		env.rows[qcProject+"\x00"+qcKey] = queueSession{
+			Project: qcProject, SessionKey: qcKey,
+			State: "busy", ItemID: "", TurnSource: "human",
+			TurnStartedAt: &humanTs, LastEventAt: &humanTs,
+		}
+		id := env.mustEnqueue("preempt-while-human", func(req *queueEnqueueRequest) { req.Preempt = true })
+		got := env.c.lookup(id)
+		if got.PreemptTurnStartedAt != nil {
+			t.Fatalf("enqueue bound human turn timestamp: %+v", got)
+		}
+		for _, h := range got.History {
+			if strings.Contains(h.Note, "direct turn preempt targeted") {
+				t.Fatalf("misleading targeting history for human row: %+v", h)
+			}
+		}
+	})
+}
+
+func TestQueueDirectPreemptQueuedFollowupDoesNotFailCompletedFirstTurn(t *testing.T) {
+	e, p, a := qxEnv(t)
+	c, _, stops := directPreemptTestCenter(t, e)
+	c.spawn = func(f func()) { f() }
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	firstEnded := make(chan error, 1)
+	go func() { firstEnded <- e.ExecuteHeartbeat(directPreemptTestKey, "FIRST TURN", true) }()
+	first := tfNext(t, a, "FIRST TURN").s
+	firstRow := e.queueSessionSnapshot()[directPreemptTestKey]
+	if firstRow.TurnStartedAt == nil {
+		t.Fatalf("missing first turn start: %+v", firstRow)
+	}
+
+	key := e.interactiveKeyForSessionKey(directPreemptTestKey)
+	e.interactiveMu.Lock()
+	state := e.interactiveStates[key]
+	e.interactiveMu.Unlock()
+	if state == nil {
+		t.Fatal("missing interactive state for running heartbeat")
+	}
+	state.mu.Lock()
+	state.pendingMessages = append(state.pendingMessages, queuedMessage{
+		platform: p, replyCtx: tfContext{"chat", "", "root"},
+		content: "FOLLOWUP TIMER", userID: "timer", messageID: "queued-timer",
+		msgPlatform: "test", msgSessionKey: directPreemptTestKey,
+	})
+	state.mu.Unlock()
+
+	first.finish("FIRST-DONE")
+	followup := tfNext(t, a, "FOLLOWUP TIMER").s
+	tfWait(t, func() bool {
+		row := e.queueSessionSnapshot()[directPreemptTestKey]
+		return row.TurnStartedAt != nil && row.TurnStartedAt.After(*firstRow.TurnStartedAt) && row.TurnSource == "timer"
+	})
+
+	id := postDirectPreemptTestOrder(t, c)
+	c.step(ctx)
+	if stops.Load() != 1 || followup.Alive() {
+		t.Fatalf("queued followup timer was not preempted: alive=%v stops=%d", followup.Alive(), stops.Load())
+	}
+	if err := <-firstEnded; err != nil {
+		t.Fatalf("completed first turn misattributed followup preempt error: %v", err)
+	}
+	c.step(ctx)
+	tfNext(t, a, "NEW ORDER").s.finish("NEW-DONE")
+	tfWait(t, func() bool { return c.lookup(id).Status == queueStatusDone })
+	qxIdle(t, e, directPreemptTestKey)
+}
+
+func TestQueueDirectPreemptProtectsPendingMessages(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		pendingID string
+		wantStop  bool
+	}{
+		{name: "human_user", pendingID: "ou_commander", wantStop: false},
+		{name: "web_admin", pendingID: "web-admin", wantStop: false},
+		{name: "timer_only", pendingID: "timer", wantStop: true},
+		{name: "cron_only", pendingID: "cron", wantStop: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, p, a := qxEnv(t)
+			_, remote, _ := directPreemptTestCenter(t, e)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			ended := make(chan error, 1)
+			go func() { ended <- e.ExecuteHeartbeat(directPreemptTestKey, "HEARTBEAT PENDING", true) }()
+			old := tfNext(t, a, "HEARTBEAT PENDING").s
+			row := e.queueSessionSnapshot()[directPreemptTestKey]
+
+			key := e.interactiveKeyForSessionKey(directPreemptTestKey)
+			e.interactiveMu.Lock()
+			state := e.interactiveStates[key]
+			e.interactiveMu.Unlock()
+			state.mu.Lock()
+			state.pendingMessages = append(state.pendingMessages, queuedMessage{
+				platform: p, replyCtx: tfContext{"chat", "", "root"},
+				content: "QUEUED MSG", userID: tc.pendingID, messageID: "queued-1",
+				msgPlatform: "test", msgSessionKey: directPreemptTestKey,
+			})
+			state.mu.Unlock()
+
+			err := remote.stopSession(ctx, queueSessionStopRequest{
+				Project: "test", SessionKey: directPreemptTestKey,
+				TurnStartedAt: *row.TurnStartedAt, Preempt: true,
+			})
+			if tc.wantStop {
+				if err != nil {
+					t.Fatalf("expected non-human pendingMessages to allow preempt, got %v", err)
+				}
+				if old.Alive() {
+					t.Fatal("expected backend closed on preempt")
+				}
+				if gotErr := <-ended; !errors.Is(gotErr, errDirectTurnPreempted) {
+					t.Fatalf("preempted heartbeat outcome: %v", gotErr)
+				}
+				qxIdle(t, e, directPreemptTestKey)
+				return
+			}
+			if !errors.Is(err, errQueueTurnChanged) {
+				t.Fatalf("expected 409 errQueueTurnChanged for pending %s, got %v", tc.pendingID, err)
+			}
+			if !old.Alive() {
+				t.Fatal("backend closed despite queued human input")
+			}
+			old.finish("HB-DONE")
+			tfNext(t, a, "QUEUED MSG").s.finish("HUMAN-QUEUED-DONE")
+			if gotErr := <-ended; gotErr != nil {
+				t.Fatalf("protected heartbeat returned unexpected error: %v", gotErr)
+			}
+			qxIdle(t, e, directPreemptTestKey)
+		})
+	}
+}
+
+func TestQueueDirectPreemptMissingFieldsBadRequestMessage(t *testing.T) {
+	e, _, _ := qxEnv(t)
+	_, remote, _ := directPreemptTestCenter(t, e)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := remote.stopSession(ctx, queueSessionStopRequest{Project: "test", Preempt: true})
+	if err == nil || !strings.Contains(err.Error(), "HTTP 400") || strings.Contains(err.Error(), "last_event_at") {
+		t.Fatalf("unexpected preempt 400 error: %v", err)
+	}
+}

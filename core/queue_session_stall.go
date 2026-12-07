@@ -45,7 +45,7 @@ func (c *queueCenter) sessionStallsLocked(items []*queueItem, views map[string]q
 		if queueTargetValid(it.Source) {
 			latest[lane] = it.Source // items are ordered by sequence
 		}
-		if !it.Preempt && c.queueItemDispatchableLocked(it) {
+		if c.queueItemDispatchableLocked(it) {
 			waiting[lane] = true
 		}
 	}
@@ -162,7 +162,13 @@ func (x *queueExecutor) serveSessionStop(w http.ResponseWriter, r *http.Request)
 }
 
 func (x *queueExecutor) stopSession(ctx context.Context, req queueSessionStopRequest) (int, error) {
-	if req.Project == "" || req.SessionKey == "" || req.TurnStartedAt.IsZero() || (!req.Preempt && req.LastEventAt.Before(req.TurnStartedAt)) {
+	if req.Project == "" || req.SessionKey == "" || req.TurnStartedAt.IsZero() {
+		if req.Preempt {
+			return http.StatusBadRequest, errors.New("project, session_key and turn_started_at are required")
+		}
+		return http.StatusBadRequest, errors.New("project, session_key, turn_started_at and last_event_at are required")
+	}
+	if !req.Preempt && req.LastEventAt.Before(req.TurnStartedAt) {
 		return http.StatusBadRequest, errors.New("project, session_key, turn_started_at and last_event_at are required")
 	}
 	halted, err := x.halt(req.SessionKey)
@@ -200,7 +206,7 @@ func (x *queueExecutor) stopSession(ctx context.Context, req queueSessionStopReq
 			}
 			for _, pending := range state.pendingMessages {
 				if !isPreemptibleDirectTurnSource(pending.userID) {
-					return false // preserve human input already buffered on the backend
+					return false // preserve human input already queued in engine pendingMessages
 				}
 			}
 			turnDone = make(chan struct{})
