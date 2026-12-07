@@ -189,6 +189,7 @@ func (s *APIServer) startQueueHTTP(address string, handler http.Handler, setup f
 
 type queueFleet struct {
 	peers []*queueRemote
+	kick  chan struct{}
 	mu    sync.RWMutex
 	nodes map[string]queueFleetNode
 }
@@ -273,15 +274,17 @@ func (f *queueFleet) refresh(ctx context.Context, peers []*queueRemote) []queueF
 	return next
 }
 
-func (f *queueFleet) run(ctx context.Context) {
+func (f *queueFleet) run(ctx context.Context, onPoll func()) {
 	ticker := time.NewTicker(queuePollInterval)
 	defer ticker.Stop()
 	for {
 		f.poll(ctx)
+		onPoll()
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		case <-f.kick:
 		}
 	}
 }
@@ -321,7 +324,7 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 	if cfg.Instance == "" {
 		return errors.New("queue center instance is required")
 	}
-	fleet := &queueFleet{nodes: make(map[string]queueFleetNode)}
+	fleet := &queueFleet{nodes: make(map[string]queueFleetNode), kick: make(chan struct{}, 1)}
 	seen := map[string]bool{cfg.Instance: true}
 	for _, peer := range cfg.Peers {
 		if peer.Name == "" || seen[peer.Name] {
@@ -408,7 +411,16 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 		if remote == nil {
 			return errors.New("instance not found")
 		}
-		return remote.stopSession(ctx, req)
+		err := remote.stopSession(ctx, req)
+		if req.Preempt {
+			// The stop can change the executor's state even if its response was
+			// lost. Ask the existing poller for a fresh view.
+			select {
+			case fleet.kick <- struct{}{}:
+			default:
+			}
+		}
+		return err
 	}
 	center.steerTurn = func(ctx context.Context, instance string, req queueSteerTurnRequest) (int, error) {
 		if instance == cfg.Instance {
@@ -474,7 +486,7 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 		return err
 	}
 	s.queueCenter = center
-	s.queueWG.Go(func() { fleet.run(ctx) })
+	s.queueWG.Go(func() { fleet.run(ctx, center.signal) })
 	s.queueWG.Go(func() { center.run(ctx) })
 	return nil
 }
@@ -520,16 +532,7 @@ func (s *APIServer) StartQueueExecutor(cfg QueueExecutorConfig) error {
 	mux.HandleFunc("POST /x/sessions/restart-limit", s.handleRestartLimit)
 	mux.HandleFunc("POST /x/sessions/notice", s.handleSessionNotice)
 	mux.HandleFunc("POST /x/sessions/stop", func(w http.ResponseWriter, r *http.Request) {
-		var req queueSessionStopRequest
-		if !decodeQueueJSON(w, r, &req) {
-			return
-		}
-		status, err := s.queueTurns.stopSession(r.Context(), req)
-		if err != nil {
-			queueHTTPError(w, status, err)
-			return
-		}
-		apiJSON(w, status, map[string]bool{"ok": true})
+		s.queueTurns.serveSessionStop(w, r)
 	})
 	mux.HandleFunc("POST /x/turns", func(w http.ResponseWriter, r *http.Request) {
 		s.queueTurns.serveTurns(w, r)

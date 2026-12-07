@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -325,7 +326,11 @@ func (e *Engine) runBatchInbox() {
 		previous.mu.Unlock()
 	}
 	e.interactiveMu.Unlock()
-	e.processInteractiveMessage(p, msg, session)
+	if err := e.processInteractiveMessage(p, msg, session); errors.Is(err, errDirectTurnPreempted) {
+		b.finish(false)
+		slog.Info("batch preempted; retained and paused until retry", "project", e.name, "count", len(batch))
+		return
+	}
 	e.interactiveMu.Lock()
 	state := e.interactiveStates[b.cfg.SessionKey]
 	e.interactiveMu.Unlock()

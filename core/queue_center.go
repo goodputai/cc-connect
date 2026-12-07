@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -67,6 +68,7 @@ type queueItem struct {
 	Project            string               `json:"project,omitempty"`
 	SessionKey         string               `json:"session_key,omitempty"`
 	NewSession         bool                 `json:"new_session"`
+	Preempt            bool                 `json:"preempt,omitempty"`
 	Executor           *queueSource         `json:"executor"`
 	PrimaryExecutor    *queueSource         `json:"primary_executor,omitempty"`
 	FallbackExecutors  []queueSource        `json:"fallback_executors,omitempty"`
@@ -132,6 +134,9 @@ type queueItem struct {
 	PreemptStopAttempt    string               `json:"preempt_stop_attempt,omitempty"`
 	PreemptStopTurnID     string               `json:"preempt_stop_turn_id,omitempty"`
 	PreemptNext           bool                 `json:"preempt_next,omitempty"` // computed for board list responses
+	PreemptTurnStartedAt  *time.Time           `json:"preempt_turn_started_at,omitempty"`
+	PreemptAttempts       int                  `json:"preempt_attempts,omitempty"`
+	PreemptAttemptedAt    *time.Time           `json:"preempt_attempted_at,omitempty"`
 	ReadThrough           int                  `json:"read_through,omitempty"`
 	AppendRetryFor        int                  `json:"append_retry_for,omitempty"`
 	DispatchQueue         []queueBrief         `json:"dispatch_queue,omitempty"`
@@ -197,6 +202,7 @@ type queueEnqueueRequest struct {
 	Executor           *queueSource       `json:"executor"`
 	FallbackExecutors  []queueSource      `json:"fallback_executors,omitempty"`
 	NewSession         bool               `json:"new_session"`
+	Preempt            bool               `json:"preempt,omitempty"`
 	Priority           string             `json:"priority"`
 	Prompt             string             `json:"prompt"`
 	Source             *queueSource       `json:"source"`
@@ -304,14 +310,15 @@ type queueCenter struct {
 	allowedRepoRoots                                  []string
 	kick                                              chan struct{}
 
-	mu            sync.Mutex
-	seq           int64
-	items         map[string]*queueItem
-	events        map[string][]queueItemEvent
-	keys          map[string]string
-	wakes         map[string][]time.Time
-	inflight      map[string]bool
-	takeoverStops map[string]bool
+	mu             sync.Mutex
+	seq            int64
+	items          map[string]*queueItem
+	events         map[string][]queueItemEvent
+	keys           map[string]string
+	wakes          map[string][]time.Time
+	inflight       map[string]bool
+	takeoverStops  map[string]bool
+	directPreempts map[string]queueDirectPreempt
 }
 
 func newQueueCenter(dir string) (*queueCenter, error) {
@@ -335,6 +342,7 @@ func newQueueCenter(dir string) (*queueCenter, error) {
 		wakes:           make(map[string][]time.Time),
 		inflight:        make(map[string]bool),
 		sessionStalls:   make(map[string]queueSessionStall),
+		directPreempts:  make(map[string]queueDirectPreempt),
 	}
 	if err := c.loadStore(); err != nil {
 		return nil, fmt.Errorf("load queue store: %w", err)
@@ -523,7 +531,7 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 	}
 	it := &queueItem{
 		IdempotencyKey: req.IdempotencyKey, Kind: queueKindOrder,
-		NewSession: req.NewSession, Priority: queuePriority(req.Priority), Prompt: req.Prompt,
+		NewSession: req.NewSession, Preempt: req.Preempt, Priority: queuePriority(req.Priority), Prompt: req.Prompt,
 		Source: req.Source, WakeSourceOnFinish: req.WakeSourceOnFinish, Coalesce: req.Coalesce, Visible: req.Visible,
 		Title: req.Title, Line: req.Line, Batch: strings.TrimSpace(req.Batch), Due: req.Due, Owner: req.Owner, RegisteredBy: req.RegisteredBy,
 		SourceRef: req.SourceRef, WaitsOn: req.WaitsOn, Evidence: queueEvidence(nil, req.Evidence, ""),
@@ -544,6 +552,9 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		it.Batch = queuePromptBatch(it.Prompt)
 	}
 	it.assign(req.Executor)
+	if req.Preempt && req.Priority == "" {
+		it.Priority = "P1"
+	}
 	switch {
 	case req.IdempotencyKey == "":
 		return queueEnqueueResponse{}, http.StatusBadRequest, errors.New("idempotency_key is required")
@@ -555,6 +566,8 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		return queueEnqueueResponse{}, http.StatusBadRequest, errors.New("executor instance, project, session_key and prompt are required")
 	case it.Executor == nil && strings.TrimSpace(it.Title) == "":
 		return queueEnqueueResponse{}, http.StatusBadRequest, errors.New("unassigned items require a title")
+	case req.Preempt && it.Executor == nil:
+		return queueEnqueueResponse{}, http.StatusBadRequest, errors.New("preempt requires an executor")
 	case req.Coalesce && req.WakeSourceOnFinish:
 		return queueEnqueueResponse{}, http.StatusBadRequest, errors.New("coalesce order cannot wake source on finish")
 	case req.Coalesce && req.NewSession:
@@ -669,6 +682,16 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		enqueueSwitchAlert = formatFallbackSwitchHistoryAlert(it, it.FallbackHistory, enqueueSwitchTarget)
 		it.FallbackAlert = enqueueSwitchAlert
 		it.note(c.now(), queueStatusQueued, fmt.Sprintf("fallback %s -> %s (%s)", queueTargetLabel(orig), queueTargetLabel(enqueueSwitchTarget), firstEv.Reason))
+	}
+	if it.Preempt {
+		it.note(it.CreatedAt, it.Status, "direct turn preempt requested")
+		view := views[it.Instance]
+		if row, found := view.session(it.Project, it.SessionKey); view.Reachable && found &&
+			row.State == "busy" && row.TurnStartedAt != nil && !row.TurnStartedAt.IsZero() {
+			// A different turn may own this lane by the first scheduling pass.
+			it.PreemptTurnStartedAt = row.TurnStartedAt
+			it.note(it.CreatedAt, it.Status, "direct turn preempt targeted "+row.TurnStartedAt.Format(time.RFC3339Nano))
+		}
 	}
 	if err := c.validateWaitsLocked(it.ID, it.WaitsOn); err != nil {
 		return queueEnqueueResponse{}, http.StatusBadRequest, err
@@ -1182,6 +1205,8 @@ func (c *queueCenter) step(ctx context.Context) {
 		request  queueStopRequest
 	}
 	var takeovers []claimedStop
+	var directStops []queueSessionStop
+	preempting := make(map[string]bool)
 	c.mu.Lock()
 	// A recovery committed after snapshotStart has already signalled a
 	// fresh step. This one might still see the pre-probe offline snapshot.
@@ -1195,7 +1220,7 @@ func (c *queueCenter) step(ctx context.Context) {
 		items = append(items, it)
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Seq < items[j].Seq })
-	sessionStops := c.sessionStallsLocked(items, views, now)
+	c.pruneDirectPreemptsLocked(views)
 	busy := make(map[string]bool)
 	busyCronPrefix := make(map[string]bool)
 	for _, it := range items {
@@ -1286,6 +1311,15 @@ func (c *queueCenter) step(ctx context.Context) {
 			continue
 		}
 		if row, ok := view.session(it.Project, it.SessionKey); ok && row.State != "idle" {
+			if stop, matched := c.claimDirectPreemptLocked(it.Instance, lane, row, now); matched {
+				preempting[lane] = true
+				if stop.request.Preempt {
+					directStops = append(directStops, stop)
+				}
+			}
+			continue
+		}
+		if c.directPreempts[lane].inFlight {
 			continue
 		}
 		for _, head := range c.laneOrderLocked(lane) {
@@ -1322,6 +1356,7 @@ func (c *queueCenter) step(ctx context.Context) {
 			break
 		}
 	}
+	sessionStops := c.sessionStallsLocked(items, views, now, preempting)
 	for _, it := range launch {
 		c.inflight[it.ID] = true
 	}
@@ -1340,6 +1375,9 @@ func (c *queueCenter) step(ctx context.Context) {
 	}
 	for _, stop := range sessionStops {
 		c.spawn(func() { c.requestSessionStop(ctx, stop) })
+	}
+	for _, stop := range directStops {
+		c.spawn(func() { c.requestDirectPreempt(ctx, stop) })
 	}
 }
 
@@ -1584,6 +1622,8 @@ func (c *queueCenter) applyDepth(nodes []queueFleetNode) {
 		}
 	}
 	for i := range nodes {
+		// Remote rows also back the scheduler's fleet view.
+		nodes[i].Sessions = slices.Clone(nodes[i].Sessions)
 		for j := range nodes[i].Sessions {
 			row := &nodes[i].Sessions[j]
 			row.QueueDepth = depth[nodes[i].Instance+"\x00"+row.Project+"\x00"+row.SessionKey]

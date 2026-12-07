@@ -80,6 +80,17 @@ func TestDeferredMessage_AlwaysOrdinaryAndFinishingTurns(t *testing.T) {
 }
 func TestDeferredMessage_FailedSteerQueuesAndNotifiesOnce(t *testing.T) {
 	e, p, as, key := deferredFixture(t, true, false)
+	session := e.sessions.GetOrCreateActive(key)
+	if !session.TryLock() {
+		t.Fatal("could not start timer turn")
+	}
+	defer session.Unlock()
+	session.setQueueTurn(time.Now(), "timer", "", queueDefaultStallAfter)
+	as.beforeEnqueue = func(DeferredMessage) {
+		if row := e.queueSessionSnapshot()[key]; row.TurnSource != "human" {
+			t.Fatalf("human input exposed to a concurrent preempt: %+v", row)
+		}
+	}
 	as.injectErr = errors.New("expected turn id expired")
 	accepted := 0
 	e.ReceiveMessage(p, &Message{SessionKey: key, Content: "first", MessageID: "one", OnAccepted: func() { accepted++ }})

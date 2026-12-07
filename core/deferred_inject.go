@@ -55,6 +55,17 @@ func (e *Engine) handleDeferredMessage(p Platform, msg *Message, key string, ses
 }
 
 func (e *Engine) enqueueDeferredMessage(p Platform, msg *Message, key string, state *interactiveState, queue DeferredMessageSender, sessions *SessionManager, attempted, accepted bool) bool {
+	session := sessions.GetOrCreateActive(msg.SessionKey)
+	state.mu.Lock()
+	if state.stopped {
+		state.mu.Unlock()
+		return false
+	}
+	// Protect the turn before passing human input to the backend's own
+	// queue, whose delivery can race with a center stop request.
+	session.protectQueueTurnWithHumanInput()
+	state.mu.Unlock()
+
 	ready := make(chan struct{})
 	defer close(ready)
 	replyCtx, id := msg.ReplyCtx, msg.MessageID
@@ -80,7 +91,6 @@ func (e *Engine) enqueueDeferredMessage(p Platform, msg *Message, key string, st
 		return true
 	}
 	if !accepted {
-		session := sessions.GetOrCreateActive(msg.SessionKey)
 		session.AddHistory("user", msg.Content)
 		session.TouchUserActivity()
 		sessions.Save()
