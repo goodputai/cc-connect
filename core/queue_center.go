@@ -770,7 +770,7 @@ func (it *queueItem) hasDispatchedTurn() bool {
 }
 
 // laneBusyLocked reports whether target's executor lane currently has an active turn
-// (center-tracked or reported non-idle by the executor fleet) or an in-flight preempt stop.
+// (center-tracked or reported non-idle by the executor fleet) or an in-flight start/stop RPC.
 func (c *queueCenter) laneBusyLocked(target *queueSource, views map[string]queueView, excludeID string) (bool, string) {
 	if target == nil {
 		return false, ""
@@ -782,8 +782,8 @@ func (c *queueCenter) laneBusyLocked(target *queueSource, views map[string]queue
 		if other.ID == excludeID || other.lane() != lane {
 			continue
 		}
-		if other.PreemptStopAttempt != "" && (c.inflight[other.ID] || c.takeoverStops[other.ID]) {
-			return true, "preempt stop in progress for " + other.ID
+		if c.inflight[other.ID] || c.takeoverStops[other.ID] {
+			return true, "turn start/stop in progress for " + other.ID
 		}
 		if other.hasDispatchedTurn() {
 			if stale := c.staleDispatchedTurnReasonLocked(other, view, now); stale != "" {
@@ -792,11 +792,11 @@ func (c *queueCenter) laneBusyLocked(target *queueSource, views map[string]queue
 			return true, "running item " + other.ID
 		}
 	}
+	if views != nil && view.Known && !view.Reachable {
+		return true, "executor unreachable; cannot verify session is idle"
+	}
 	if view.Reachable {
 		if row, ok := view.session(target.Project, target.SessionKey); ok && row.State != "idle" {
-			if excludeID != "" && row.ItemID == excludeID {
-				return false, ""
-			}
 			if row.ItemID != "" {
 				return true, fmt.Sprintf("executor session %s (item %s)", row.State, row.ItemID)
 			}

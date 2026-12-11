@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -32,6 +31,19 @@ func TestQueueNewSessionRejectsBusyLaneAndAllowsIdleAndCron(t *testing.T) {
 		return rr.Code, out
 	}
 
+	patchHTTP := func(id string, body map[string]any) (int, map[string]any) {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest(http.MethodPatch, "/v1/queue/items/"+id, bytes.NewReader(raw)))
+		var out map[string]any
+		_ = json.Unmarshal(rr.Body.Bytes(), &out)
+		return rr.Code, out
+	}
+
 	// Start a normal order on the primary lane so the lane is actively running.
 	running := e.mustEnqueue("long-running-turn")
 	e.c.step(ctx)
@@ -46,7 +58,7 @@ func TestQueueNewSessionRejectsBusyLaneAndAllowsIdleAndCron(t *testing.T) {
 		Prompt:         "side session while busy",
 		NewSession:     true,
 	})
-	if code != http.StatusConflict || body["code"] != queueCodeSessionBusy {
+	if code != http.StatusConflict || body["code"] != queueCodeSessionBusy || !strings.Contains(body["error"].(string), "running item "+running) {
 		t.Fatalf("new_session on running lane = HTTP %d %v, want 409 %s", code, body, queueCodeSessionBusy)
 	}
 	if _, ok := e.c.keys["side-busy-running"]; ok {
@@ -64,16 +76,18 @@ func TestQueueNewSessionRejectsBusyLaneAndAllowsIdleAndCron(t *testing.T) {
 		t.Fatalf("cron new_session on running lane = HTTP %d %v, want 201", code, body)
 	}
 
-	// Negative control 2: unassigned NewSession item cannot bypass via PATCH executor onto busy lane.
+	// Negative control 2: unassigned NewSession item cannot bypass via HTTP PATCH executor onto busy lane.
 	unassigned := e.mustEnqueue("unassigned-side", func(r *queueEnqueueRequest) {
 		r.Executor = nil
 		r.Instance, r.Project, r.SessionKey = "", "", ""
 		r.Title = "unassigned side session"
 		r.NewSession = true
 	})
-	execRaw, _ := json.Marshal(&queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey})
-	if _, pCode, pErr := e.c.patch(unassigned, queuePatchRequest{Executor: execRaw}); pCode != http.StatusConflict || !errors.Is(pErr, errQueueSessionBusy) {
-		t.Fatalf("patch executor onto busy lane = HTTP %d %v, want 409 errQueueSessionBusy", pCode, pErr)
+	pCode, pBody := patchHTTP(unassigned, map[string]any{
+		"executor": map[string]any{"instance": qcLocal, "project": qcProject, "session_key": qcKey},
+	})
+	if pCode != http.StatusConflict || pBody["code"] != queueCodeSessionBusy {
+		t.Fatalf("HTTP PATCH executor onto busy lane = HTTP %d %v, want 409 %s", pCode, pBody, queueCodeSessionBusy)
 	}
 	if got := e.c.lookup(unassigned); got.Executor != nil {
 		t.Fatalf("rejected patch must leave executor nil, got %+v", got.Executor)
@@ -92,15 +106,17 @@ func TestQueueNewSessionRejectsBusyLaneAndAllowsIdleAndCron(t *testing.T) {
 		t.Fatalf("new_session on separate idle lane = HTTP %d %v, want 201", code, body)
 	}
 
-	// Complete the running turn and cancel the cron job so the primary lane becomes idle.
+	// Complete the running turn and cancel the queued cron order so the primary lane becomes idle.
 	if _, err := e.c.report(running, "finished", queueTurnReport{Status: queueReportDone, Tail: "done"}); err != nil {
 		t.Fatal(err)
 	}
-	if cronID, _ := body["id"].(string); cronID != "" {
-		_ = cronID
+	if cronID := e.c.keys["cron:patrol-1:20261211T1800"]; cronID != "" {
+		if _, cCode, err := e.c.cancel(cronID, "clear lane"); cCode != http.StatusOK || err != nil {
+			t.Fatalf("cancel cron = HTTP %d %v", cCode, err)
+		}
 	}
 
-	// Negative control 3: executor reports human busy (no queue item running) -> 409 session_busy.
+	// Negative control 3: executor reports human busy -> 409 session_busy mentioning human.
 	e.rows[qcProject+"\x00"+qcKey] = queueSession{
 		Project: qcProject, SessionKey: qcKey, State: "busy", TurnSource: "human",
 	}
@@ -110,11 +126,11 @@ func TestQueueNewSessionRejectsBusyLaneAndAllowsIdleAndCron(t *testing.T) {
 		Prompt:         "side session during human turn",
 		NewSession:     true,
 	})
-	if code != http.StatusConflict || body["code"] != queueCodeSessionBusy {
-		t.Fatalf("new_session on human-busy lane = HTTP %d %v, want 409 %s", code, body, queueCodeSessionBusy)
+	if code != http.StatusConflict || body["code"] != queueCodeSessionBusy || !strings.Contains(body["error"].(string), "human") {
+		t.Fatalf("new_session on human-busy lane = HTTP %d %v, want 409 %s (human)", code, body, queueCodeSessionBusy)
 	}
 
-	// Negative control 4: executor reports starting -> 409 session_busy.
+	// Negative control 4: executor reports starting -> 409 session_busy mentioning starting.
 	e.rows[qcProject+"\x00"+qcKey] = queueSession{
 		Project: qcProject, SessionKey: qcKey, State: "starting",
 	}
@@ -124,21 +140,52 @@ func TestQueueNewSessionRejectsBusyLaneAndAllowsIdleAndCron(t *testing.T) {
 		Prompt:         "side session during starting",
 		NewSession:     true,
 	})
-	if code != http.StatusConflict || body["code"] != queueCodeSessionBusy {
-		t.Fatalf("new_session on starting lane = HTTP %d %v, want 409 %s", code, body, queueCodeSessionBusy)
+	if code != http.StatusConflict || body["code"] != queueCodeSessionBusy || !strings.Contains(body["error"].(string), "starting") {
+		t.Fatalf("new_session on starting lane = HTTP %d %v, want 409 %s (starting)", code, body, queueCodeSessionBusy)
+	}
+
+	// Negative control 5: superseded order with in-flight takeover stop RPC -> 409 session_busy.
+	e.rows[qcProject+"\x00"+qcKey] = queueSession{Project: qcProject, SessionKey: qcKey, State: "idle"}
+	e.c.mu.Lock()
+	if e.c.takeoverStops == nil {
+		e.c.takeoverStops = map[string]bool{}
+	}
+	e.c.takeoverStops[running] = true
+	e.c.mu.Unlock()
+	code, body = postEnqueue(queueEnqueueRequest{
+		IdempotencyKey: "side-takeover-stop-inflight",
+		Executor:       &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
+		Prompt:         "side session during takeover stop",
+		NewSession:     true,
+	})
+	e.c.mu.Lock()
+	delete(e.c.takeoverStops, running)
+	e.c.mu.Unlock()
+	if code != http.StatusConflict || body["code"] != queueCodeSessionBusy || !strings.Contains(body["error"].(string), "turn start/stop in progress") {
+		t.Fatalf("new_session during takeover stop = HTTP %d %v, want 409 %s", code, body, queueCodeSessionBusy)
+	}
+
+	// Negative control 6: known executor temporarily unreachable -> 409 session_busy (cannot verify idle).
+	origViews := e.c.views
+	fetchedAt := e.c.now()
+	e.c.views = func() map[string]queueView {
+		return map[string]queueView{
+			qcLocal: {Known: true, Reachable: false, FetchedAt: &fetchedAt},
+		}
+	}
+	code, body = postEnqueue(queueEnqueueRequest{
+		IdempotencyKey: "side-unreachable-executor",
+		Executor:       &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
+		Prompt:         "side session while executor unreachable",
+		NewSession:     true,
+	})
+	e.c.views = origViews
+	if code != http.StatusConflict || body["code"] != queueCodeSessionBusy || !strings.Contains(body["error"].(string), "executor unreachable") {
+		t.Fatalf("new_session while executor unreachable = HTTP %d %v, want 409 %s", code, body, queueCodeSessionBusy)
 	}
 
 	// Positive control 3: lane returns to idle -> NewSession enqueues (201) and dispatches cleanly,
 	// and idempotent retry while it is running returns 200 OK instead of 409.
-	e.rows[qcProject+"\x00"+qcKey] = queueSession{
-		Project: qcProject, SessionKey: qcKey, State: "idle",
-	}
-	// Cancel queued cron order so our new_session item dispatches immediately.
-	if cronID := e.c.keys["cron:patrol-1:20261211T1800"]; cronID != "" {
-		if _, cCode, err := e.c.cancel(cronID, "clear lane"); cCode != http.StatusOK || err != nil {
-			t.Fatalf("cancel cron = HTTP %d %v", cCode, err)
-		}
-	}
 	idleReq := queueEnqueueRequest{
 		IdempotencyKey: "side-idle-ok",
 		Executor:       &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
@@ -158,6 +205,21 @@ func TestQueueNewSessionRejectsBusyLaneAndAllowsIdleAndCron(t *testing.T) {
 	code, body = postEnqueue(idleReq)
 	if code != http.StatusOK || body["id"] != sideID {
 		t.Fatalf("idempotent retry of running new_session = HTTP %d %v, want 200 id=%s", code, body, sideID)
+	}
+
+	// Negative control 7: even if sideID hits turnTimeout while executor still reports row.State=="busy"
+	// with row.ItemID==sideID, PATCH {state:"待办", executor:L} MUST still reject with 409 session_busy.
+	e.rows[qcProject+"\x00"+qcKey] = queueSession{
+		Project: qcProject, SessionKey: qcKey, State: "busy",
+		ItemID: sideID, TurnID: e.c.lookup(sideID).TurnID,
+	}
+	e.advance(e.c.turnTimeout + time.Second)
+	pCode, pBody = patchHTTP(sideID, map[string]any{
+		"state":    queueStatusQueued,
+		"executor": map[string]any{"instance": qcLocal, "project": qcProject, "session_key": qcKey},
+	})
+	if pCode != http.StatusConflict || pBody["code"] != queueCodeSessionBusy {
+		t.Fatalf("timed-out NewSession self-reassign onto busy executor = HTTP %d %v, want 409 %s", pCode, pBody, queueCodeSessionBusy)
 	}
 }
 
@@ -207,7 +269,7 @@ func TestQueueZombieTurnRunningRootCauseAndRecovery(t *testing.T) {
 		}
 	})
 
-	t.Run("legacy persisted WAL zombie (Executor==nil && DispatchedAt!=nil) recovers cleanly", func(t *testing.T) {
+	t.Run("legacy persisted WAL zombie (Executor==nil && DispatchedAt!=nil) recovers cleanly and skips bogus RPCs", func(t *testing.T) {
 		for _, targetState := range []string{queueStatusDone, queueStatusCancelled, queueStatusQueued} {
 			t.Run("patch-to-"+targetState, func(t *testing.T) {
 				dir := t.TempDir()
@@ -256,11 +318,97 @@ func TestQueueZombieTurnRunningRootCauseAndRecovery(t *testing.T) {
 				}
 			})
 		}
+
+		// Legacy WAL zombie must NOT emit steerTurn / stopTurn RPCs and must NOT collide with live append-running.
+		t.Run("append-steer-takeover-and-append-running-isolation", func(t *testing.T) {
+			e := newQCEnv(t, t.TempDir())
+			ctx := context.Background()
+			steers, stops := 0, 0
+			e.c.steerTurn = func(context.Context, string, queueSteerTurnRequest) (int, error) {
+				steers++
+				return http.StatusOK, nil
+			}
+			e.c.stopTurn = func(context.Context, string, queueStopRequest) error {
+				stops++
+				return nil
+			}
+
+			zombieID := e.mustEnqueue("legacy-zombie-append", func(r *queueEnqueueRequest) {
+				r.Line, r.Batch = "L1", "B1"
+			})
+			e.c.step(ctx)
+			e.c.mu.Lock()
+			z := e.c.items[zombieID].clone()
+			z.Executor = nil
+			if err := e.c.commitLocked("simulate legacy WAL zombie", z); err != nil {
+				e.c.mu.Unlock()
+				t.Fatal(err)
+			}
+			e.c.mu.Unlock()
+			e.rows[qcProject+"\x00"+qcKey] = queueSession{Project: qcProject, SessionKey: qcKey, State: "idle"}
+
+			// 1. Supplement on legacy zombie must NOT call steerTurn or mark Offered=true.
+			src := &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcSrcKey}
+			res, code, err := e.c.appendOrder(ctx, zombieID, queueAppendMatch{
+				queueSteerRequest: queueSteerRequest{
+					Key: "supp-zombie", Kind: queueAppendSupplement, Source: src, Prompt: "extra note",
+				},
+			})
+			if code != http.StatusOK || err != nil {
+				t.Fatalf("supplement on legacy zombie = HTTP %d %v", code, err)
+			}
+			if steers != 0 || res.Offered {
+				t.Fatalf("supplement on legacy zombie invoked steerTurn=%d offered=%v, want 0/false", steers, res.Offered)
+			}
+
+			// 2. Live running order on the same (lane, line, batch) must match append-running cleanly without 409 collision.
+			liveID := e.mustEnqueue("live-order-same-batch", func(r *queueEnqueueRequest) {
+				r.Line, r.Batch = "L1", "B1"
+			})
+			e.c.step(ctx)
+			if e.status(liveID) != queueStatusRunning {
+				t.Fatalf("live order state = %s, want 进行中", e.status(liveID))
+			}
+			e.c.mu.Lock()
+			matched, mCode, mErr := e.c.findAppendTargetLocked("", queueAppendMatch{
+				Executor: queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
+				Line:     "L1", Batch: "B1",
+			}, "live-match-key")
+			e.c.mu.Unlock()
+			if mCode != http.StatusOK || mErr != nil || matched.ID != liveID {
+				t.Fatalf("findAppendTargetLocked = HTTP %d %v matched=%v, want liveID=%s", mCode, mErr, matched, liveID)
+			}
+
+			// 3. Takeover on legacy zombie must NOT invoke stopTurn RPC.
+			_, tCode, tErr := e.c.appendOrder(ctx, zombieID, queueAppendMatch{
+				queueSteerRequest: queueSteerRequest{
+					Key: "takeover-zombie", Kind: queueAppendTakeover, Source: src, Prompt: "takeover", SupersededBy: liveID,
+				},
+			})
+			if tCode != http.StatusOK || tErr != nil {
+				t.Fatalf("takeover on legacy zombie = HTTP %d %v", tCode, tErr)
+			}
+			if stops != 0 {
+				t.Fatalf("takeover on legacy zombie invoked stopTurn %d times, want 0", stops)
+			}
+		})
 	})
 
-	t.Run("live running turn still returns 409; provably stale dispatched turn converges via PATCH", func(t *testing.T) {
+	t.Run("live running turn still returns HTTP 409 turn_running; provably stale dispatched turn converges via PATCH and clears stall LastError", func(t *testing.T) {
 		e := newQCEnv(t, t.TempDir())
 		ctx := context.Background()
+		mux := http.NewServeMux()
+		e.c.register(mux)
+
+		patchHTTP := func(id string, body map[string]any) (int, map[string]any) {
+			t.Helper()
+			raw, _ := json.Marshal(body)
+			rr := httptest.NewRecorder()
+			mux.ServeHTTP(rr, httptest.NewRequest(http.MethodPatch, "/v1/queue/items/"+id, bytes.NewReader(raw)))
+			var out map[string]any
+			_ = json.Unmarshal(rr.Body.Bytes(), &out)
+			return rr.Code, out
+		}
 
 		id := e.mustEnqueue("live-then-stale")
 		e.c.step(ctx)
@@ -273,10 +421,11 @@ func TestQueueZombieTurnRunningRootCauseAndRecovery(t *testing.T) {
 		}
 		e.advance(2 * time.Minute)
 
-		// Negative control: genuinely live turn MUST still reject PATCH with 409 turn_running.
+		// Negative control: genuinely live turn MUST still reject HTTP PATCH with 409 code=turn_running.
 		for _, st := range []string{queueStatusDone, queueStatusCancelled, queueStatusQueued} {
-			if _, code, err := e.c.patch(id, queuePatchRequest{State: st, Reason: "should reject"}); code != http.StatusConflict || err == nil {
-				t.Fatalf("live turn patch to %s = HTTP %d %v, want 409", st, code, err)
+			code, body := patchHTTP(id, map[string]any{"state": st, "reason": "should reject"})
+			if code != http.StatusConflict || body["code"] != queueCodeTurnRunning {
+				t.Fatalf("live turn HTTP PATCH to %s = HTTP %d %v, want 409 %s", st, code, body, queueCodeTurnRunning)
 			}
 		}
 
@@ -285,15 +434,17 @@ func TestQueueZombieTurnRunningRootCauseAndRecovery(t *testing.T) {
 		stopping := e.c.items[id].clone()
 		stopAt := e.c.now()
 		stopping.StopRequestedAt = &stopAt
-		if err := e.c.commitLocked("simulate pending stop", stopping); err != nil {
+		stopping.Stalled = true
+		stopping.LastError = "执行方 15 分钟无事件"
+		if err := e.c.commitLocked("simulate pending stop after stall", stopping); err != nil {
 			e.c.mu.Unlock()
 			t.Fatal(err)
 		}
 		e.c.mu.Unlock()
 		e.rows[qcProject+"\x00"+qcKey] = queueSession{Project: qcProject, SessionKey: qcKey, State: "idle"}
 		e.advance(5 * time.Second)
-		if _, code, err := e.c.patch(id, queuePatchRequest{State: queueStatusCancelled, Reason: "during stop"}); code != http.StatusConflict || err == nil {
-			t.Fatalf("pending-stop patch = HTTP %d %v, want 409", code, err)
+		if code, body := patchHTTP(id, map[string]any{"state": queueStatusCancelled, "reason": "during stop"}); code != http.StatusConflict || body["code"] != queueCodeTurnRunning {
+			t.Fatalf("pending-stop HTTP PATCH = HTTP %d %v, want 409 %s", code, body, queueCodeTurnRunning)
 		}
 
 		// Clear pending stop: now fleet is reachable, fresh (FetchedAt > StartedAt), and idle -> stale turn!
@@ -306,7 +457,7 @@ func TestQueueZombieTurnRunningRootCauseAndRecovery(t *testing.T) {
 		}
 		e.c.mu.Unlock()
 
-		// Without waiting for step(), PATCH state=完成 safely reconciles and converges!
+		// Without waiting for step(), PATCH state=完成 safely reconciles, clears prior stall LastError, and converges!
 		done, code, err := e.c.patch(id, queuePatchRequest{
 			State:  queueStatusDone,
 			Reason: "executor idle, closing stale running item",
@@ -314,8 +465,9 @@ func TestQueueZombieTurnRunningRootCauseAndRecovery(t *testing.T) {
 		if code != http.StatusOK || err != nil {
 			t.Fatalf("reconcile stale turn via PATCH Done = HTTP %d %v", code, err)
 		}
-		if done.Status != queueStatusDone || done.DispatchedAt != nil {
-			t.Fatalf("after stale PATCH Done: status=%s dispatched=%v", done.Status, done.DispatchedAt)
+		if done.Status != queueStatusDone || done.DispatchedAt != nil || done.LastError != "" || done.Stalled {
+			t.Fatalf("after stale PATCH Done: status=%s dispatched=%v last_error=%q stalled=%v",
+				done.Status, done.DispatchedAt, done.LastError, done.Stalled)
 		}
 		foundReconcileNote := false
 		for _, h := range done.History {
@@ -329,12 +481,12 @@ func TestQueueZombieTurnRunningRootCauseAndRecovery(t *testing.T) {
 		}
 	})
 
-	t.Run("stale turn released to Queued clears Executor and does not self-block NewSession reassignment", func(t *testing.T) {
+	t.Run("stale turn released to Queued handles omitted/null/new executor and clears prior stall LastError", func(t *testing.T) {
 		e := newQCEnv(t, t.TempDir())
 		ctx := context.Background()
 
-		// Release to Queued without executor -> unassigned so it won't auto-redispatch.
-		id1 := e.mustEnqueue("stale-to-queued")
+		// 1. Omitted executor -> unassigned with LastError=lost-finish.
+		id1 := e.mustEnqueue("stale-to-queued-omitted")
 		e.c.step(ctx)
 		e.rows[qcProject+"\x00"+qcKey] = queueSession{Project: qcProject, SessionKey: qcKey, State: "idle"}
 		e.advance(10 * time.Second)
@@ -348,9 +500,33 @@ func TestQueueZombieTurnRunningRootCauseAndRecovery(t *testing.T) {
 				q1.Status, q1.Executor, q1.DispatchedAt, q1.LastError)
 		}
 
-		// Release stale NewSession item to Queued and reassign to same idle lane atomically.
+		// 2. Explicit JSON null executor -> same symmetric behavior (unassigned + LastError=lost-finish).
+		idNull := e.mustEnqueue("stale-to-queued-null-exec")
+		e.c.step(ctx)
+		e.rows[qcProject+"\x00"+qcKey] = queueSession{Project: qcProject, SessionKey: qcKey, State: "idle"}
+		e.advance(10 * time.Second)
+
+		qNull, code, err := e.c.patch(idNull, queuePatchRequest{State: queueStatusQueued, Executor: json.RawMessage("null")})
+		if code != http.StatusOK || err != nil {
+			t.Fatalf("stale PATCH Queued + executor:null = HTTP %d %v", code, err)
+		}
+		if qNull.Status != queueStatusQueued || qNull.Executor != nil || qNull.DispatchedAt != nil || qNull.LastError != "lost-finish" {
+			t.Fatalf("unexpected executor:null queued state: status=%s exec=%v dispatched=%v last_error=%q",
+				qNull.Status, qNull.Executor, qNull.DispatchedAt, qNull.LastError)
+		}
+
+		// 3. Stale NewSession item with prior stall LastError atomically reassigned to idle lane -> LastError cleared!
 		id2 := e.mustEnqueue("stale-newsession-reassign", func(r *queueEnqueueRequest) { r.NewSession = true })
 		e.c.step(ctx)
+		e.c.mu.Lock()
+		stalled := e.c.items[id2].clone()
+		stalled.Stalled = true
+		stalled.LastError = "执行方 15 分钟无事件"
+		if err := e.c.commitLocked("simulate stall before idle", stalled); err != nil {
+			e.c.mu.Unlock()
+			t.Fatal(err)
+		}
+		e.c.mu.Unlock()
 		e.rows[qcProject+"\x00"+qcKey] = queueSession{Project: qcProject, SessionKey: qcKey, State: "idle"}
 		e.advance(10 * time.Second)
 
@@ -359,43 +535,83 @@ func TestQueueZombieTurnRunningRootCauseAndRecovery(t *testing.T) {
 		if code != http.StatusOK || err != nil {
 			t.Fatalf("stale NewSession PATCH Queued+Executor = HTTP %d %v", code, err)
 		}
-		if q2.Status != queueStatusQueued || q2.Executor == nil || q2.DispatchedAt != nil {
-			t.Fatalf("unexpected reassigned state: status=%s exec=%+v dispatched=%v", q2.Status, q2.Executor, q2.DispatchedAt)
+		if q2.Status != queueStatusQueued || q2.Executor == nil || q2.DispatchedAt != nil || q2.LastError != "" || q2.Stalled {
+			t.Fatalf("unexpected reassigned state: status=%s exec=%+v dispatched=%v last_error=%q stalled=%v",
+				q2.Status, q2.Executor, q2.DispatchedAt, q2.LastError, q2.Stalled)
 		}
 	})
 
-	t.Run("unknown removed executor and TurnID mismatch converge after grace", func(t *testing.T) {
-		e := newQCEnv(t, t.TempDir())
-		ctx := context.Background()
+	t.Run("unknown removed executor, unreachable executor, dispatch_failed, TurnID mismatch, and nil views guard", func(t *testing.T) {
+		// 1. Nil c.views must NEVER falsely trigger !view.Known after queueExecutorGrace.
+		eNil := newQCEnv(t, t.TempDir())
+		idNil := eNil.mustEnqueue("nil-views-guard")
+		eNil.c.step(context.Background())
+		eNil.c.views = nil
+		eNil.advance(queueExecutorGrace + time.Minute)
+		if _, code, _ := eNil.c.patch(idNil, queuePatchRequest{State: queueStatusCancelled, Reason: "no fleet"}); code != http.StatusConflict {
+			t.Fatalf("patch with c.views==nil after grace = HTTP %d, want 409", code)
+		}
 
+		// 2. Removed instance (empty non-nil map: Known=false, UnreachableSince=nil) converges after grace.
+		e := newQCEnv(t, t.TempDir())
 		id := e.mustEnqueue("removed-instance-item")
-		e.c.step(ctx)
-		// Remove instance completely from fleet views (Known=false, UnreachableSince=nil).
+		e.c.step(context.Background())
 		e.c.views = func() map[string]queueView { return map[string]queueView{} }
 
-		// Negative control: before queueExecutorGrace, still 409.
 		e.advance(queueExecutorGrace - time.Second)
 		if _, code, _ := e.c.patch(id, queuePatchRequest{State: queueStatusCancelled, Reason: "too early"}); code != http.StatusConflict {
 			t.Fatalf("unknown executor before grace = HTTP %d, want 409", code)
 		}
-
-		// After queueExecutorGrace, PATCH converges cleanly.
 		e.advance(2 * time.Second)
 		got, code, err := e.c.patch(id, queuePatchRequest{State: queueStatusCancelled, Reason: "instance retired"})
 		if code != http.StatusOK || err != nil || got.Status != queueStatusCancelled {
 			t.Fatalf("unknown executor after grace = HTTP %d %v status=%s", code, err, got.Status)
 		}
 
-		// TurnID mismatch detection on reachable executor.
+		// 3. Unreachable executor converges via PATCH after queueExecutorGrace.
+		eUnreach := newQCEnv(t, t.TempDir())
+		idUnreach := eUnreach.mustEnqueue("unreachable-item")
+		eUnreach.c.step(context.Background())
+		unreachSince := eUnreach.c.now()
+		eUnreach.c.views = func() map[string]queueView {
+			return map[string]queueView{
+				qcLocal: {Known: true, Reachable: false, UnreachableSince: &unreachSince},
+			}
+		}
+		eUnreach.advance(queueExecutorGrace + time.Second)
+		gotUnreach, code, err := eUnreach.c.patch(idUnreach, queuePatchRequest{State: queueStatusCancelled, Reason: "host dead"})
+		if code != http.StatusOK || err != nil || gotUnreach.Status != queueStatusCancelled {
+			t.Fatalf("unreachable executor after grace = HTTP %d %v status=%s", code, err, gotUnreach.Status)
+		}
+
+		// 4. dispatch_failed (StartedAt == nil past dispatchTimeout, not inflight) converges via PATCH.
+		eDisp := newQCEnv(t, t.TempDir())
+		idDisp := eDisp.mustEnqueue("dispatch-failed-item")
+		eDisp.c.step(context.Background())
+		eDisp.c.mu.Lock()
+		stuckDisp := eDisp.c.items[idDisp].clone()
+		stuckDisp.StartedAt = nil
+		if err := eDisp.c.commitLocked("simulate lost start report", stuckDisp); err != nil {
+			eDisp.c.mu.Unlock()
+			t.Fatal(err)
+		}
+		eDisp.c.mu.Unlock()
+		eDisp.advance(eDisp.c.dispatchTimeout + time.Second)
+		gotDisp, code, err := eDisp.c.patch(idDisp, queuePatchRequest{State: queueStatusCancelled, Reason: "dispatch timed out"})
+		if code != http.StatusOK || err != nil || gotDisp.Status != queueStatusCancelled {
+			t.Fatalf("dispatch_failed PATCH = HTTP %d %v status=%s", code, err, gotDisp.Status)
+		}
+
+		// 5. TurnID mismatch detection on reachable executor.
 		e2 := newQCEnv(t, t.TempDir())
 		id2 := e2.mustEnqueue("turn-mismatch-item")
-		e2.c.step(ctx)
+		e2.c.step(context.Background())
 		e2.rows[qcProject+"\x00"+qcKey] = queueSession{
 			Project: qcProject, SessionKey: qcKey, State: "busy",
 			ItemID: id2, TurnID: "t_different_turn",
 		}
 		e2.advance(10 * time.Second)
-		e2.c.step(ctx)
+		e2.c.step(context.Background())
 		if got2 := e2.c.lookup(id2); got2.Status != queueStatusQueued || got2.LastError != "lost-finish" || got2.DispatchedAt != nil {
 			t.Fatalf("TurnID mismatch after step = status:%s err:%q dispatched:%v, want queued/lost-finish/nil",
 				got2.Status, got2.LastError, got2.DispatchedAt)

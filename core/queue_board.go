@@ -243,7 +243,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	if it.hasDispatchedTurn() &&
 		(req.State != "" || req.Prompt != nil || req.Priority != nil || req.Executor != nil || req.WaitsOn != nil) {
 		canReconcile := req.State == queueStatusDone || req.State == queueStatusCancelled || req.State == queueStatusQueued
-		if canReconcile {
+		if canReconcile && views != nil {
 			reconciledStale = c.staleDispatchedTurnReasonLocked(it, views[it.Instance], now)
 		}
 		if reconciledStale == "" {
@@ -264,13 +264,14 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		next.CoalescedCompletions = nil
 		next.CheckRestart, next.RestartPending = false, false
 		next.clearStall()
+		next.LastError = ""
 		next.note(now, next.Status, "reconciled stale turn: "+reconciledStale)
 		if req.State == queueStatusQueued {
 			next.Status = queueStatusQueued
 			next.StartedAt = nil
 			next.TurnID, next.Attempt = "", ""
 			next.clearCompletionPreempt()
-			if req.Executor == nil {
+			if executor == nil {
 				next.Executor = nil
 				next.LastError = reconciledStale
 			}

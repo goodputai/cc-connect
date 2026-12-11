@@ -168,7 +168,7 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 		queueSteerRequest: req, Number: len(it.Steers) + 1,
 		At: c.now(), State: queueAppendRecorded,
 	}
-	if it.Status == queueStatusRunning {
+	if it.hasDispatchedTurn() {
 		rec.Attempt, rec.TurnID = it.Attempt, it.TurnID
 		rec.Offered = req.Kind != queueAppendTakeover && it.TurnID != "" && c.steerTurn != nil &&
 			it.appendOfferedThrough(true) == it.appendCount()
@@ -277,7 +277,7 @@ func (c *queueCenter) findAppendTargetLocked(id string, m queueAppendMatch, key 
 		if slices.ContainsFunc(it.Steers, func(rec queueSteerRecord) bool { return rec.Key == key }) {
 			return it, http.StatusOK, nil
 		}
-		if it.Status == queueStatusRunning {
+		if it.hasDispatchedTurn() {
 			if current != nil {
 				return nil, http.StatusConflict, errors.New("multiple running orders match line and batch")
 			}
