@@ -236,6 +236,8 @@ func (f *queueFleet) snapshot() []queueFleetNode {
 		node, ok := f.nodes[peer.name]
 		if !ok {
 			node = queueFleetNode{Instance: peer.name, Sessions: []queueSession{}}
+		} else {
+			node.Sessions = append([]queueSession(nil), node.Sessions...)
 		}
 		nodes = append(nodes, node)
 	}
@@ -374,7 +376,7 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 		local := queueFleetNode{Instance: cfg.Instance, Reachable: true, FetchedAt: &now, Sessions: s.queueSessions(cfg.Instance)}
 		nodes := append([]queueFleetNode{local}, fleet.snapshot()...)
 		center.applyDepth(nodes)
-		apiJSON(w, http.StatusOK, nodes)
+		serveQueueFleet(w, r, nodes)
 	})
 	center.register(mux)
 	ctx, err := s.startQueueHTTP(cfg.Address, mux, func(ctx context.Context) {
@@ -748,4 +750,60 @@ func queueJSONMaybeGzip(w http.ResponseWriter, r *http.Request, v any) {
 	if err := zw.Close(); err != nil {
 		slog.Error("queue: close gzip writer failed", "error", err)
 	}
+}
+
+func filterQueueFleet(nodes []queueFleetNode, q url.Values) ([]queueFleetNode, error) {
+	instance := q.Get("instance")
+	project := q.Get("project")
+	sessionKey := q.Get("session_key")
+	state := q.Get("state")
+	switch state {
+	case "", "all":
+		state = ""
+	case "idle", "starting", "busy":
+	default:
+		return nil, errors.New("unknown state filter")
+	}
+	var activeOnly bool
+	switch q.Get("active") {
+	case "", "false":
+	case "true":
+		activeOnly = true
+	default:
+		return nil, errors.New("active must be true or false")
+	}
+	filtered := make([]queueFleetNode, 0, len(nodes))
+	for _, node := range nodes {
+		if instance != "" && node.Instance != instance {
+			continue
+		}
+		sessions := make([]queueSession, 0, len(node.Sessions))
+		for _, sess := range node.Sessions {
+			if project != "" && sess.Project != project {
+				continue
+			}
+			if sessionKey != "" && sess.SessionKey != sessionKey {
+				continue
+			}
+			if state != "" && sess.State != state {
+				continue
+			}
+			if activeOnly && sess.State == "idle" && sess.QueueDepth <= 0 && sess.TurnStartedAt == nil {
+				continue
+			}
+			sessions = append(sessions, sess)
+		}
+		node.Sessions = sessions
+		filtered = append(filtered, node)
+	}
+	return filtered, nil
+}
+
+func serveQueueFleet(w http.ResponseWriter, r *http.Request, nodes []queueFleetNode) {
+	filtered, err := filterQueueFleet(nodes, r.URL.Query())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	queueJSONMaybeGzip(w, r, filtered)
 }

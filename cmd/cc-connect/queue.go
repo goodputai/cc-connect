@@ -102,9 +102,9 @@ func queueCommand(args []string, out io.Writer) error {
 	f := flag.NewFlagSet("cc-connect queue "+cmd, flag.ContinueOnError)
 	board := f.String("board", "", "board name (A, B or DH)")
 	center := f.String("center", os.Getenv("CCQ_CENTER"), "queue center HTTP(S) origin")
-	var id, title, line, owner, by, due, source, waiting, priority, follows, state, evidence, reason, idem string
+	var id, title, line, owner, by, due, source, waiting, priority, follows, state, evidence, reason, idem, terminalSince string
 	var instance, project, session, prompt string
-	var open, overdue, jsonOutput bool
+	var open, overdue, allItems, jsonOutput bool
 	var limit int
 	switch cmd {
 	case "add":
@@ -134,6 +134,8 @@ func queueCommand(args []string, out io.Writer) error {
 		if cmd == "list" {
 			f.BoolVar(&open, "open", false, "show open items")
 			f.BoolVar(&overdue, "overdue", false, "show overdue open items")
+			f.BoolVar(&allItems, "all", false, "include closed items older than the default time window")
+			f.StringVar(&terminalSince, "terminal-since", "", "include closed items finished at or after RFC3339 timestamp")
 		} else {
 			f.IntVar(&limit, "limit", 10, "maximum number of bottlenecks")
 		}
@@ -250,10 +252,19 @@ func queueCommand(args []string, out io.Writer) error {
 		}
 		return nil
 	}
-	q := url.Values{"board": {*board}, "line": {line}, "state": {state}}
+	q := url.Values{"board": {*board}, "line": {line}, "state": {state}, "view": {"summary"}}
 	if cmd == "list" {
+		if allItems && strings.TrimSpace(terminalSince) != "" {
+			return errors.New("cannot combine --all with --terminal-since")
+		}
 		q.Set("open", strconv.FormatBool(open))
 		q.Set("overdue", strconv.FormatBool(overdue))
+		if allItems {
+			q.Set("all", "true")
+		}
+		if ts := strings.TrimSpace(terminalSince); ts != "" {
+			q.Set("terminal_since", ts)
+		}
 		return queueCommandList(out, client, q, jsonOutput)
 	}
 	q.Set("limit", strconv.Itoa(limit))
@@ -295,8 +306,12 @@ func queueCommandList(out io.Writer, client *queueCommandClient, q url.Values, j
 		raw  json.RawMessage
 		due  time.Time
 	}
-	q.Set("limit", "1000")
+	const pageLimit = 1000
+	q.Set("view", "summary")
+	q.Set("limit", strconv.Itoa(pageLimit))
 	var all []row
+	direction := ""
+	var prevCursor int64
 	for {
 		raw, err := client.call(http.MethodGet, "items?"+q.Encode(), nil)
 		if err != nil {
@@ -306,6 +321,7 @@ func queueCommandList(out io.Writer, client *queueCommandClient, q url.Values, j
 		if err := json.Unmarshal(raw, &records); err != nil {
 			return err
 		}
+		pageStart := len(all)
 		for _, record := range records {
 			var item queueCommandItem
 			if err := json.Unmarshal(record, &item); err != nil {
@@ -314,10 +330,31 @@ func queueCommandList(out io.Writer, client *queueCommandClient, q url.Values, j
 			due, _ := core.ParseQueueDue(item.Due)
 			all = append(all, row{item, record, due})
 		}
-		if len(records) < 1000 {
+		if len(records) < pageLimit {
 			break
 		}
-		q.Set("after", strconv.FormatInt(all[len(all)-1].item.Seq, 10))
+		firstSeq := all[pageStart].item.Seq
+		lastSeq := all[len(all)-1].item.Seq
+		if firstSeq == lastSeq {
+			return errors.New("queue list returned invalid pagination cursor")
+		}
+		if firstSeq > lastSeq {
+			if direction == "asc" || lastSeq <= 0 || (direction == "desc" && (firstSeq >= prevCursor || lastSeq >= prevCursor)) {
+				return errors.New("queue list returned invalid descending pagination cursor")
+			}
+			direction = "desc"
+			prevCursor = lastSeq
+			q.Del("after")
+			q.Set("before", strconv.FormatInt(lastSeq, 10))
+		} else {
+			if direction == "desc" || lastSeq <= 0 || (direction == "asc" && (firstSeq <= prevCursor || lastSeq <= prevCursor)) {
+				return errors.New("queue list returned invalid ascending pagination cursor")
+			}
+			direction = "asc"
+			prevCursor = lastSeq
+			q.Del("before")
+			q.Set("after", strconv.FormatInt(lastSeq, 10))
+		}
 	}
 	sort.Slice(all, func(i, j int) bool {
 		a, b := all[i], all[j]

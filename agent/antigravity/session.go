@@ -127,7 +127,7 @@ func newAntigravitySession(ctx context.Context, cliBin string, extraArgs []strin
 		}
 	}()
 
-	args := buildAntigravityArgs(cliBin, extraArgs, model, mode, resumeID, agyConfigDir)
+	args := buildAntigravityArgs(extraArgs, model, mode, resumeID, agyConfigDir)
 	commandCtx, cancelCommand := context.WithCancel(sessionCtx)
 	as.cancelCommand = cancelCommand
 	cmd := exec.CommandContext(commandCtx, cliBin, args...)
@@ -169,7 +169,7 @@ func newAntigravitySession(ctx context.Context, cliBin string, extraArgs []strin
 	return as, nil
 }
 
-func buildAntigravityArgs(cliBin string, extraArgs []string, model, mode, resumeID, agyConfigDir string) []string {
+func buildAntigravityArgs(extraArgs []string, model, mode, resumeID, agyConfigDir string) []string {
 	args := append([]string{}, extraArgs...)
 	if agyConfigDir != "" {
 		args = append(args, "--gemini_dir="+agyConfigDir, "--print-timeout=24h")
@@ -177,17 +177,26 @@ func buildAntigravityArgs(cliBin string, extraArgs []string, model, mode, resume
 	if resumeID != "" {
 		args = append(args, "--conversation", resumeID)
 	}
-	// Existing wrapper commands own their model flags. Direct agy supports
-	// the configured model, unless explicit CLI arguments already select one.
-	if filepath.Base(cliBin) == "agy" && strings.TrimSpace(model) != "" {
+	// Pass the configured model to both direct agy and wrapper scripts (such as
+	// agy-bili that only configure proxy/bili and forward "$@"), unless explicit
+	// CLI arguments already select a model (single- or double-dash Go flags).
+	// For wrappers that prepend a default --model before "$@", Go flag parsing
+	// lets the later flag override cleanly, and new_session=true (empty resumeID)
+	// never launches agy without a model.
+	if m := strings.TrimSpace(model); m != "" {
 		explicitModel := false
 		for _, arg := range extraArgs {
-			if arg == "--model" || strings.HasPrefix(arg, "--model=") {
+			if arg == "--" {
+				break
+			}
+			if arg == "--model" || strings.HasPrefix(arg, "--model=") ||
+				arg == "-model" || strings.HasPrefix(arg, "-model=") {
 				explicitModel = true
+				break
 			}
 		}
 		if !explicitModel {
-			args = append(args, "--model", model)
+			args = append(args, "--model", m)
 		}
 	}
 	switch mode {

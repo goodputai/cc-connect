@@ -64,21 +64,88 @@ func TestNormalizeMode(t *testing.T) {
 }
 
 func TestBuildAntigravityArgs_StreamAndWrapper(t *testing.T) {
-	got := buildAntigravityArgs("agy-carbon", []string{"--verbose"}, "config-model", "plan", "sid-1", "/tmp/agy-config")
-	want := []string{"--verbose", "--gemini_dir=/tmp/agy-config", "--print-timeout=24h", "--conversation", "sid-1", "--sandbox", "--input-format", "stream-json", "--output-format", "stream-json", "-p="}
+	got := buildAntigravityArgs([]string{"--verbose"}, "gemini-4-neon-high", "plan", "", "/tmp/agy-config")
+	want := []string{"--verbose", "--gemini_dir=/tmp/agy-config", "--print-timeout=24h", "--model", "gemini-4-neon-high", "--sandbox", "--input-format", "stream-json", "--output-format", "stream-json", "-p="}
 	if !slices.Equal(got, want) {
-		t.Fatalf("args = %q, want %q", got, want)
+		t.Fatalf("new-session args = %q, want %q", got, want)
+	}
+	gotResumed := buildAntigravityArgs([]string{"--verbose"}, " config-model ", "plan", "sid-1", "/tmp/agy-config")
+	wantResumed := []string{"--verbose", "--gemini_dir=/tmp/agy-config", "--print-timeout=24h", "--conversation", "sid-1", "--model", "config-model", "--sandbox", "--input-format", "stream-json", "--output-format", "stream-json", "-p="}
+	if !slices.Equal(gotResumed, wantResumed) {
+		t.Fatalf("resumed args = %q, want %q", gotResumed, wantResumed)
 	}
 	for _, tc := range []struct {
-		extra []string
-		model string
+		name      string
+		extra     []string
+		model     string
+		wantFlag  string
+		wantCount int
 	}{
-		{nil, "configured"}, {[]string{"--model=explicit"}, "explicit"},
+		{"configured", nil, "configured", "configured", 1},
+		{"explicit_double_eq", []string{"--model=explicit"}, "configured", "explicit", 1},
+		{"explicit_double_flag", []string{"--model", "explicit"}, "configured", "explicit", 1},
+		{"explicit_single_eq", []string{"-model=explicit"}, "configured", "explicit", 1},
+		{"explicit_single_flag", []string{"-model", "explicit"}, "configured", "explicit", 1},
+		{"after_double_dash", []string{"--", "--model=positional"}, "configured", "configured", 2},
+		{"empty_model", nil, "   ", "", 0},
 	} {
-		args := buildAntigravityArgs("/usr/bin/agy", tc.extra, "configured", "yolo", "", "")
-		if strings.Count(strings.Join(args, " "), "--model") != 1 || !strings.Contains(strings.Join(args, " "), tc.model) {
-			t.Fatalf("model args = %q, want only %q", args, tc.model)
+		args := buildAntigravityArgs(tc.extra, tc.model, "yolo", "", "")
+		joined := strings.Join(args, " ")
+		count := strings.Count(joined, "-model")
+		if count != tc.wantCount || (tc.wantFlag != "" && !strings.Contains(joined, tc.wantFlag)) {
+			t.Fatalf("%s model args = %q (count=%d), want count=%d containing %q", tc.name, args, count, tc.wantCount, tc.wantFlag)
 		}
+	}
+}
+
+func TestStartSession_NewSessionWrapperReceivesModel(t *testing.T) {
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "argv.txt")
+	wrapper := filepath.Join(dir, "agy-bili")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsFile + "\nexit 0\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		model     string
+		providers []core.ProviderConfig
+		activeIdx int
+		wantModel string
+	}{
+		{"direct_model", "gemini-4-neon-high", nil, -1, "gemini-4-neon-high"},
+		{"provider_model", "", []core.ProviderConfig{{Name: "p1", Model: "provider-model"}}, 0, "provider-model"},
+		{"whitespace_provider_keeps_agent_model", "gemini-4-neon-high", []core.ProviderConfig{{Name: "p1", Model: "   "}}, 0, "gemini-4-neon-high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_ = os.Remove(argsFile)
+			a := &Agent{
+				workDir:   dir,
+				model:     tc.model,
+				providers: tc.providers,
+				activeIdx: tc.activeIdx,
+				mode:      "yolo",
+				cmd:       wrapper,
+			}
+			sess, err := a.StartSession(context.Background(), "")
+			if err != nil {
+				t.Fatalf("StartSession failed: %v", err)
+			}
+			defer sess.Close()
+			for range sess.Events() {
+			}
+			raw, err := os.ReadFile(argsFile)
+			if err != nil {
+				t.Fatalf("wrapper did not record argv: %v", err)
+			}
+			lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+			if !slices.Contains(lines, "--model") || !slices.Contains(lines, tc.wantModel) {
+				t.Fatalf("wrapper argv missing configured model %q: %q", tc.wantModel, lines)
+			}
+			if slices.Contains(lines, "--conversation") {
+				t.Fatalf("new_session unexpectedly passed --conversation: %q", lines)
+			}
+		})
 	}
 }
 
