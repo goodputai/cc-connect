@@ -195,10 +195,18 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 			c.mu.Unlock()
 			return queueAppendResponse{}, http.StatusConflict, errors.New("takeover replacement order must be assigned and queued or running")
 		}
+		if slices.Contains(replacement.WaitsOn.dependencies(), it.ID) || slices.Contains(replacement.LinearOrder, it.ID) {
+			c.mu.Unlock()
+			return queueAppendResponse{}, http.StatusConflict, errors.New("takeover replacement order cannot depend on the order being taken over")
+		}
 		if it.Kind == queueKindCompletion {
 			c.requeuePreemptedCompletion(next, req.SupersededBy, req.Prompt)
 		} else {
 			c.markSuperseded(next, req.SupersededBy, req.Prompt)
+			if err := c.validateStageOrderLocked(next); err != nil {
+				c.mu.Unlock()
+				return queueAppendResponse{}, http.StatusBadRequest, err
+			}
 		}
 	}
 	next.Steers = append(next.Steers, rec)
@@ -209,6 +217,13 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 		changes, wakes := c.queueCancellationEffectsLocked([]*queueItem{next}, []queuePendingWake{
 			c.prepareWakeLocked(next, next.Source, ":takeover:"+fmt.Sprint(rec.Number), nil),
 		}, views)
+		prevByID := make(map[string]*queueItem, len(changes))
+		for _, ch := range changes {
+			if prev := c.items[ch.ID]; prev != nil {
+				prevByID[ch.ID] = prev
+			}
+		}
+		wakes = c.queueDAGEffectsLocked(prevByID, changes, wakes, views)
 		err = c.commitWakesLocked("order taken over", changes, wakes)
 	} else {
 		err = c.commitLocked("order appended", next)
@@ -437,11 +452,33 @@ func (c *queueCenter) restoreSuperseded(id string, source queueSource, reason st
 	next.DispatchedAt, next.StartedAt, next.ExecutionStartedAt, next.FinishedAt = nil, nil, nil, nil
 	next.Attempt, next.TurnID = "", ""
 	next.RetryHeld = false
+	if err := c.validateWaitsLocked(next.ID, next.WaitsOn); err != nil {
+		return http.StatusConflict, err
+	}
+	if err := c.validateLinearOrderLocked(next.ID, next.WaitsOn, next.LinearOrder); err != nil {
+		return http.StatusConflict, err
+	}
+	if err := next.validateStageEvidence(); err != nil {
+		return http.StatusConflict, err
+	}
+	if err := c.validateStageOrderLocked(next); err != nil {
+		return http.StatusConflict, err
+	}
 	next.note(c.now(), next.Status, "supersession reversed: "+reason)
-	if err := c.commitLocked("order restored", next); err != nil {
+	prevByID := map[string]*queueItem{next.ID: it}
+	wakes := c.queueDAGEffectsLocked(prevByID, []*queueItem{next}, nil, views)
+	var err error
+	if len(wakes) > 0 {
+		err = c.commitWakesLocked("order restored", []*queueItem{next}, wakes)
+	} else {
+		err = c.commitLocked("order restored", next)
+		if err == nil {
+			c.signal()
+		}
+	}
+	if err != nil {
 		return http.StatusServiceUnavailable, err
 	}
-	c.signal()
 	return http.StatusOK, nil
 }
 

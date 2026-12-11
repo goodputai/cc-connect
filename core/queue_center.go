@@ -132,6 +132,12 @@ type queueItem struct {
 	DispatchBody          string               `json:"dispatch_body,omitempty"`
 	CoalescedCompletions  []queueCompletionRef `json:"coalesced_completions,omitempty"`
 	CronCoveredThrough    string               `json:"cron_covered_through,omitempty"`
+	Stage                 string               `json:"stage,omitempty"`
+	DocOnly               bool                 `json:"doc_only,omitempty"`
+	SoloEvidence          *queueSoloEvidence   `json:"solo_evidence,omitempty"`
+	LinearOrder           []string             `json:"linear_order,omitempty"`
+	TrainID               string               `json:"train_id,omitempty"`
+	RepoRef               *queueRepoRef        `json:"repo_ref,omitempty"`
 }
 
 // Keep the M2 response key available to existing clients while both keys
@@ -160,6 +166,10 @@ func (it *queueItem) clone() *queueItem {
 	c.History = append([]queueEvent(nil), it.History...)
 	c.Evidence = append([]string(nil), it.Evidence...)
 	c.Steers = append([]queueSteerRecord(nil), it.Steers...)
+	c.WaitsOn = it.WaitsOn.clone()
+	c.LinearOrder = append([]string(nil), it.LinearOrder...)
+	c.SoloEvidence = it.SoloEvidence.clone()
+	c.RepoRef = it.RepoRef.clone()
 	return &c
 }
 
@@ -193,8 +203,14 @@ type queueEnqueueRequest struct {
 	RegisteredBy       string        `json:"by"`
 	SourceRef          string        `json:"source_ref"`
 	WaitsOn            *queueWaits   `json:"waits_on"`
-	Evidence           []string      `json:"evidence"`
-	Follows            string        `json:"follows"`
+	Evidence           []string           `json:"evidence"`
+	Follows            string             `json:"follows"`
+	Stage              string             `json:"stage,omitempty"`
+	DocOnly            bool               `json:"doc_only,omitempty"`
+	SoloEvidence       *queueSoloEvidence `json:"solo_evidence,omitempty"`
+	LinearOrder        []string           `json:"linear_order,omitempty"`
+	TrainID            string             `json:"train_id,omitempty"`
+	RepoRef            *queueRepoRef      `json:"repo_ref,omitempty"`
 }
 
 type queueEnqueueResponse struct {
@@ -264,6 +280,9 @@ type queueCenter struct {
 	halt                                              func(string) (bool, error)
 	notify                                            func(sessionKey, text string)
 	spawn                                             func(func())
+	gitRunner                                         func(context.Context, string, ...string) (queueGitCmdResult, error)
+	ghPRFetcher                                       func(context.Context, string, int) (queueGHPRInfo, error)
+	allowedRepoRoots                                  []string
 	kick                                              chan struct{}
 
 	mu            sync.Mutex
@@ -480,6 +499,15 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		Title: req.Title, Line: req.Line, Batch: strings.TrimSpace(req.Batch), Due: req.Due, Owner: req.Owner, RegisteredBy: req.RegisteredBy,
 		SourceRef: req.SourceRef, WaitsOn: req.WaitsOn, Evidence: queueEvidence(nil, req.Evidence, ""),
 		Follows: req.Follows, BoardSnapshot: req.BoardSnapshot,
+		Stage: strings.TrimSpace(req.Stage), DocOnly: req.DocOnly,
+		SoloEvidence: req.SoloEvidence.normalize(),
+		LinearOrder:  normalizeQueueIDList(req.LinearOrder),
+		TrainID:      strings.TrimSpace(req.TrainID),
+		RepoRef:      req.RepoRef.normalize(),
+	}
+	if queueStageRequiresEvidence(it.Stage) && it.SoloEvidence != nil && it.SoloEvidence.VerifiedAt == nil {
+		now := c.now()
+		it.SoloEvidence.VerifiedAt = &now
 	}
 	it.applyBoard(req.Board)
 	if it.Batch == "" {
@@ -501,10 +529,17 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		return queueEnqueueResponse{}, http.StatusBadRequest, errors.New("coalesce order cannot wake source on finish")
 	case req.Coalesce && req.NewSession:
 		return queueEnqueueResponse{}, http.StatusBadRequest, errors.New("coalesce order cannot require new_session")
+	case req.Coalesce && it.Stage != "":
+		return queueEnqueueResponse{}, http.StatusBadRequest, errors.New("coalesce order cannot be used with DAG stage items")
 	case req.WakeSourceOnFinish && !queueTargetValid(req.Source):
 		return queueEnqueueResponse{}, http.StatusBadRequest, errors.New("wake_source_on_finish needs source instance, project and session_key")
+	case it.RepoRef != nil && it.RepoRef.PRNumber < 0:
+		return queueEnqueueResponse{}, http.StatusBadRequest, errors.New("repo_ref.pr_number must be >= 0")
 	}
 	if err := it.validateBoard(); err != nil {
+		return queueEnqueueResponse{}, http.StatusBadRequest, err
+	}
+	if err := it.validateStageEvidence(); err != nil {
 		return queueEnqueueResponse{}, http.StatusBadRequest, err
 	}
 
@@ -551,6 +586,12 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 	if err := c.validateWaitsLocked(it.ID, it.WaitsOn); err != nil {
 		return queueEnqueueResponse{}, http.StatusBadRequest, err
 	}
+	if err := c.validateLinearOrderLocked(it.ID, it.WaitsOn, it.LinearOrder); err != nil {
+		return queueEnqueueResponse{}, http.StatusBadRequest, err
+	}
+	if err := c.validateStageOrderLocked(it); err != nil {
+		return queueEnqueueResponse{}, http.StatusBadRequest, err
+	}
 	changes := []*queueItem{it}
 	if it.Follows != "" {
 		prev := c.items[it.Follows]
@@ -565,7 +606,23 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		prev.note(c.now(), prev.Status, "resolved by "+it.ID)
 		changes = append(changes, prev)
 	}
-	if err := c.commitLocked("enqueued", changes...); err != nil {
+	var wakes []queuePendingWake
+	if it.Stage != "" || it.Follows != "" {
+		prevByID := make(map[string]*queueItem, len(changes))
+		for _, ch := range changes {
+			if prev := c.items[ch.ID]; prev != nil {
+				prevByID[ch.ID] = prev
+			}
+		}
+		wakes = c.queueDAGEffectsLocked(prevByID, changes, wakes, views)
+	}
+	var err error
+	if len(wakes) > 0 {
+		err = c.commitWakesLocked("enqueued", changes, wakes)
+	} else {
+		err = c.commitLocked("enqueued", changes...)
+	}
+	if err != nil {
 		slog.Error("queue enqueue not persisted", "error", err)
 		return queueEnqueueResponse{}, http.StatusServiceUnavailable, errors.New("queue state not persisted")
 	}
@@ -593,9 +650,20 @@ func (c *queueCenter) prepareWakeLocked(it *queueItem, src *queueSource, suffix 
 	if it.Kind == queueKindCompletion || !queueTargetValid(src) {
 		return queuePendingWake{}
 	}
-	key := "cb:" + it.ID + suffix
+	return c.prepareCustomWakeLocked(it, src, "cb:"+it.ID+suffix, queueCompletionPrompt(it), pending)
+}
+
+func (c *queueCenter) prepareCustomWakeLocked(it *queueItem, src *queueSource, key, prompt string, pending []queuePendingWake) queuePendingWake {
+	if it == nil || it.Kind == queueKindCompletion || !queueTargetValid(src) {
+		return queuePendingWake{}
+	}
 	if _, dup := c.keys[key]; dup {
 		return queuePendingWake{}
+	}
+	for _, wake := range pending {
+		if wake.receipt != nil && wake.receipt.IdempotencyKey == key {
+			return queuePendingWake{}
+		}
 	}
 	chain := src.Instance + "\x00" + src.Project + "\x00" + src.SessionKey + "\x00>" + it.lane()
 	now := c.now()
@@ -606,13 +674,15 @@ func (c *queueCenter) prepareWakeLocked(it *queueItem, src *queueSource, suffix 
 		}
 	}
 	if count >= queueWakeLimit {
-		it.note(now, it.Status, "wake_suppressed")
+		if c.items[it.ID] != it {
+			it.note(now, it.Status, "wake_suppressed")
+		}
 		return queuePendingWake{session: src.SessionKey, notice: fmt.Sprintf(
 			"【队列回执暂停】令 %s 已到 %s，本派令链 1 小时内已叫醒 %d 次。详情：GET /v1/queue/items/%s",
 			it.ID, it.Status, queueWakeLimit, it.ID)}
 	}
 	receipt := &queueItem{IdempotencyKey: key, Kind: queueKindCompletion,
-		Priority: "P2", Prompt: queueCompletionPrompt(it), WakeChain: chain}
+		Priority: "P2", Prompt: prompt, WakeChain: chain}
 	receipt.assign(src)
 	c.prepareLocked(receipt)
 	return queuePendingWake{receipt: receipt}
@@ -622,6 +692,11 @@ func (c *queueCenter) prepareWakeLocked(it *queueItem, src *queueSource, suffix 
 // duplicate a wake.
 func (c *queueCenter) commitWakesLocked(note string, changes []*queueItem, wakes []queuePendingWake) error {
 	seq := c.seq
+	for _, ch := range changes {
+		if ch != nil && ch.Seq > seq {
+			seq = ch.Seq
+		}
+	}
 	for _, wake := range wakes {
 		if wake.receipt != nil {
 			seq++
@@ -645,23 +720,39 @@ func (c *queueCenter) commitWakesLocked(note string, changes []*queueItem, wakes
 }
 
 func (c *queueCenter) finishLocked(it *queueItem, note string) error {
-	return c.finishWakeLocked(it, note, "", false)
+	return c.finishWakeWithViewsLocked(it, note, "", false, nil)
 }
 
 // finishWakeLocked commits a terminal state. keySuffix separates a second
 // receipt for the same attempt; force wakes the source regardless of
 // WakeSourceOnFinish (late finish, done with a warning).
 func (c *queueCenter) finishWakeLocked(it *queueItem, note, keySuffix string, force bool) error {
+	return c.finishWakeWithViewsLocked(it, note, keySuffix, force, nil)
+}
+
+func (c *queueCenter) finishWakeWithViewsLocked(it *queueItem, note, keySuffix string, force bool, views map[string]queueView) error {
 	var wakes []queuePendingWake
+	soloGateReverted := it.Stage != "" && it.Status == queueStatusQueued && strings.HasPrefix(it.Reason, "solo_verified gate:")
 	if force || it.Result == queueResultBlocked || (it.Status == queueStatusQueued && it.LastError != "") ||
-		(it.Result == queueResultDelivered && it.WakeSourceOnFinish) {
+		(it.Result == queueResultDelivered && it.WakeSourceOnFinish) ||
+		soloGateReverted {
 		suffix := ""
 		if it.Attempt != "" {
 			suffix = ":" + it.Attempt
 		}
+		if soloGateReverted {
+			suffix = fmt.Sprintf("%s:solo_gate:%d", suffix, it.Revision)
+		}
 		wakes = append(wakes, c.prepareWakeLocked(it, it.Source, suffix+keySuffix, nil))
 	}
 	changes := c.finishCoalescedLocked(it, []*queueItem{it})
+	prevByID := make(map[string]*queueItem, len(changes))
+	for _, ch := range changes {
+		if prev := c.items[ch.ID]; prev != nil {
+			prevByID[ch.ID] = prev
+		}
+	}
+	wakes = c.queueDAGEffectsLocked(prevByID, changes, wakes, views)
 	return c.commitWakesLocked(note, changes, wakes)
 }
 
@@ -673,6 +764,8 @@ func queueCompletionPrompt(it *queueItem) string {
 	}
 	if it.LastError != "" {
 		fmt.Fprintf(&b, "，原因 %s", it.LastError)
+	} else if strings.HasPrefix(it.Reason, "solo_verified gate:") {
+		fmt.Fprintf(&b, "，原因 %s", it.Reason)
 	}
 	b.WriteString("。\n")
 	if strings.HasPrefix(it.LastError, "lost-finish") {
@@ -710,12 +803,14 @@ func lateAfterLostFinish(it *queueItem, body queueTurnReport) bool {
 		body.Attempt != "" && body.Attempt == it.Attempt && (it.TurnID == "" || body.TurnID == "" || body.TurnID == it.TurnID)
 }
 
-func (c *queueCenter) acceptLateDoneLocked(it *queueItem, body queueTurnReport) (int, error) {
+func (c *queueCenter) acceptLateDoneLocked(it *queueItem, body queueTurnReport, views map[string]queueView) (int, error) {
 	next := c.doneItem(it, body, "迟到的完成报告（先前误判 "+it.LastError+"）：")
-	next.Executor = &queueSource{Instance: it.Instance, Project: it.Project, SessionKey: it.SessionKey}
+	if next.Status == queueStatusDone {
+		next.Executor = &queueSource{Instance: it.Instance, Project: it.Project, SessionKey: it.SessionKey}
+	}
 	next.note(c.now(), next.Status, "late finish after "+it.LastError)
 	// The lost-finish receipt promised a second one, so wake unconditionally.
-	if err := c.finishWakeLocked(next, "late finished", ":late", true); err != nil {
+	if err := c.finishWakeWithViewsLocked(next, "late finished", ":late", true, views); err != nil {
 		slog.Error("queue late report not persisted", "item_id", it.ID, "error", err)
 		return http.StatusServiceUnavailable, errors.New("report not persisted")
 	}
@@ -723,6 +818,9 @@ func (c *queueCenter) acceptLateDoneLocked(it *queueItem, body queueTurnReport) 
 }
 
 // doneItem builds the done (or blocked) state from an executor report.
+// For DAG items that have not yet met the Solo-Verified evidence gate, the turn
+// completes without prematurely transitioning Status to 完成 or locking out
+// subsequent stage progression.
 func (c *queueCenter) doneItem(it *queueItem, body queueTurnReport, evidencePrefix string) *queueItem {
 	next, now := it.clone(), c.now()
 	next.Status, next.Result, next.FinishedAt = queueStatusDone, queueResultDelivered, &now
@@ -733,9 +831,17 @@ func (c *queueCenter) doneItem(it *queueItem, body queueTurnReport, evidencePref
 	next.CheckRestart, next.RestartPending = false, false
 	next.clearStall()
 	next.Tail, next.ReplyMessageID = finalReplyTail(body.Tail), body.ReplyMessageID
+	origWaits, origWaitsSince := next.WaitsOn.clone(), next.WaitsSince
 	next.WaitsOn, next.WaitsSince = nil, nil
+	blockedReply := false
+	blockedText := ""
 	if waiting, blocked := strings.CutPrefix(body.FirstLine, "【阻塞】"); blocked {
-		next.Result, next.WaitsOn, next.WaitsSince = queueResultBlocked, &queueWaits{Text: strings.TrimSpace(waiting)}, &now
+		blockedReply = true
+		blockedText = strings.TrimSpace(waiting)
+		next.Result, next.WaitsOn, next.WaitsSince = queueResultBlocked, &queueWaits{Text: blockedText}, &now
+	} else if next.Stage != "" && origWaits != nil && len(origWaits.IDs) > 0 {
+		// Preserve structural HardDep edges (WaitsOn.IDs) across turn completion on DAG items.
+		next.WaitsOn = &queueWaits{IDs: append([]string(nil), origWaits.IDs...)}
 	}
 	next.Evidence = append(next.Evidence, evidencePrefix+next.Tail)
 	if w := strings.TrimSpace(body.Reason); w != "" {
@@ -744,6 +850,45 @@ func (c *queueCenter) doneItem(it *queueItem, body queueTurnReport, evidencePref
 			next.Reason = w
 		} else {
 			next.Evidence = append(next.Evidence, "警告："+w)
+		}
+	}
+	if next.Stage != "" {
+		evErr := next.validateStageEvidence()
+		ordErr := c.validateStageOrderLocked(next)
+		if evErr != nil || ordErr != nil {
+			// Turn finished, but DAG item either has not yet met the Solo-Verified evidence gate
+			// or committing the reply (e.g. 【阻塞】 on an aligned/merged item) would violate
+			// stage ordering invariants. Revert to queued without corrupting DAG invariants.
+			next.Status = queueStatusQueued
+			next.DispatchedAt, next.StartedAt, next.ExecutionStartedAt, next.FinishedAt = nil, nil, nil, nil
+			next.Executor = nil
+			next.TurnID = ""
+			priorReason := next.Reason
+			if ordErr != nil {
+				next.Result = ""
+				next.WaitsOn = origWaits.clone()
+				next.WaitsSince = origWaitsSince
+				if blockedReply {
+					next.RetryHeld = true
+					if blockedText != "" {
+						next.LastError = "【阻塞】" + blockedText
+					} else {
+						next.LastError = "【阻塞】"
+					}
+				}
+				next.Reason = "solo_verified gate: " + ordErr.Error()
+			} else {
+				if !blockedReply {
+					next.Result = ""
+					next.WaitsOn = origWaits.clone()
+					next.WaitsSince = origWaitsSince
+				}
+				next.Reason = "solo_verified gate: turn finished at stage " + next.Stage + "; awaiting solo_verified evidence"
+			}
+			if priorReason != "" {
+				next.Reason += " (" + priorReason + ")"
+			}
+			next.note(now, next.Status, next.Reason)
 		}
 	}
 	return next
@@ -838,7 +983,7 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 		body.Status, body.Reason = queueFinishStatus(body.Status, body.Reason, body.Tail)
 	}
 	var views map[string]queueView
-	if event == "finished" && (body.Status == queueReportFailed || (body.QueueReceipt != nil && len(body.QueueReceipt.Items) != 0)) {
+	if event == "finished" && c.views != nil {
 		views = c.views()
 	}
 	c.mu.Lock()
@@ -849,7 +994,7 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 	}
 	if event == "finished" && body.Status == queueReportDone && lateAfterLostFinish(it, body) {
 		if body.QueueReceipt == nil && it.appendCount() == 0 {
-			return c.acceptLateDoneLocked(it, body)
+			return c.acceptLateDoneLocked(it, body, views)
 		}
 		if err := c.finishQueueTurnLocked(it, body, true, views); err != nil {
 			return http.StatusServiceUnavailable, err

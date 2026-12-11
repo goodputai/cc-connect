@@ -22,17 +22,29 @@ import (
 type queueCommandItem struct {
 	ID, State, Result, Board, Line, Title, Due, Owner, Prompt string
 	Seq                                                       int64
-	Executor                                                  *struct{} `json:"executor"`
-	LastError                                                 string    `json:"last_error"`
-	ResolvedBy                                                string    `json:"resolved_by"`
-	Stalled                                                   bool      `json:"stalled"`
+	Executor                                                  *struct{}       `json:"executor"`
+	LastError                                                 string          `json:"last_error"`
+	ResolvedBy                                                string          `json:"resolved_by"`
+	Stalled                                                   bool            `json:"stalled"`
+	Stage                                                     string          `json:"stage,omitempty"`
+	TrainID                                                   string          `json:"train_id,omitempty"`
+	RepoRef                                                   json.RawMessage `json:"repo_ref,omitempty"`
 }
 
 func (it queueCommandItem) displayStatus() string {
+	var base string
 	if it.Stalled {
-		return it.State + "/疑似卡死"
+		base = it.State + "/疑似卡死"
+	} else {
+		base = core.QueueDisplayStatus(it.State, it.Executor != nil, it.LastError, it.Result, it.ResolvedBy)
 	}
-	return core.QueueDisplayStatus(it.State, it.Executor != nil, it.LastError, it.Result, it.ResolvedBy)
+	if it.Stage != "" {
+		base += " stage=" + it.Stage
+	}
+	if it.TrainID != "" {
+		base += " train=" + it.TrainID
+	}
+	return base
 }
 
 type queueCommandClient struct {
@@ -49,7 +61,7 @@ func newQueueCommandClient(center string) (*queueCommandClient, error) {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	client := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+	client := &http.Client{Transport: transport, Timeout: 40 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
 	return &queueCommandClient{client, strings.TrimSuffix(addr.String(), "/")}, nil
@@ -95,7 +107,7 @@ func runQueue(args []string) {
 
 func queueCommand(args []string, out io.Writer) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(out, "Usage: cc-connect queue add|move|due|list|bottleneck [flags]")
+		fmt.Fprintln(out, "Usage: cc-connect queue add|move|due|list|bottleneck|dag|trains|precheck [flags]")
 		return nil
 	}
 	cmd := args[0]
@@ -104,7 +116,11 @@ func queueCommand(args []string, out io.Writer) error {
 	center := f.String("center", os.Getenv("CCQ_CENTER"), "queue center HTTP(S) origin")
 	var id, title, line, owner, by, due, source, waiting, priority, follows, state, evidence, reason, idem, terminalSince string
 	var instance, project, session, prompt string
-	var open, overdue, allItems, jsonOutput bool
+	var stage, linearOrder, trainID, baseSHA, headSHA, reviewURL, ppuRunID, ppuCluster string
+	var repoName, prURL, baseBranch, headBranch string
+	var precheckItems, repoDir, repoDirsCSV string
+	var prNumber int
+	var open, overdue, allItems, readyOnly, docOnly, checkGH, requireStacked, jsonOutput bool
 	var limit int
 	switch cmd {
 	case "add":
@@ -117,12 +133,12 @@ func queueCommand(args []string, out io.Writer) error {
 		f.StringVar(&follows, "follows", "", "completed blocker this item resolves")
 		f.StringVar(&idem, "idempotency-key", "", "reuse this key when retrying an add")
 		f.StringVar(&due, "due", "", "due date (Beijing YYYY-MM-DD HH:MM or RFC3339)")
-		f.StringVar(&waiting, "waiting", "", "dependency IDs, comma-separated")
+		f.StringVar(&waiting, "waiting", "", "hard dependency IDs, comma-separated")
 	case "move":
 		f.StringVar(&id, "id", "", "item ID")
 		f.StringVar(&state, "to", "", "new state (待办, 进行中, 完成 or 取消)")
 		f.StringVar(&evidence, "evidence", "", "completion evidence or cancellation reason")
-		f.StringVar(&waiting, "waiting", "", "dependency IDs, comma-separated")
+		f.StringVar(&waiting, "waiting", "", "hard dependency IDs, comma-separated")
 	case "due":
 		f.StringVar(&id, "id", "", "item ID")
 		f.StringVar(&due, "due", "", "new due date (Beijing YYYY-MM-DD HH:MM or RFC3339)")
@@ -132,6 +148,8 @@ func queueCommand(args []string, out io.Writer) error {
 		f.StringVar(&state, "state", "", "filter by state")
 		f.BoolVar(&jsonOutput, "json", false, "print JSON")
 		if cmd == "list" {
+			f.StringVar(&stage, "stage", "", "filter by DAG stage")
+			f.StringVar(&trainID, "train", "", "filter by train ID")
 			f.BoolVar(&open, "open", false, "show open items")
 			f.BoolVar(&overdue, "overdue", false, "show overdue open items")
 			f.BoolVar(&allItems, "all", false, "include closed items older than the default time window")
@@ -139,6 +157,22 @@ func queueCommand(args []string, out io.Writer) error {
 		} else {
 			f.IntVar(&limit, "limit", 10, "maximum number of bottlenecks")
 		}
+	case "dag":
+		f.StringVar(&line, "line", "", "filter by work line")
+		f.BoolVar(&open, "open", false, "show open items only")
+		f.BoolVar(&jsonOutput, "json", false, "print JSON")
+	case "trains":
+		f.StringVar(&line, "line", "", "filter by work line")
+		f.BoolVar(&readyOnly, "ready", false, "show ready trains only")
+		f.BoolVar(&jsonOutput, "json", false, "print JSON")
+	case "precheck":
+		f.StringVar(&trainID, "train", "", "train ID to precheck")
+		f.StringVar(&precheckItems, "items", "", "item IDs to precheck, comma-separated")
+		f.StringVar(&repoDir, "repo-dir", "", "local git repository path for 0-token checks")
+		f.StringVar(&repoDirsCSV, "repo-dirs", "", "comma-separated owner/repo=/path mappings for multi-repo trains")
+		f.BoolVar(&requireStacked, "require-stacked", false, "require consecutive PRs to already be stacked ancestors")
+		f.BoolVar(&checkGH, "check-gh", false, "also query gh pr view for live PR/CI checks")
+		f.BoolVar(&jsonOutput, "json", false, "print JSON")
 	default:
 		return fmt.Errorf("unknown queue command %q", cmd)
 	}
@@ -147,6 +181,20 @@ func queueCommand(args []string, out io.Writer) error {
 		f.StringVar(&project, "project", "", "executor project")
 		f.StringVar(&session, "session", "", "executor session key")
 		f.StringVar(&prompt, "prompt", "", "instructions to send to the executor")
+		f.StringVar(&stage, "stage", "", "DAG stage (impl|review_loop|solo_test|solo_verified|aligned|merged)")
+		f.BoolVar(&docOnly, "doc-only", false, "doc-only PR (exempts ppu_run_id evidence slot)")
+		f.StringVar(&linearOrder, "linear-order", "", "linear_order predecessor IDs, comma-separated")
+		f.StringVar(&trainID, "train", "", "explicit train ID")
+		f.StringVar(&baseSHA, "base-sha", "", "solo evidence / repo base SHA")
+		f.StringVar(&headSHA, "head-sha", "", "solo evidence / repo head SHA")
+		f.StringVar(&reviewURL, "review-url", "", "solo evidence dual-review URL")
+		f.StringVar(&ppuRunID, "ppu-run-id", "", "solo evidence PPU1.1 run ID")
+		f.StringVar(&ppuCluster, "ppu-cluster", "", "solo evidence PPU cluster")
+		f.StringVar(&repoName, "repo", "", "GitHub repo (owner/repo)")
+		f.IntVar(&prNumber, "pr", 0, "PR number")
+		f.StringVar(&prURL, "pr-url", "", "PR URL")
+		f.StringVar(&baseBranch, "base-branch", "", "PR base branch")
+		f.StringVar(&headBranch, "head-branch", "", "PR head branch")
 	}
 	if err := f.Parse(args[1:]); err != nil {
 		return err
@@ -154,7 +202,10 @@ func queueCommand(args []string, out io.Writer) error {
 	if f.NArg() != 0 {
 		return fmt.Errorf("unexpected argument %q", f.Arg(0))
 	}
-	if *board == "" && cmd != "bottleneck" {
+	if prNumber < 0 {
+		return errors.New("--pr must be >= 0")
+	}
+	if *board == "" && cmd != "bottleneck" && cmd != "dag" && cmd != "trains" && cmd != "precheck" {
 		return errors.New("--board is required")
 	}
 	var executor map[string]string
@@ -190,6 +241,24 @@ func queueCommand(args []string, out io.Writer) error {
 		if waiting != "" {
 			body["waits_on"] = queueCommandWaits(waiting)
 		}
+		if strings.TrimSpace(stage) != "" {
+			body["stage"] = strings.TrimSpace(stage)
+		}
+		if docOnly {
+			body["doc_only"] = true
+		}
+		if linearOrder != "" {
+			body["linear_order"] = queueCommandWaits(linearOrder)
+		}
+		if strings.TrimSpace(trainID) != "" {
+			body["train_id"] = strings.TrimSpace(trainID)
+		}
+		if ev := queueCommandSoloEvidence(baseSHA, headSHA, reviewURL, ppuRunID, ppuCluster); ev != nil {
+			body["solo_evidence"] = ev
+		}
+		if ref := queueCommandRepoRef(repoName, prNumber, prURL, baseBranch, headBranch, baseSHA, headSHA, false); ref != nil {
+			body["repo_ref"] = ref
+		}
 		raw, err := client.call(http.MethodPost, "items", body)
 		if err != nil {
 			return err
@@ -218,23 +287,46 @@ func queueCommand(args []string, out io.Writer) error {
 		}
 		body := map[string]any{}
 		if cmd == "move" {
-			if state == "" {
-				return errors.New("--to is required")
+			visited := map[string]bool{}
+			f.Visit(func(v *flag.Flag) {
+				visited[v.Name] = true
+			})
+			if state != "" {
+				body["state"] = state
 			}
-			body["state"] = state
 			if evidence != "" {
 				body["evidence"] = []string{evidence}
 			}
-			f.Visit(func(v *flag.Flag) {
-				if v.Name == "waiting" {
-					body["waits_on"] = queueCommandWaits(waiting)
-				}
-			})
+			if visited["waiting"] {
+				body["waits_on"] = queueCommandWaits(waiting)
+			}
+			if visited["stage"] {
+				body["stage"] = strings.TrimSpace(stage)
+			}
+			if visited["doc-only"] {
+				body["doc_only"] = docOnly
+			}
+			if visited["linear-order"] {
+				body["linear_order"] = queueCommandWaits(linearOrder)
+			}
+			if visited["train"] {
+				body["train_id"] = strings.TrimSpace(trainID)
+			}
+			if ev := queueCommandSoloEvidence(baseSHA, headSHA, reviewURL, ppuRunID, ppuCluster); ev != nil {
+				body["solo_evidence"] = ev
+			}
+			hasPriorRepoRef := len(prior.RepoRef) > 0 && strings.TrimSpace(string(prior.RepoRef)) != "null"
+			if ref := queueCommandRepoRef(repoName, prNumber, prURL, baseBranch, headBranch, baseSHA, headSHA, hasPriorRepoRef); ref != nil {
+				body["repo_ref"] = ref
+			}
 			if executor != nil {
 				body["executor"] = executor
 			}
 			if prompt != "" {
 				body["prompt"] = prompt
+			}
+			if len(body) == 0 {
+				return errors.New("--to or at least one DAG update flag is required")
 			}
 		} else {
 			if strings.TrimSpace(due) == "" || strings.TrimSpace(reason) == "" {
@@ -246,16 +338,34 @@ func queueCommand(args []string, out io.Writer) error {
 			return err
 		}
 		if cmd == "move" {
-			fmt.Fprintf(out, "%s %s -> %s\n", id, prior.State, state)
+			if state != "" {
+				fmt.Fprintf(out, "%s %s -> %s\n", id, prior.State, state)
+			} else if strings.TrimSpace(stage) != "" {
+				fmt.Fprintf(out, "%s stage %s -> %s\n", id, prior.Stage, strings.TrimSpace(stage))
+			} else {
+				fmt.Fprintf(out, "%s updated\n", id)
+			}
 		} else {
 			fmt.Fprintf(out, "%s 截止 %s -> %s（%s）\n", id, prior.Due, due, reason)
 		}
 		return nil
+	case "dag":
+		return queueCommandDAG(out, client, *board, line, open, jsonOutput)
+	case "trains":
+		return queueCommandTrains(out, client, *board, line, readyOnly, jsonOutput)
+	case "precheck":
+		return queueCommandPrecheck(out, client, *board, trainID, precheckItems, repoDir, repoDirsCSV, requireStacked, checkGH, jsonOutput)
 	}
 	q := url.Values{"board": {*board}, "line": {line}, "state": {state}, "view": {"summary"}}
 	if cmd == "list" {
 		if allItems && strings.TrimSpace(terminalSince) != "" {
 			return errors.New("cannot combine --all with --terminal-since")
+		}
+		if stage != "" {
+			q.Set("stage", stage)
+		}
+		if trainID != "" {
+			q.Set("train_id", trainID)
 		}
 		q.Set("open", strconv.FormatBool(open))
 		q.Set("overdue", strconv.FormatBool(overdue))
@@ -370,6 +480,265 @@ func queueCommandList(out io.Writer, client *queueCommandClient, q url.Values, j
 		}
 		item := row.item
 		fmt.Fprintf(out, "%s [%s] 截止 %s %s | %s | 负责人 %s\n", item.ID, item.displayStatus(), item.Due, item.Line, item.Title, item.Owner)
+	}
+	return nil
+}
+
+func queueCommandSoloEvidence(baseSHA, headSHA, reviewURL, ppuRunID, ppuCluster string) map[string]any {
+	if strings.TrimSpace(baseSHA) == "" && strings.TrimSpace(headSHA) == "" &&
+		strings.TrimSpace(reviewURL) == "" && strings.TrimSpace(ppuRunID) == "" &&
+		strings.TrimSpace(ppuCluster) == "" {
+		return nil
+	}
+	ev := map[string]any{}
+	if v := strings.TrimSpace(baseSHA); v != "" {
+		ev["base_sha"] = v
+	}
+	if v := strings.TrimSpace(headSHA); v != "" {
+		ev["head_sha"] = v
+	}
+	if v := strings.TrimSpace(reviewURL); v != "" {
+		ev["review_url"] = v
+	}
+	if v := strings.TrimSpace(ppuRunID); v != "" {
+		ev["ppu_run_id"] = v
+	}
+	if v := strings.TrimSpace(ppuCluster); v != "" {
+		ev["ppu_cluster"] = v
+	}
+	return ev
+}
+
+func queueCommandRepoRef(repo string, pr int, prURL, baseBranch, headBranch, baseSHA, headSHA string, includeSHAOnly bool) map[string]any {
+	hasRepoFields := strings.TrimSpace(repo) != "" || pr != 0 || strings.TrimSpace(prURL) != "" ||
+		strings.TrimSpace(baseBranch) != "" || strings.TrimSpace(headBranch) != ""
+	hasSHAFields := strings.TrimSpace(baseSHA) != "" || strings.TrimSpace(headSHA) != ""
+	if !hasRepoFields && (!includeSHAOnly || !hasSHAFields) {
+		return nil
+	}
+	ref := map[string]any{}
+	if v := strings.TrimSpace(repo); v != "" {
+		ref["repo"] = v
+	}
+	if pr > 0 {
+		ref["pr_number"] = pr
+	}
+	if v := strings.TrimSpace(prURL); v != "" {
+		ref["pr_url"] = v
+	}
+	if v := strings.TrimSpace(baseBranch); v != "" {
+		ref["base_branch"] = v
+	}
+	if v := strings.TrimSpace(headBranch); v != "" {
+		ref["head_branch"] = v
+	}
+	if v := strings.TrimSpace(baseSHA); v != "" {
+		ref["base_sha"] = v
+	}
+	if v := strings.TrimSpace(headSHA); v != "" {
+		ref["head_sha"] = v
+	}
+	return ref
+}
+
+func queueCommandDAG(out io.Writer, client *queueCommandClient, board, line string, openOnly, jsonOutput bool) error {
+	q := url.Values{}
+	if board != "" {
+		q.Set("board", board)
+	}
+	if line != "" {
+		q.Set("line", line)
+	}
+	if openOnly {
+		q.Set("open", "true")
+	}
+	raw, err := client.call(http.MethodGet, "dag?"+q.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	if jsonOutput {
+		fmt.Fprintln(out, string(raw))
+		return nil
+	}
+	var view struct {
+		Nodes []struct {
+			ID          string   `json:"id"`
+			Line        string   `json:"line"`
+			Title       string   `json:"title"`
+			State       string   `json:"state"`
+			Stage       string   `json:"stage"`
+			TrainID     string   `json:"train_id"`
+			HardDeps    []string `json:"hard_deps"`
+			LinearOrder []string `json:"linear_order"`
+			AlignReady  bool     `json:"align_ready"`
+		} `json:"nodes"`
+		Trains []struct {
+			TrainID        string   `json:"train_id"`
+			Implicit       bool     `json:"implicit"`
+			Ready          bool     `json:"ready"`
+			Nodes          []string `json:"nodes"`
+			HeadID         string   `json:"head_id"`
+			TailID         string   `json:"tail_id"`
+			BlockedReasons []string `json:"blocked_reasons"`
+		} `json:"trains"`
+		IdleWarnings []struct {
+			ItemID  string `json:"item_id"`
+			Stage   string `json:"stage"`
+			Message string `json:"message"`
+		} `json:"idle_warnings"`
+	}
+	if err := json.Unmarshal(raw, &view); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Nodes (%d):\n", len(view.Nodes))
+	for _, n := range view.Nodes {
+		flags := ""
+		if n.AlignReady {
+			flags += " [ALIGN_READY]"
+		}
+		if n.TrainID != "" {
+			flags += " train=" + n.TrainID
+		}
+		fmt.Fprintf(out, "  %s [%s/%s] %s | %s hard=%v linear=%v%s\n",
+			n.ID, n.State, n.Stage, n.Line, n.Title, n.HardDeps, n.LinearOrder, flags)
+	}
+	if len(view.Trains) > 0 {
+		fmt.Fprintf(out, "Trains (%d):\n", len(view.Trains))
+		for _, tr := range view.Trains {
+			kind := "explicit"
+			if tr.Implicit {
+				kind = "auto"
+			}
+			extra := ""
+			if len(tr.BlockedReasons) > 0 {
+				extra = fmt.Sprintf(" blocked=%v", tr.BlockedReasons)
+			}
+			fmt.Fprintf(out, "  %s (%s) [ready=%v] tail=%s nodes=%v%s\n",
+				tr.TrainID, kind, tr.Ready, tr.TailID, tr.Nodes, extra)
+		}
+	}
+	if len(view.IdleWarnings) > 0 {
+		fmt.Fprintf(out, "IdleWarnings (%d):\n", len(view.IdleWarnings))
+		for _, w := range view.IdleWarnings {
+			fmt.Fprintf(out, "  %s [%s]: %s\n", w.ItemID, w.Stage, w.Message)
+		}
+	}
+	return nil
+}
+
+func queueCommandTrains(out io.Writer, client *queueCommandClient, board, line string, readyOnly, jsonOutput bool) error {
+	q := url.Values{}
+	if board != "" {
+		q.Set("board", board)
+	}
+	if line != "" {
+		q.Set("line", line)
+	}
+	if readyOnly {
+		q.Set("ready", "true")
+	}
+	raw, err := client.call(http.MethodGet, "trains?"+q.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	if jsonOutput {
+		fmt.Fprintln(out, string(raw))
+		return nil
+	}
+	var trains []struct {
+		TrainID        string   `json:"train_id"`
+		Implicit       bool     `json:"implicit"`
+		Ready          bool     `json:"ready"`
+		Nodes          []string `json:"nodes"`
+		HeadID         string   `json:"head_id"`
+		TailID         string   `json:"tail_id"`
+		BlockedReasons []string `json:"blocked_reasons"`
+	}
+	if err := json.Unmarshal(raw, &trains); err != nil {
+		return err
+	}
+	for _, tr := range trains {
+		kind := "explicit"
+		if tr.Implicit {
+			kind = "auto"
+		}
+		extra := ""
+		if len(tr.BlockedReasons) > 0 {
+			extra = fmt.Sprintf(" blocked=%v", tr.BlockedReasons)
+		}
+		fmt.Fprintf(out, "%s (%s) [ready=%v] tail=%s nodes=%v%s\n",
+			tr.TrainID, kind, tr.Ready, tr.TailID, tr.Nodes, extra)
+	}
+	return nil
+}
+
+func queueCommandPrecheck(out io.Writer, client *queueCommandClient, board, trainID, itemsCSV, repoDir, repoDirsCSV string, requireStacked, checkGH, jsonOutput bool) error {
+	payload := map[string]any{
+		"board":           strings.TrimSpace(board),
+		"train_id":        strings.TrimSpace(trainID),
+		"repo_dir":        strings.TrimSpace(repoDir),
+		"require_stacked": requireStacked,
+		"check_gh":        checkGH,
+	}
+	if strings.TrimSpace(repoDirsCSV) != "" {
+		m := map[string]string{}
+		for _, pair := range strings.Split(repoDirsCSV, ",") {
+			pair = strings.TrimSpace(pair)
+			if pair == "" {
+				continue
+			}
+			k, v, ok := strings.Cut(pair, "=")
+			if !ok || strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
+				return fmt.Errorf("invalid --repo-dirs entry %q (expected owner/repo=/path)", pair)
+			}
+			m[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+		if len(m) > 0 {
+			payload["repo_dirs"] = m
+		}
+	}
+	if strings.TrimSpace(itemsCSV) != "" {
+		payload["item_ids"] = queueCommandWaits(itemsCSV)
+	}
+	raw, err := client.call(http.MethodPost, "dag/precheck", payload)
+	if err != nil {
+		return err
+	}
+	var report struct {
+		OK           bool     `json:"ok"`
+		TrainID      string   `json:"train_id"`
+		OrderedIDs   []string `json:"ordered_ids"`
+		TailID       string   `json:"tail_id"`
+		ErrorCount   int      `json:"error_count"`
+		WarningCount int      `json:"warning_count"`
+		Findings     []struct {
+			Severity string `json:"severity"`
+			Code     string `json:"code"`
+			ItemID   string `json:"item_id"`
+			Message  string `json:"message"`
+		} `json:"findings"`
+	}
+	if err := json.Unmarshal(raw, &report); err != nil {
+		return err
+	}
+	if jsonOutput {
+		fmt.Fprintln(out, string(raw))
+		if !report.OK {
+			return fmt.Errorf("dag precheck failed (%d error(s), %d warning(s))", report.ErrorCount, report.WarningCount)
+		}
+		return nil
+	}
+	status := "PASS"
+	if !report.OK {
+		status = "FAIL"
+	}
+	fmt.Fprintf(out, "precheck [%s] train=%s order=%v tail=%s errors=%d warnings=%d\n",
+		status, report.TrainID, report.OrderedIDs, report.TailID, report.ErrorCount, report.WarningCount)
+	for _, f := range report.Findings {
+		fmt.Fprintf(out, "  [%s] %s (%s): %s\n", strings.ToUpper(f.Severity), f.Code, f.ItemID, f.Message)
+	}
+	if !report.OK {
+		return fmt.Errorf("dag precheck failed (%d error(s), %d warning(s))", report.ErrorCount, report.WarningCount)
 	}
 	return nil
 }

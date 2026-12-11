@@ -65,6 +65,17 @@ func (w *queueWaits) MarshalJSON() ([]byte, error) {
 	return json.Marshal(w.IDs)
 }
 
+func (w *queueWaits) clone() *queueWaits {
+	if w == nil {
+		return nil
+	}
+	cp := &queueWaits{Text: w.Text}
+	if w.IDs != nil {
+		cp.IDs = append([]string(nil), w.IDs...)
+	}
+	return cp
+}
+
 func (w *queueWaits) empty() bool {
 	return w == nil || (w.Text == "" && len(w.IDs) == 0)
 }
@@ -83,7 +94,7 @@ func (c *queueCenter) dependenciesDoneLocked(w *queueWaits) bool {
 		return false
 	}
 	for _, id := range w.dependencies() {
-		if dep := c.items[id]; dep == nil || dep.Status != queueStatusDone {
+		if dep := c.items[id]; dep == nil || dep.Status != queueStatusDone || dep.Result == queueResultBlocked {
 			return false
 		}
 	}
@@ -175,16 +186,22 @@ func queueEvidence(existing, added []string, reason string) []string {
 }
 
 type queuePatchRequest struct {
-	Prompt   *string         `json:"prompt"`
-	Priority *string         `json:"priority"`
-	Board    *queueBoard     `json:"board"`
-	Line     *string         `json:"line"`
-	Due      *string         `json:"due"`
-	State    string          `json:"state"`
-	Reason   string          `json:"reason"`
-	Evidence []string        `json:"evidence"`
-	WaitsOn  json.RawMessage `json:"waits_on"`
-	Executor json.RawMessage `json:"executor"`
+	Prompt       *string         `json:"prompt"`
+	Priority     *string         `json:"priority"`
+	Board        *queueBoard     `json:"board"`
+	Line         *string         `json:"line"`
+	Due          *string         `json:"due"`
+	State        string          `json:"state"`
+	Reason       string          `json:"reason"`
+	Evidence     []string        `json:"evidence"`
+	WaitsOn      json.RawMessage `json:"waits_on"`
+	Executor     json.RawMessage `json:"executor"`
+	Stage        *string         `json:"stage"`
+	DocOnly      *bool           `json:"doc_only"`
+	SoloEvidence json.RawMessage `json:"solo_evidence"`
+	LinearOrder  json.RawMessage `json:"linear_order"`
+	TrainID      *string         `json:"train_id"`
+	RepoRef      json.RawMessage `json:"repo_ref"`
 }
 
 func (c *queueCenter) cancel(id, reason string) (*queueItem, int, error) {
@@ -211,6 +228,32 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	if req.WaitsOn != nil && json.Unmarshal(req.WaitsOn, &waits) != nil {
 		return bad("waits_on must be a list of item IDs")
 	}
+	soloEvidenceNull := req.SoloEvidence != nil && strings.TrimSpace(string(req.SoloEvidence)) == "null"
+	var soloEvidence *queueSoloEvidence
+	if req.SoloEvidence != nil && !soloEvidenceNull {
+		if err := json.Unmarshal(req.SoloEvidence, &soloEvidence); err != nil {
+			return bad("solo_evidence must be an object")
+		}
+		soloEvidence = soloEvidence.normalize()
+	}
+	var linearOrder []string
+	if req.LinearOrder != nil && strings.TrimSpace(string(req.LinearOrder)) != "null" {
+		if err := json.Unmarshal(req.LinearOrder, &linearOrder); err != nil {
+			return bad("linear_order must be a list of item IDs")
+		}
+		linearOrder = normalizeQueueIDList(linearOrder)
+	}
+	repoRefNull := req.RepoRef != nil && strings.TrimSpace(string(req.RepoRef)) == "null"
+	var repoRef *queueRepoRef
+	if req.RepoRef != nil && !repoRefNull {
+		if err := json.Unmarshal(req.RepoRef, &repoRef); err != nil {
+			return bad("repo_ref must be an object")
+		}
+		if repoRef != nil && repoRef.PRNumber < 0 {
+			return bad("repo_ref.pr_number must be >= 0")
+		}
+		repoRef = repoRef.normalize()
+	}
 	var executor *queueSource
 	if req.Executor != nil {
 		if err := json.Unmarshal(req.Executor, &executor); err != nil || (executor != nil && !queueTargetValid(executor)) {
@@ -224,7 +267,8 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	}
 
 	var views map[string]queueView
-	if c.views != nil && (req.State != "" || req.Executor != nil) {
+	if c.views != nil && (req.State != "" || req.Executor != nil ||
+		req.Stage != nil || req.TrainID != nil || req.LinearOrder != nil || req.WaitsOn != nil || req.SoloEvidence != nil) {
 		views = c.views()
 	}
 
@@ -235,10 +279,51 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		return nil, http.StatusNotFound, errors.New("item not found")
 	}
 	conflict := func(text string) (*queueItem, int, error) { return nil, http.StatusConflict, errors.New(text) }
-	if it.Status == queueStatusDone || it.Status == queueStatusCancelled {
+	if it.Status == queueStatusCancelled {
 		return conflict("finished items cannot be changed")
 	}
 	now := c.now()
+	reopenDAGRegression := false
+	if it.Status == queueStatusDone {
+		// DAG items marked done at solo_verified/aligned (and not blocked) may continue
+		// advancing their DAG lifecycle (stage -> aligned -> merged, train_id, solo_evidence,
+		// repo_ref, linear_order, doc_only, evidence) until stage reaches merged, OR regress
+		// below solo_verified (semantic-conflict downgrade / Train Eject), reopening to queued.
+		targetStage := it.Stage
+		if req.Stage != nil {
+			targetStage = strings.TrimSpace(*req.Stage)
+			if it.Stage != "" && targetStage == "" {
+				return bad("cannot clear stage on a finished DAG item")
+			}
+		}
+		isRegression := req.Stage != nil && targetStage != "" && validQueueStage(targetStage) && !queueStageRequiresEvidence(targetStage)
+		if isRegression && it.Stage != "" && it.Stage != queueStageMerged && it.Result != queueResultBlocked &&
+			(req.State == "" || req.State == queueStatusQueued) &&
+			req.Prompt == nil && req.Priority == nil && req.Board == nil && req.Line == nil &&
+			req.Due == nil && req.WaitsOn == nil && req.Executor == nil {
+			if reason == "" && len(added) == 0 {
+				return bad("regressing a done DAG item requires evidence or a reason")
+			}
+			reopenDAGRegression = true
+		} else {
+			trainEjectOnly := it.Result == queueResultBlocked && it.TrainID != "" &&
+				req.TrainID != nil && strings.TrimSpace(*req.TrainID) == "" &&
+				req.State == "" && req.Prompt == nil && req.Priority == nil &&
+				req.Line == nil && req.Board == nil && req.Due == nil &&
+				req.WaitsOn == nil && req.Executor == nil &&
+				req.Stage == nil && req.DocOnly == nil && req.SoloEvidence == nil &&
+				req.LinearOrder == nil && req.RepoRef == nil
+			dagOnlyPatch := req.State == "" && req.Prompt == nil && req.Priority == nil &&
+				req.Board == nil && req.Line == nil && req.Due == nil &&
+				req.WaitsOn == nil && req.Executor == nil &&
+				(req.Stage != nil || req.DocOnly != nil || req.SoloEvidence != nil ||
+					req.LinearOrder != nil || req.TrainID != nil || req.RepoRef != nil ||
+					len(added) > 0 || reason != "")
+			if !trainEjectOnly && (it.Stage == "" || it.Stage == queueStageMerged || it.Result == queueResultBlocked || !dagOnlyPatch) {
+				return conflict("finished items cannot be changed")
+			}
+		}
+	}
 	reconciledStale := ""
 	if it.hasDispatchedTurn() &&
 		(req.State != "" || req.Prompt != nil || req.Priority != nil || req.Executor != nil || req.WaitsOn != nil) {
@@ -334,6 +419,63 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		}
 		changed = append(changed, "waits_on")
 	}
+	if req.DocOnly != nil && *req.DocOnly != next.DocOnly {
+		next.DocOnly = *req.DocOnly
+		changed = append(changed, "doc_only")
+	}
+	headChanged := false
+	if req.SoloEvidence != nil {
+		prevHead := ""
+		if next.SoloEvidence != nil {
+			prevHead = next.SoloEvidence.HeadSHA
+		}
+		next.SoloEvidence = mergeSoloEvidence(next.SoloEvidence, soloEvidence, soloEvidenceNull)
+		if next.SoloEvidence != nil && next.SoloEvidence.HeadSHA != "" && next.SoloEvidence.HeadSHA != prevHead {
+			headChanged = true
+		}
+		changed = append(changed, "solo_evidence")
+	}
+	if req.RepoRef != nil {
+		next.RepoRef = mergeRepoRef(next.RepoRef, repoRef, repoRefNull)
+		changed = append(changed, "repo_ref")
+	}
+	if req.TrainID != nil {
+		tid := strings.TrimSpace(*req.TrainID)
+		if tid != next.TrainID {
+			next.TrainID = tid
+			changed = append(changed, "train_id")
+		}
+	}
+	if req.LinearOrder != nil {
+		next.LinearOrder = linearOrder
+		changed = append(changed, "linear_order")
+	}
+	if req.Stage != nil {
+		st := strings.TrimSpace(*req.Stage)
+		if next.Stage != "" && st == "" {
+			return bad("cannot clear stage on a DAG item")
+		}
+		if st != next.Stage {
+			next.Stage = st
+			if it.Status == queueStatusDone && st == queueStageMerged {
+				next.FinishedAt = &now
+			}
+			changed = append(changed, "stage")
+		}
+	}
+	if next.Coalesce && next.Stage != "" {
+		return bad("stage cannot be set on coalescing notifications")
+	}
+	if queueStageRequiresEvidence(next.Stage) && next.SoloEvidence != nil &&
+		(next.SoloEvidence.VerifiedAt == nil || (headChanged && (soloEvidence == nil || soloEvidence.VerifiedAt == nil))) {
+		t := now
+		next.SoloEvidence.VerifiedAt = &t
+	}
+	if req.WaitsOn != nil || req.LinearOrder != nil {
+		if err := c.validateLinearOrderLocked(id, next.WaitsOn, next.LinearOrder); err != nil {
+			return nil, http.StatusBadRequest, err
+		}
+	}
 	if req.Executor != nil {
 		if next.Status != queueStatusQueued {
 			return conflict("only pending items can be reassigned")
@@ -362,7 +504,33 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		}
 		changed = append(changed, "executor")
 	}
-	if req.State != "" && req.State != next.Status {
+	if reopenDAGRegression {
+		next.Status = queueStatusQueued
+		next.Result = ""
+		next.FinishedAt = nil
+		next.DispatchedAt = nil
+		next.StartedAt = nil
+		next.ExecutionStartedAt = nil
+		next.TurnID = ""
+		next.Attempt = ""
+		next.clearCompletionPreempt()
+		next.CoalescedCompletions = nil
+		next.CheckRestart, next.RestartPending = false, false
+		next.clearStall()
+		if reason != "" {
+			next.Reason = reason
+		} else if len(added) > 0 {
+			next.Reason = added[0]
+		}
+		if next.Executor != nil {
+			// Hold auto-dispatch until explicitly reassigned/re-dispatched so a
+			// semantic-conflict downgrade or Train Eject does not replay a stale prompt
+			// or bypass lane capacity limits.
+			next.RetryHeld = true
+			next.LastError = next.Reason
+		}
+		changed = append(changed, "state")
+	} else if req.State != "" && req.State != next.Status {
 		next.Status = req.State
 		next.clearCompletionPreempt()
 		next.CoalescedCompletions = nil
@@ -380,6 +548,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 			next.DispatchedAt, next.ExecutionStartedAt = nil, nil
 			next.TurnID, next.Attempt, next.LastError = "", "", ""
 			next.Result, next.FinishedAt, next.Reason = queueResultDelivered, &now, reason
+			next.RetryHeld = false
 		case queueStatusCancelled:
 			next.DispatchedAt, next.ExecutionStartedAt = nil, nil
 			next.TurnID, next.Attempt, next.LastError = "", "", ""
@@ -403,19 +572,34 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	if err := next.validateBoard(); err != nil {
 		return nil, http.StatusBadRequest, err
 	}
+	if err := next.validateStageEvidence(); err != nil {
+		return nil, http.StatusBadRequest, err
+	}
+	if err := c.validateStageOrderLocked(next); err != nil {
+		return nil, http.StatusBadRequest, err
+	}
 	if len(changed) == 0 {
 		return it.clone(), http.StatusOK, nil
 	}
 	note := "patched: " + strings.Join(changed, ", ")
 	next.note(now, next.Status, note)
 	var err error
-	switch req.State {
-	case queueStatusCancelled:
+	switch {
+	case req.State == queueStatusCancelled && it.Status != queueStatusCancelled:
 		err = c.cancelDependenciesLocked(next, note, views)
-	case queueStatusDone:
-		err = c.finishLocked(next, note)
+	case req.State == queueStatusDone && it.Status != queueStatusDone:
+		wakeSuffix := ""
+		if next.Stage != "" {
+			wakeSuffix = fmt.Sprintf(":r%d", next.Revision+1)
+		}
+		err = c.finishWakeWithViewsLocked(next, note, wakeSuffix, false, views)
 	default:
-		err = c.commitLocked(note, next)
+		wakes := c.queueDAGEffectsLocked(map[string]*queueItem{it.ID: it}, []*queueItem{next}, nil, views)
+		if len(wakes) > 0 {
+			err = c.commitWakesLocked(note, []*queueItem{next}, wakes)
+		} else {
+			err = c.commitLocked(note, next)
+		}
 	}
 	if err != nil {
 		return nil, http.StatusServiceUnavailable, fmt.Errorf("queue state not persisted: %w", err)
@@ -430,13 +614,13 @@ const (
 )
 
 type queueFilter struct {
-	board, line, state, priority, instance, sessionKey, kind, idempotencyKey string
-	limit                                                                    int
-	after, before                                                            int64
-	hasAfter, hasBefore                                                      bool
-	since, terminalSince                                                     time.Time
-	open, overdue, includeHistory, summary, all, asc                         bool
-	defaultTerminalWindow                                                    bool
+	board, line, state, priority, instance, sessionKey, kind, idempotencyKey, stage, trainID string
+	limit                                                                                    int
+	after, before                                                                            int64
+	hasAfter, hasBefore                                                                      bool
+	since, terminalSince                                                                     time.Time
+	open, overdue, includeHistory, summary, all, asc                                         bool
+	defaultTerminalWindow                                                                    bool
 }
 
 func newQueueFilter(q map[string][]string, limit int, defaultTerminalWindow bool) (queueFilter, error) {
@@ -450,8 +634,12 @@ func newQueueFilter(q map[string][]string, limit int, defaultTerminalWindow bool
 		board: get("board"), line: get("line"), state: get("state"), priority: get("priority"), limit: limit,
 		instance: get("instance"), sessionKey: get("session_key"), kind: get("kind"),
 		idempotencyKey: get("idempotency_key"),
+		stage:          strings.TrimSpace(get("stage")), trainID: strings.TrimSpace(get("train_id")),
 		open:           get("open") == "true", overdue: get("overdue") == "true", includeHistory: get("include") == "history",
 		summary: true, defaultTerminalWindow: defaultTerminalWindow,
+	}
+	if f.stage != "" && !validQueueStage(f.stage) {
+		return f, errors.New("unknown stage filter")
 	}
 	switch f.kind {
 	case "", queueKindOrder, queueKindCompletion:
@@ -552,6 +740,7 @@ func (f queueFilter) matches(it *queueItem, now time.Time) bool {
 		(f.state != "" && it.Status != f.state) || (f.priority != "" && it.Priority != f.priority) || (f.instance != "" && it.Instance != f.instance) ||
 		(f.sessionKey != "" && it.SessionKey != f.sessionKey) || (f.kind != "" && it.Kind != f.kind) ||
 		(f.idempotencyKey != "" && it.IdempotencyKey != f.idempotencyKey) ||
+		(f.stage != "" && it.Stage != f.stage) || (f.trainID != "" && it.TrainID != f.trainID) ||
 		(f.hasAfter && it.Seq <= f.after) || (f.hasBefore && it.Seq >= f.before) ||
 		(!f.since.IsZero() && it.CreatedAt.Before(f.since) && (it.FinishedAt == nil || it.FinishedAt.Before(f.since))) {
 		return false
@@ -566,11 +755,15 @@ func (f queueFilter) matches(it *queueItem, now time.Time) bool {
 		}
 		// Closed items use the default 7d (order) / 24h (completion) window unless
 		// relaxed via terminal_since=, all=true, or an exact idempotency_key lookup.
+		// Active DAG items (stage set, not yet merged, and not a resolved blocker) stay
+		// visible under the default window even after solo work sets Status=完成.
+		activeDAG := it.Status == queueStatusDone && it.Stage != "" && it.Stage != queueStageMerged &&
+			!(it.Result == queueResultBlocked && it.ResolvedBy != "")
 		if !f.terminalSince.IsZero() {
 			if finished.Before(f.terminalSince) {
 				return false
 			}
-		} else if f.defaultTerminalWindow && !f.all && f.idempotencyKey == "" {
+		} else if f.defaultTerminalWindow && !f.all && f.idempotencyKey == "" && !activeDAG {
 			window := queueDefaultOrderTerminalWindow
 			if it.Kind == queueKindCompletion {
 				window = queueDefaultCompletionTerminalWindow

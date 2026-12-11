@@ -257,7 +257,21 @@ func (c *queueCenter) continueAfterAppendLocked(it *queueItem, body queueTurnRep
 	if wakeSource {
 		wakes = append(wakes, c.prepareWakeLocked(next, next.Source, ":append:"+it.Attempt, wakes))
 	}
+	prevByID := make(map[string]*queueItem, len(changes))
+	for _, ch := range changes {
+		if prev := c.items[ch.ID]; prev != nil {
+			prevByID[ch.ID] = prev
+		}
+	}
 	changes, wakes = c.queueCancellationEffectsLocked(changes, wakes, views)
+	for _, ch := range changes {
+		if _, ok := prevByID[ch.ID]; !ok {
+			if prev := c.items[ch.ID]; prev != nil {
+				prevByID[ch.ID] = prev
+			}
+		}
+	}
+	wakes = c.queueDAGEffectsLocked(prevByID, changes, wakes, views)
 	return c.commitWakesLocked(note, changes, wakes)
 }
 
@@ -284,7 +298,7 @@ func (c *queueCenter) finishQueueTurnLocked(it *queueItem, body queueTurnReport,
 		prefix, suffix = "迟到的完成报告（先前误判 "+it.LastError+"）：", ":late"
 	}
 	next := c.doneItem(it, body, prefix)
-	if late && next.Executor == nil {
+	if late && next.Status == queueStatusDone && next.Executor == nil {
 		next.assign(&queueSource{Instance: it.Instance, Project: it.Project, SessionKey: it.SessionKey})
 	}
 	next.ReadThrough = readThrough
@@ -293,44 +307,61 @@ func (c *queueCenter) finishQueueTurnLocked(it *queueItem, body queueTurnReport,
 		// explicit append or reassignment. Keep dependents blocked.
 		// Verify the center's hold behavior before enabling executor guards.
 		// Disable guards and drain their reports before rolling back the center.
+		if next.Executor == nil && it.Executor != nil {
+			next.assign(it.Executor)
+		}
 		next.Status, next.Result, next.FinishedAt = queueStatusQueued, "", nil
-		next.DispatchedAt = nil
+		next.DispatchedAt, next.StartedAt, next.ExecutionStartedAt = nil, nil, nil
 		next.RetryHeld = true
 		next.LastError = fmt.Sprintf("超步数中止，追加已读 %d/%d，待改派", readThrough, it.appendCount())
 		next.note(c.now(), next.Status, next.LastError)
-		return c.finishWakeLocked(next, queueReasonToolStepLimit, suffix, true)
+		return c.finishWakeWithViewsLocked(next, queueReasonToolStepLimit, suffix, true, views)
 	}
 	next.note(c.now(), next.Status, next.Result)
 	force := late || strings.TrimSpace(body.Reason) != ""
 	if receipt == nil || c.disableQueueBrief || it.Kind != queueKindOrder {
-		return c.finishWakeLocked(next, "finished", suffix, force)
+		return c.finishWakeWithViewsLocked(next, "finished", suffix, force, views)
 	}
 
 	changes, err := c.applyQueueReceiptLocked(it, next, *receipt)
 	if err != nil {
 		next = c.doneItem(it, body, prefix)
-		if late && next.Executor == nil {
+		if late && next.Status == queueStatusDone && next.Executor == nil {
 			next.assign(&queueSource{Instance: it.Instance, Project: it.Project, SessionKey: it.SessionKey})
 		}
 		next.ReadThrough = readThrough
 		next.note(c.now(), next.Status, "queue receipt rejected: "+err.Error())
-		return c.finishWakeLocked(next, "queue receipt rejected", suffix, force)
+		return c.finishWakeWithViewsLocked(next, "queue receipt rejected", suffix, force, views)
 	}
 	if len(receipt.Items) == 0 {
-		return c.finishWakeLocked(next, "finished", suffix, force)
+		return c.finishWakeWithViewsLocked(next, "finished", suffix, force, views)
 	}
 	var wakes []queuePendingWake
 	for _, item := range changes {
 		// A receipt for a sibling alone does not opt the primary order
-		// into a wake. Explicit outcomes still notify their own sources.
-		if item.ID == it.ID && !force && !item.WakeSourceOnFinish &&
+		// into a wake. Explicit outcomes, blocked replies, and DAG gate
+		// reverts still notify their own sources.
+		soloGateReverted := item.Stage != "" && item.Status == queueStatusQueued && strings.HasPrefix(item.Reason, "solo_verified gate:")
+		blockedOrHeld := item.Result == queueResultBlocked || (item.Status == queueStatusQueued && item.LastError != "")
+		if item.ID == it.ID && !force && !item.WakeSourceOnFinish && !soloGateReverted && !blockedOrHeld &&
 			!slices.ContainsFunc(receipt.Items, func(action queueTurnAction) bool { return action.ID == it.ID }) {
 			continue
 		}
-		wakes = append(wakes, c.prepareWakeLocked(item, item.Source, ":receipt:"+it.ID+":"+it.Attempt, wakes))
+		wakeSuffix := ":receipt:" + it.ID + ":" + it.Attempt
+		if item.ID == it.ID && soloGateReverted {
+			wakeSuffix = fmt.Sprintf(":solo_gate:%d", item.Revision)
+		}
+		wakes = append(wakes, c.prepareWakeLocked(item, item.Source, wakeSuffix, wakes))
 	}
 	changes, wakes = c.queueCancellationEffectsLocked(changes, wakes, views)
 	changes = c.finishCoalescedLocked(next, changes)
+	prevByID := make(map[string]*queueItem, len(changes))
+	for _, ch := range changes {
+		if prev := c.items[ch.ID]; prev != nil {
+			prevByID[ch.ID] = prev
+		}
+	}
+	wakes = c.queueDAGEffectsLocked(prevByID, changes, wakes, views)
 	return c.commitWakesLocked("queue receipt applied", changes, wakes)
 }
 
@@ -339,7 +370,7 @@ func (c *queueCenter) applyQueueReceiptLocked(active, next *queueItem, receipt q
 		len(receipt.Items) > queueTurnReceiptLimit {
 		return nil, errors.New("invalid queue receipt")
 	}
-	if len(receipt.Items) != 0 && next.Result == queueResultBlocked {
+	if len(receipt.Items) != 0 && (next.Result == queueResultBlocked || strings.HasPrefix(next.LastError, "【阻塞】")) {
 		return nil, errors.New("blocked reply cannot close other orders")
 	}
 	offered := map[string]uint64{}
@@ -377,6 +408,13 @@ func (c *queueCenter) applyQueueReceiptLocked(active, next *queueItem, receipt q
 			if outcome.By != "" || !c.dependenciesDoneLocked(target.WaitsOn) {
 				return nil, fmt.Errorf("order %q is not eligible for done", target.ID)
 			}
+			if target.Stage != "" {
+				probe := target.clone()
+				probe.Status, probe.Result = queueStatusDone, queueResultDelivered
+				if err := probe.validateStageEvidence(); err != nil {
+					return nil, fmt.Errorf("order %q cannot be marked done: %w", target.ID, err)
+				}
+			}
 			if target.ID != active.ID && (target.NewSession || outcome.ReadThrough != target.appendCount()) {
 				return nil, fmt.Errorf("order %q needs to run in this session and confirm its appends", target.ID)
 			}
@@ -389,10 +427,27 @@ func (c *queueCenter) applyQueueReceiptLocked(active, next *queueItem, receipt q
 		case "superseded":
 			replacement := available(outcome.By)
 			if replacement == nil || target.Line == "" || replacement.Line != target.Line || replacement.Seq <= target.Seq ||
-				slices.Contains(replacement.WaitsOn.dependencies(), target.ID) {
+				slices.Contains(replacement.WaitsOn.dependencies(), target.ID) ||
+				slices.Contains(replacement.LinearOrder, target.ID) {
 				return nil, fmt.Errorf("order %q needs a later order from the same line", target.ID)
 			}
+			// If doneItem cleared Executor on a pre-solo_verified DAG gate revert,
+			// restore it before superseding so POST /restore remains functional.
+			if target.ID == active.ID && changed.Executor == nil {
+				if active.Executor != nil {
+					cp := *active.Executor
+					changed.Executor = &cp
+				} else {
+					recovered := &queueSource{Instance: active.Instance, Project: active.Project, SessionKey: active.SessionKey}
+					if queueTargetValid(recovered) {
+						changed.Executor = recovered
+					}
+				}
+			}
 			c.markSuperseded(changed, replacement.ID, reason)
+			if err := c.validateStageOrderLocked(changed); err != nil {
+				return nil, fmt.Errorf("order %q cannot be superseded: %w", target.ID, err)
+			}
 		default:
 			return nil, fmt.Errorf("unsupported outcome %q for %s", outcome.Action, outcome.ID)
 		}
