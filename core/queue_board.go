@@ -224,7 +224,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	}
 
 	var views map[string]queueView
-	if c.views != nil && (req.State != "" || req.Executor != nil || req.Prompt != nil || req.Priority != nil || req.WaitsOn != nil) {
+	if c.views != nil && (req.State != "" || req.Executor != nil) {
 		views = c.views()
 	}
 
@@ -277,6 +277,16 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 			}
 			changed = append(changed, "state")
 		}
+	} else if req.State == queueStatusQueued && next.Status == queueStatusRunning && next.Executor == nil {
+		// Allow atomic PATCH {"state":"待办","executor":{...}} on manual 进行中 / legacy WAL zombie cards.
+		next.Status = queueStatusQueued
+		next.DispatchedAt, next.StartedAt, next.ExecutionStartedAt = nil, nil, nil
+		next.TurnID, next.Attempt, next.LastError = "", "", ""
+		next.CoalescedCompletions = nil
+		next.CheckRestart, next.RestartPending = false, false
+		next.clearCompletionPreempt()
+		next.clearStall()
+		changed = append(changed, "state")
 	}
 	if req.Prompt != nil && *req.Prompt != next.Prompt {
 		next.Prompt = *req.Prompt
@@ -361,20 +371,18 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		switch next.Status {
 		case queueStatusRunning:
 			next.DispatchedAt, next.ExecutionStartedAt = nil, nil
-			next.TurnID, next.Attempt = "", ""
+			next.TurnID, next.Attempt, next.LastError = "", "", ""
 			next.StartedAt = &now
 		case queueStatusQueued:
 			next.DispatchedAt, next.StartedAt, next.ExecutionStartedAt = nil, nil, nil
-			next.TurnID, next.Attempt = "", ""
+			next.TurnID, next.Attempt, next.LastError = "", "", ""
 		case queueStatusDone:
-			if next.Executor == nil {
-				next.DispatchedAt = nil
-			}
+			next.DispatchedAt, next.ExecutionStartedAt = nil, nil
+			next.TurnID, next.Attempt, next.LastError = "", "", ""
 			next.Result, next.FinishedAt, next.Reason = queueResultDelivered, &now, reason
 		case queueStatusCancelled:
-			if next.Executor == nil {
-				next.DispatchedAt = nil
-			}
+			next.DispatchedAt, next.ExecutionStartedAt = nil, nil
+			next.TurnID, next.Attempt, next.LastError = "", "", ""
 			next.FinishedAt, next.Reason = &now, reason
 			if reason == "" {
 				next.Reason = added[0]

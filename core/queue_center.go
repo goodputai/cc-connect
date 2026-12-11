@@ -791,8 +791,14 @@ func (c *queueCenter) laneBusyLocked(target *queueSource, views map[string]queue
 			}
 			return true, "running item " + other.ID
 		}
+		if other.NewSession && c.queueItemDispatchableLocked(other) {
+			return true, "queued new_session item " + other.ID
+		}
 	}
-	if views != nil && view.Known && !view.Reachable {
+	if views != nil && !view.Reachable {
+		if !view.Known {
+			return true, "executor unknown; cannot verify session is idle"
+		}
 		return true, "executor unreachable; cannot verify session is idle"
 	}
 	if view.Reachable {

@@ -44,6 +44,11 @@ func TestQueueNewSessionRejectsBusyLaneAndAllowsIdleAndCron(t *testing.T) {
 		return rr.Code, out
 	}
 
+	errStr := func(body map[string]any) string {
+		s, _ := body["error"].(string)
+		return s
+	}
+
 	// Start a normal order on the primary lane so the lane is actively running.
 	running := e.mustEnqueue("long-running-turn")
 	e.c.step(ctx)
@@ -58,7 +63,7 @@ func TestQueueNewSessionRejectsBusyLaneAndAllowsIdleAndCron(t *testing.T) {
 		Prompt:         "side session while busy",
 		NewSession:     true,
 	})
-	if code != http.StatusConflict || body["code"] != queueCodeSessionBusy || !strings.Contains(body["error"].(string), "running item "+running) {
+	if code != http.StatusConflict || body["code"] != queueCodeSessionBusy || !strings.Contains(errStr(body), "running item "+running) {
 		t.Fatalf("new_session on running lane = HTTP %d %v, want 409 %s", code, body, queueCodeSessionBusy)
 	}
 	if _, ok := e.c.keys["side-busy-running"]; ok {
@@ -126,7 +131,7 @@ func TestQueueNewSessionRejectsBusyLaneAndAllowsIdleAndCron(t *testing.T) {
 		Prompt:         "side session during human turn",
 		NewSession:     true,
 	})
-	if code != http.StatusConflict || body["code"] != queueCodeSessionBusy || !strings.Contains(body["error"].(string), "human") {
+	if code != http.StatusConflict || body["code"] != queueCodeSessionBusy || !strings.Contains(errStr(body), "human") {
 		t.Fatalf("new_session on human-busy lane = HTTP %d %v, want 409 %s (human)", code, body, queueCodeSessionBusy)
 	}
 
@@ -140,7 +145,7 @@ func TestQueueNewSessionRejectsBusyLaneAndAllowsIdleAndCron(t *testing.T) {
 		Prompt:         "side session during starting",
 		NewSession:     true,
 	})
-	if code != http.StatusConflict || body["code"] != queueCodeSessionBusy || !strings.Contains(body["error"].(string), "starting") {
+	if code != http.StatusConflict || body["code"] != queueCodeSessionBusy || !strings.Contains(errStr(body), "starting") {
 		t.Fatalf("new_session on starting lane = HTTP %d %v, want 409 %s (starting)", code, body, queueCodeSessionBusy)
 	}
 
@@ -161,7 +166,7 @@ func TestQueueNewSessionRejectsBusyLaneAndAllowsIdleAndCron(t *testing.T) {
 	e.c.mu.Lock()
 	delete(e.c.takeoverStops, running)
 	e.c.mu.Unlock()
-	if code != http.StatusConflict || body["code"] != queueCodeSessionBusy || !strings.Contains(body["error"].(string), "turn start/stop in progress") {
+	if code != http.StatusConflict || body["code"] != queueCodeSessionBusy || !strings.Contains(errStr(body), "turn start/stop in progress") {
 		t.Fatalf("new_session during takeover stop = HTTP %d %v, want 409 %s", code, body, queueCodeSessionBusy)
 	}
 
@@ -180,12 +185,13 @@ func TestQueueNewSessionRejectsBusyLaneAndAllowsIdleAndCron(t *testing.T) {
 		NewSession:     true,
 	})
 	e.c.views = origViews
-	if code != http.StatusConflict || body["code"] != queueCodeSessionBusy || !strings.Contains(body["error"].(string), "executor unreachable") {
+	if code != http.StatusConflict || body["code"] != queueCodeSessionBusy || !strings.Contains(errStr(body), "executor unreachable") {
 		t.Fatalf("new_session while executor unreachable = HTTP %d %v, want 409 %s", code, body, queueCodeSessionBusy)
 	}
 
-	// Positive control 3: lane returns to idle -> NewSession enqueues (201) and dispatches cleanly,
-	// and idempotent retry while it is running returns 200 OK instead of 409.
+	// Positive control 3: lane returns to idle -> NewSession enqueues (201), a concurrent second
+	// non-cron NewSession before step() is rejected (409 session_busy), and after step() an
+	// idempotent retry of the running item returns 200 OK instead of 409.
 	idleReq := queueEnqueueRequest{
 		IdempotencyKey: "side-idle-ok",
 		Executor:       &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
@@ -197,6 +203,15 @@ func TestQueueNewSessionRejectsBusyLaneAndAllowsIdleAndCron(t *testing.T) {
 		t.Fatalf("new_session on idle lane = HTTP %d %v, want 201", code, body)
 	}
 	sideID, _ := body["id"].(string)
+	code2, body2 := postEnqueue(queueEnqueueRequest{
+		IdempotencyKey: "side-back-to-back",
+		Executor:       &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
+		Prompt:         "second side session before step",
+		NewSession:     true,
+	})
+	if code2 != http.StatusConflict || body2["code"] != queueCodeSessionBusy || !strings.Contains(errStr(body2), "queued new_session item "+sideID) {
+		t.Fatalf("back-to-back new_session before step = HTTP %d %v, want 409 %s", code2, body2, queueCodeSessionBusy)
+	}
 	e.c.step(ctx)
 	if e.status(sideID) != queueStatusRunning {
 		t.Fatalf("side item state = %s, want 进行中", e.status(sideID))
@@ -254,9 +269,9 @@ func TestQueueZombieTurnRunningRootCauseAndRecovery(t *testing.T) {
 		if code != http.StatusOK || err != nil {
 			t.Fatalf("manual patch to 进行中 = HTTP %d %v", code, err)
 		}
-		if runningCard.DispatchedAt != nil || runningCard.TurnID != "" || runningCard.Attempt != "" {
-			t.Fatalf("manual 进行中 retained stale execution metadata: dispatched=%v turn=%q attempt=%q",
-				runningCard.DispatchedAt, runningCard.TurnID, runningCard.Attempt)
+		if runningCard.DispatchedAt != nil || runningCard.TurnID != "" || runningCard.Attempt != "" || runningCard.LastError != "" {
+			t.Fatalf("manual 进行中 retained stale execution metadata: dispatched=%v turn=%q attempt=%q err=%q",
+				runningCard.DispatchedAt, runningCard.TurnID, runningCard.Attempt, runningCard.LastError)
 		}
 
 		// Operator closes it with PATCH state=完成 -> must succeed (previously stuck at 409 turn_running!).
@@ -307,17 +322,93 @@ func TestQueueZombieTurnRunningRootCauseAndRecovery(t *testing.T) {
 					t.Fatalf("stray report mutated legacy zombie: status=%s", reloaded.status(id))
 				}
 
-				// PATCH to Done / Cancelled / Queued must immediately succeed and clear DispatchedAt.
+				// PATCH to Done / Cancelled / Queued must immediately succeed and scrub all stale execution fields.
 				req := queuePatchRequest{State: targetState, Reason: "clean up legacy zombie"}
 				got, code, err := reloaded.c.patch(id, req)
 				if code != http.StatusOK || err != nil {
 					t.Fatalf("patch legacy zombie to %s = HTTP %d %v, want 200", targetState, code, err)
 				}
-				if got.Status != targetState || got.DispatchedAt != nil {
-					t.Fatalf("after recovery to %s: status=%s dispatched=%v", targetState, got.Status, got.DispatchedAt)
+				if got.Status != targetState || got.DispatchedAt != nil || got.ExecutionStartedAt != nil ||
+					got.TurnID != "" || got.Attempt != "" || got.LastError != "" {
+					t.Fatalf("after recovery to %s: status=%s dispatched=%v execStart=%v turn=%q attempt=%q err=%q",
+						targetState, got.Status, got.DispatchedAt, got.ExecutionStartedAt, got.TurnID, got.Attempt, got.LastError)
 				}
 			})
 		}
+
+		// Legacy WAL zombie with WakeSourceOnFinish=true after a prior failed-attempt wake must still
+		// deliver its completion wake on PATCH state=完成 (not collide on cb:<id>:<staleAttempt>),
+		// and another legacy zombie must support atomic PATCH {state:待办, executor:...}.
+		t.Run("legacy-zombie-wake-delivery-and-atomic-reassign", func(t *testing.T) {
+			e := newQCEnv(t, t.TempDir())
+			ctx := context.Background()
+			id := e.mustEnqueue("legacy-zombie-wake", func(r *queueEnqueueRequest) {
+				r.Source = &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcSrcKey}
+				r.WakeSourceOnFinish = true
+			})
+			e.c.step(ctx)
+			orig := e.c.lookup(id)
+			origDispatched := *orig.DispatchedAt
+			// Simulate original failure (which emits failure wake cb:<id>:<attempt>) followed by legacy zombie state.
+			if _, err := e.c.report(id, "finished", queueTurnReport{
+				Status: queueReportFailed, Reason: "error_or_interrupted",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			wakesBefore := len(e.completions())
+			if wakesBefore != 1 {
+				t.Fatalf("expected 1 failure wake, got %d", wakesBefore)
+			}
+			e.c.mu.Lock()
+			z := e.c.items[id].clone()
+			z.Status = queueStatusRunning
+			z.DispatchedAt = &origDispatched
+			if err := e.c.commitLocked("simulate legacy WAL zombie after failure wake", z); err != nil {
+				e.c.mu.Unlock()
+				t.Fatal(err)
+			}
+			e.c.mu.Unlock()
+
+			done, code, err := e.c.patch(id, queuePatchRequest{State: queueStatusDone, Reason: "resolved manually"})
+			if code != http.StatusOK || err != nil {
+				t.Fatalf("close legacy zombie = HTTP %d %v", code, err)
+			}
+			if done.Attempt != "" || done.TurnID != "" || done.LastError != "" || done.DispatchedAt != nil {
+				t.Fatalf("stale fields left after close: attempt=%q turn=%q err=%q dispatched=%v",
+					done.Attempt, done.TurnID, done.LastError, done.DispatchedAt)
+			}
+			if len(e.completions()) != wakesBefore+1 {
+				t.Fatalf("completion wake dropped on legacy zombie close: wakes=%d, want %d", len(e.completions()), wakesBefore+1)
+			}
+
+			// Atomic PATCH {state:待办, executor:...} on a legacy WAL zombie succeeds in one call.
+			e.rows[qcProject+"\x00"+qcKey] = queueSession{Project: qcProject, SessionKey: qcKey, State: "idle"}
+			id2 := e.mustEnqueue("legacy-zombie-atomic-reassign")
+			e.c.step(ctx)
+			if e.status(id2) != queueStatusRunning {
+				t.Fatalf("id2 state after step = %s, want 进行中", e.status(id2))
+			}
+			e.c.mu.Lock()
+			z2 := e.c.items[id2].clone()
+			z2.Executor = nil
+			z2.LastError = "error_or_interrupted"
+			if err := e.c.commitLocked("simulate legacy WAL zombie", z2); err != nil {
+				e.c.mu.Unlock()
+				t.Fatal(err)
+			}
+			e.c.mu.Unlock()
+			e.rows[qcProject+"\x00"+qcKey] = queueSession{Project: qcProject, SessionKey: qcKey, State: "idle"}
+
+			execRaw, _ := json.Marshal(&queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey})
+			reassigned, rCode, rErr := e.c.patch(id2, queuePatchRequest{State: queueStatusQueued, Executor: execRaw})
+			if rCode != http.StatusOK || rErr != nil {
+				t.Fatalf("atomic reassign legacy zombie = HTTP %d %v", rCode, rErr)
+			}
+			if reassigned.Status != queueStatusQueued || reassigned.Executor == nil || reassigned.DispatchedAt != nil || reassigned.LastError != "" {
+				t.Fatalf("unexpected atomic reassign state: status=%s exec=%+v dispatched=%v err=%q",
+					reassigned.Status, reassigned.Executor, reassigned.DispatchedAt, reassigned.LastError)
+			}
+		})
 
 		// Legacy WAL zombie must NOT emit steerTurn / stopTurn RPCs and must NOT collide with live append-running.
 		t.Run("append-steer-takeover-and-append-running-isolation", func(t *testing.T) {
