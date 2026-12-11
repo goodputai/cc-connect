@@ -40,6 +40,7 @@ func (c *queueCenter) validateWaitsLocked(id string, waits *queueWaits) error {
 		seen[dep] = true
 		if other := c.items[dep]; other != nil {
 			pending = append(pending, other.WaitsOn.dependencies()...)
+			pending = append(pending, other.LinearOrder...)
 		}
 	}
 	return nil
@@ -69,7 +70,19 @@ func queueDependencyOwner(it *queueItem, views map[string]queueView) *queueSourc
 }
 
 func (c *queueCenter) cancelDependenciesLocked(cancelled *queueItem, note string, views map[string]queueView) error {
+	prevByID := map[string]*queueItem{}
+	if prev := c.items[cancelled.ID]; prev != nil {
+		prevByID[cancelled.ID] = prev
+	}
 	changes, wakes := c.queueCancellationEffectsLocked([]*queueItem{cancelled}, nil, views)
+	for _, ch := range changes {
+		if _, ok := prevByID[ch.ID]; !ok {
+			if prev := c.items[ch.ID]; prev != nil {
+				prevByID[ch.ID] = prev
+			}
+		}
+	}
+	wakes = c.queueDAGEffectsLocked(prevByID, changes, wakes, views)
 	return c.commitWakesLocked(note, changes, wakes)
 }
 
@@ -84,14 +97,20 @@ func (c *queueCenter) queueCancellationEffectsLocked(changes []*queueItem, wakes
 			continue
 		}
 		for _, it := range c.items {
-			if !slices.Contains(it.WaitsOn.dependencies(), cancelled.ID) {
+			inWaits := slices.Contains(it.WaitsOn.dependencies(), cancelled.ID)
+			inLinear := slices.Contains(it.LinearOrder, cancelled.ID)
+			if !inWaits && !inLinear {
 				continue
 			}
 			next := changed[it.ID]
 			if next == nil {
 				next = it
 			}
-			if next.Status != queueStatusQueued && next.Status != queueStatusRunning {
+			allowWaits := inWaits && (next.Status == queueStatusQueued || next.Status == queueStatusRunning)
+			allowLinear := inLinear && (next.Status == queueStatusQueued || next.Status == queueStatusRunning ||
+				(next.Status == queueStatusDone && next.Stage != "" && next.Stage != queueStageMerged &&
+					!(next.Result == queueResultBlocked && next.ResolvedBy != "")))
+			if !allowWaits && !allowLinear {
 				continue
 			}
 			if next == it {
@@ -99,10 +118,20 @@ func (c *queueCenter) queueCancellationEffectsLocked(changes []*queueItem, wakes
 				changed[it.ID] = next
 				changes = append(changes, next)
 			}
-			next.LastError = "依赖 " + cancelled.ID + " 已取消"
-			next.note(now, next.Status, next.LastError)
-			source := queueDependencyOwner(next, views)
-			wakes = append(wakes, c.prepareWakeLocked(next, source, ":dependency-cancelled:"+cancelled.ID, wakes))
+			if allowWaits {
+				next.LastError = "依赖 " + cancelled.ID + " 已取消"
+				next.note(now, next.Status, next.LastError)
+				source := queueDependencyOwner(next, views)
+				wakes = append(wakes, c.prepareWakeLocked(next, source, ":dependency-cancelled:"+cancelled.ID, wakes))
+			}
+			if allowLinear {
+				msg := "线性前置 " + cancelled.ID + " 已取消"
+				next.note(now, next.Status, msg)
+				source := queueDependencyOwner(next, views)
+				prompt := fmt.Sprintf("【LinearOrder 前置取消】%s（%s）已被取消，请核对下游 %s（%s）的 linear_order 与 Train 归属。\n详情：GET /v1/queue/items/%s",
+					cancelled.ID, queueSummary(cancelled.Title), next.ID, queueSummary(next.Title), next.ID)
+				wakes = append(wakes, c.prepareCustomWakeLocked(next, source, fmt.Sprintf("cb:%s:linear-order-cancelled:%s:r%d", next.ID, cancelled.ID, cancelled.Revision), prompt, wakes))
+			}
 		}
 	}
 	return changes, wakes

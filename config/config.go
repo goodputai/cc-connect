@@ -161,6 +161,7 @@ type QueueCenterConfig struct {
 	DisableAppend        bool              `toml:"disable_append,omitempty"`
 	DisableQueueBrief    bool              `toml:"disable_queue_brief,omitempty"`
 	DisableTakeover      bool              `toml:"disable_takeover,omitempty"`
+	AllowedRepoRoots     []string          `toml:"allowed_repo_roots,omitempty"`
 }
 
 type QueuePeerConfig struct {

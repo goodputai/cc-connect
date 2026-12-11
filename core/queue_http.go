@@ -39,6 +39,7 @@ type QueueCenterConfig struct {
 	StallNotifySession                                string
 	DisableRestartResume                              bool
 	DisableAppend, DisableQueueBrief, DisableTakeover bool
+	AllowedRepoRoots                                  []string
 }
 
 type QueueExecutorConfig struct {
@@ -288,6 +289,7 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 	center.stallNotifyInstance, center.stallNotifySession = cfg.Instance, cfg.StallNotifySession
 	center.resumeAfterRestart = !cfg.DisableRestartResume
 	center.disableAppend, center.disableQueueBrief, center.disableTakeover = cfg.DisableAppend, cfg.DisableQueueBrief, cfg.DisableTakeover
+	center.allowedRepoRoots = append([]string(nil), cfg.AllowedRepoRoots...)
 	remotes := make(map[string]*queueRemote, len(fleet.peers))
 	for _, peer := range fleet.peers {
 		remotes[peer.name] = peer
@@ -637,6 +639,35 @@ func (c *queueCenter) register(mux *http.ServeMux) {
 			return
 		}
 		queueJSONMaybeGzip(w, r, items)
+	})
+	mux.HandleFunc("GET /v1/queue/dag", func(w http.ResponseWriter, r *http.Request) {
+		view, err := c.dagSnapshot(r.URL.Query())
+		if err != nil {
+			fail(w, http.StatusBadRequest, err)
+			return
+		}
+		queueJSONMaybeGzip(w, r, view)
+	})
+	mux.HandleFunc("GET /v1/queue/trains", func(w http.ResponseWriter, r *http.Request) {
+		trains, err := c.trainSnapshots(r.URL.Query())
+		if err != nil {
+			fail(w, http.StatusBadRequest, err)
+			return
+		}
+		queueJSONMaybeGzip(w, r, trains)
+	})
+	mux.HandleFunc("POST /v1/queue/dag/precheck", func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(queuePrecheckTimeout + 5*time.Second))
+		var req queueDAGPrecheckRequest
+		if !decodeQueueJSON(w, r, &req) {
+			return
+		}
+		report, status, err := c.dagPrecheck(r.Context(), req)
+		if err != nil {
+			fail(w, status, err)
+			return
+		}
+		apiJSON(w, status, report)
 	})
 	mux.HandleFunc("GET /v1/queue/items/{id}", func(w http.ResponseWriter, r *http.Request) {
 		it := c.lookup(r.PathValue("id"))

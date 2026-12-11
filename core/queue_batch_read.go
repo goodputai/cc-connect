@@ -22,7 +22,7 @@ type queueCompletionRef struct {
 }
 
 func (it *queueItem) coalescibleNotification() bool {
-	return it.Kind == queueKindOrder && it.Coalesce && !it.NewSession && !it.WakeSourceOnFinish
+	return it.Kind == queueKindOrder && it.Coalesce && !it.NewSession && !it.WakeSourceOnFinish && it.Stage == ""
 }
 
 func (c *queueCenter) canAutoCoalesceLocked(it, pending *queueItem) bool {
@@ -97,6 +97,8 @@ func (c *queueCenter) finishCoalescedLocked(it *queueItem, changes []*queueItem)
 type queueSnapshotRow struct {
 	ID             string `json:"id"`
 	State          string `json:"state"`
+	Stage          string `json:"stage,omitempty"`
+	TrainID        string `json:"train_id,omitempty"`
 	Line           string `json:"line,omitempty"`
 	Batch          string `json:"batch,omitempty"`
 	Due            string `json:"due,omitempty"`
@@ -111,7 +113,7 @@ type queueSnapshotRow struct {
 }
 
 func snapshotQueueRow(it *queueItem, now time.Time, overdue bool) queueSnapshotRow {
-	row := queueSnapshotRow{ID: it.ID, State: it.Status, Line: queueSummary(it.Line), Batch: queueSummary(it.batchName())}
+	row := queueSnapshotRow{ID: it.ID, State: it.Status, Stage: it.Stage, TrainID: it.TrainID, Line: queueSummary(it.Line), Batch: queueSummary(it.batchName())}
 	if it.Status == queueStatusDone || it.Status == queueStatusCancelled {
 		row.Result, row.Finished, row.Tail = it.Result, it.FinishedAt.Format(time.RFC3339), queueSummary(it.Tail)
 		return row
