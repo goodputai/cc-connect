@@ -374,15 +374,22 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	return next.clone(), http.StatusOK, nil
 }
 
+const (
+	queueDefaultOrderTerminalWindow      = 7 * 24 * time.Hour
+	queueDefaultCompletionTerminalWindow = 24 * time.Hour
+)
+
 type queueFilter struct {
-	board, line, state, priority, instance, sessionKey, kind string
-	limit                                                    int
-	after                                                    int64
-	since, terminalSince                                     time.Time
-	open, overdue, includeHistory, summary                   bool
+	board, line, state, priority, instance, sessionKey, kind, idempotencyKey string
+	limit                                                                    int
+	after, before                                                            int64
+	hasAfter, hasBefore                                                      bool
+	since, terminalSince                                                     time.Time
+	open, overdue, includeHistory, summary, all, asc                         bool
+	defaultTerminalWindow                                                    bool
 }
 
-func newQueueFilter(q map[string][]string, limit int) (queueFilter, error) {
+func newQueueFilter(q map[string][]string, limit int, defaultTerminalWindow bool) (queueFilter, error) {
 	get := func(k string) string {
 		if v := q[k]; len(v) > 0 {
 			return v[0]
@@ -392,7 +399,9 @@ func newQueueFilter(q map[string][]string, limit int) (queueFilter, error) {
 	f := queueFilter{
 		board: get("board"), line: get("line"), state: get("state"), priority: get("priority"), limit: limit,
 		instance: get("instance"), sessionKey: get("session_key"), kind: get("kind"),
-		open: get("open") == "true", overdue: get("overdue") == "true", includeHistory: get("include") == "history",
+		idempotencyKey: get("idempotency_key"),
+		open:           get("open") == "true", overdue: get("overdue") == "true", includeHistory: get("include") == "history",
+		summary: true, defaultTerminalWindow: defaultTerminalWindow,
 	}
 	switch f.kind {
 	case "", queueKindOrder, queueKindCompletion:
@@ -400,11 +409,28 @@ func newQueueFilter(q map[string][]string, limit int) (queueFilter, error) {
 		return f, errors.New("unknown kind filter")
 	}
 	switch get("view") {
-	case "", "full":
-	case "summary":
+	case "", "summary":
 		f.summary = true
+	case "full":
+		f.summary = false
 	default:
 		return f, errors.New("unknown view filter")
+	}
+	orderParam := get("order")
+	switch orderParam {
+	case "", "desc":
+		f.asc = false
+	case "asc":
+		f.asc = true
+	default:
+		return f, errors.New("unknown order filter")
+	}
+	switch get("all") {
+	case "", "false":
+	case "true":
+		f.all = true
+	default:
+		return f, errors.New("all must be true or false")
 	}
 	if f.state == "" {
 		f.state = queueStateFilter(get("status"))
@@ -431,6 +457,9 @@ func newQueueFilter(q map[string][]string, limit int) (queueFilter, error) {
 		}
 	}
 	if s := get("terminal_since"); s != "" {
+		if f.all {
+			return f, errors.New("cannot combine all=true with terminal_since")
+		}
 		var err error
 		f.terminalSince, err = time.Parse(time.RFC3339, s)
 		if err != nil {
@@ -446,10 +475,24 @@ func newQueueFilter(q map[string][]string, limit int) (queueFilter, error) {
 	}
 	if s := get("after"); s != "" {
 		n, err := strconv.ParseInt(s, 10, 64)
-		if err != nil {
-			return f, errors.New("after must be an item seq")
+		if err != nil || n < 0 {
+			return f, errors.New("after must be a non-negative item seq")
 		}
 		f.after = n
+		f.hasAfter = true
+	}
+	if s := get("before"); s != "" {
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || n <= 0 {
+			return f, errors.New("before must be a positive item seq")
+		}
+		f.before = n
+		f.hasBefore = true
+	}
+	// Preserve ascending cursor semantics when callers pass after=<seq> without
+	// explicitly selecting order or before=<seq> (also keeps legacy clients safe).
+	if orderParam == "" && f.hasAfter && !f.hasBefore {
+		f.asc = true
 	}
 	return f, nil
 }
@@ -457,7 +500,9 @@ func newQueueFilter(q map[string][]string, limit int) (queueFilter, error) {
 func (f queueFilter) matches(it *queueItem, now time.Time) bool {
 	if (f.board != "" && it.Board != f.board) || (f.line != "" && it.Line != f.line) ||
 		(f.state != "" && it.Status != f.state) || (f.priority != "" && it.Priority != f.priority) || (f.instance != "" && it.Instance != f.instance) ||
-		(f.sessionKey != "" && it.SessionKey != f.sessionKey) || (f.kind != "" && it.Kind != f.kind) || it.Seq <= f.after ||
+		(f.sessionKey != "" && it.SessionKey != f.sessionKey) || (f.kind != "" && it.Kind != f.kind) ||
+		(f.idempotencyKey != "" && it.IdempotencyKey != f.idempotencyKey) ||
+		(f.hasAfter && it.Seq <= f.after) || (f.hasBefore && it.Seq >= f.before) ||
 		(!f.since.IsZero() && it.CreatedAt.Before(f.since) && (it.FinishedAt == nil || it.FinishedAt.Before(f.since))) {
 		return false
 	}
@@ -465,12 +510,22 @@ func (f queueFilter) matches(it *queueItem, now time.Time) bool {
 		if f.open || f.overdue {
 			return false
 		}
+		finished := it.CreatedAt
+		if it.FinishedAt != nil {
+			finished = *it.FinishedAt
+		}
+		// Closed items use the default 7d (order) / 24h (completion) window unless
+		// relaxed via terminal_since=, all=true, or an exact idempotency_key lookup.
 		if !f.terminalSince.IsZero() {
-			finished := it.CreatedAt
-			if it.FinishedAt != nil {
-				finished = *it.FinishedAt
-			}
 			if finished.Before(f.terminalSince) {
+				return false
+			}
+		} else if f.defaultTerminalWindow && !f.all && f.idempotencyKey == "" {
+			window := queueDefaultOrderTerminalWindow
+			if it.Kind == queueKindCompletion {
+				window = queueDefaultCompletionTerminalWindow
+			}
+			if finished.Before(now.Add(-window)) {
 				return false
 			}
 		}
@@ -499,7 +554,7 @@ func (f queueFilter) listItem(it *queueItem) *queueItem {
 }
 
 func (c *queueCenter) list(q map[string][]string) ([]*queueItem, error) {
-	f, err := newQueueFilter(q, 200)
+	f, err := newQueueFilter(q, 200, true)
 	if err != nil {
 		return nil, err
 	}
@@ -516,9 +571,13 @@ func (c *queueCenter) list(q map[string][]string) ([]*queueItem, error) {
 			result = append(result, it)
 		}
 	}
-	// Keep seq pagination stable. The board shows declared priority first
-	// across lanes and uses preemption as a tie-breaker.
-	sort.Slice(result, func(i, j int) bool { return result[i].Seq < result[j].Seq })
+	// Default to newest first (seq DESC) so truncated pages keep recent work.
+	// Callers can pass order=asc with after=<seq>, or before=<seq> in DESC mode.
+	if f.asc {
+		sort.Slice(result, func(i, j int) bool { return result[i].Seq < result[j].Seq })
+	} else {
+		sort.Slice(result, func(i, j int) bool { return result[i].Seq > result[j].Seq })
+	}
 	result = result[:min(len(result), f.limit)]
 	for i, it := range result {
 		item := f.listItem(it)
@@ -541,7 +600,7 @@ func queueBottleneckCandidate(it *queueItem) bool {
 }
 
 func (c *queueCenter) bottleneck(q map[string][]string) ([]queueBottleneck, error) {
-	f, err := newQueueFilter(q, 10)
+	f, err := newQueueFilter(q, 10, false)
 	if err != nil {
 		return nil, err
 	}

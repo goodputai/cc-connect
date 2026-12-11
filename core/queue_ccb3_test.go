@@ -162,7 +162,10 @@ func TestQueueBoardListHistoryAndTerminalCutoff(t *testing.T) {
 	if legacy := get("/v1/queue/items"); !strings.Contains(legacy, oldDone) {
 		t.Fatalf("unfiltered list lost older items: %s", legacy)
 	}
-	for _, path := range []string{"/v1/queue/items" + query + "&include=history", "/v1/queue/items/" + oldDone} {
+	if summaryHistory := get("/v1/queue/items" + query + "&include=history"); strings.Contains(summaryHistory, `"history":[{`) {
+		t.Fatalf("default summary view leaked history: %s", summaryHistory)
+	}
+	for _, path := range []string{"/v1/queue/items" + query + "&view=full&include=history", "/v1/queue/items/" + oldDone} {
 		if full := get(path); !strings.Contains(full, `"history":[{`) {
 			t.Fatalf("expected full history for %s: %s", path, full)
 		}

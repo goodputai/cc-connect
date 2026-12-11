@@ -304,7 +304,7 @@ async function loadItems(params, signal) {
     const rows = await loadJSON("/v1/queue/items?" + query, signal);
     items.push(...rows.filter(item => item.kind !== "completion"));
     if (rows.length < 1000) return items;
-    query.set("after", rows.at(-1).seq);
+    query.set("before", rows.at(-1).seq);
   }
 }
 
