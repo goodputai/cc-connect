@@ -598,8 +598,11 @@ func queueHTTPError(w http.ResponseWriter, status int, err error) {
 		return
 	}
 	code := queueCodeTurnRunning
-	if errors.Is(err, errQueueStalled) {
+	switch {
+	case errors.Is(err, errQueueStalled):
 		code = queueCodeStalled
+	case errors.Is(err, errQueueSessionBusy):
+		code = queueCodeSessionBusy
 	}
 	apiJSON(w, status, map[string]string{"code": code, "error": err.Error()})
 }

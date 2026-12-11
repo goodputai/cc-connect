@@ -224,7 +224,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	}
 
 	var views map[string]queueView
-	if req.State == queueStatusCancelled && c.views != nil {
+	if c.views != nil && (req.State != "" || req.Executor != nil) {
 		views = c.views()
 	}
 
@@ -238,9 +238,17 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	if it.Status == queueStatusDone || it.Status == queueStatusCancelled {
 		return conflict("finished items cannot be changed")
 	}
-	if it.Status == queueStatusRunning && it.DispatchedAt != nil &&
+	now := c.now()
+	reconciledStale := ""
+	if it.hasDispatchedTurn() &&
 		(req.State != "" || req.Prompt != nil || req.Priority != nil || req.Executor != nil || req.WaitsOn != nil) {
-		return conflict("turn is running; use /stop")
+		canReconcile := req.State == queueStatusDone || req.State == queueStatusCancelled || req.State == queueStatusQueued
+		if canReconcile && views != nil {
+			reconciledStale = c.staleDispatchedTurnReasonLocked(it, views[it.Instance], now)
+		}
+		if reconciledStale == "" {
+			return conflict("turn is running; use /stop")
+		}
 	}
 	if req.State == queueStatusRunning && it.Status == queueStatusQueued && (it.Executor != nil || executor != nil) {
 		return conflict("assigned items enter 进行中 through dispatch")
@@ -249,8 +257,37 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		return bad("completion or cancellation requires evidence or a reason")
 	}
 
-	next, now := it.clone(), c.now()
+	next := it.clone()
 	var changed []string
+	if reconciledStale != "" {
+		next.DispatchedAt, next.ExecutionStartedAt = nil, nil
+		next.CoalescedCompletions = nil
+		next.CheckRestart, next.RestartPending = false, false
+		next.clearStall()
+		next.LastError = ""
+		next.note(now, next.Status, "reconciled stale turn: "+reconciledStale)
+		if req.State == queueStatusQueued {
+			next.Status = queueStatusQueued
+			next.StartedAt = nil
+			next.TurnID, next.Attempt = "", ""
+			next.clearCompletionPreempt()
+			if executor == nil {
+				next.Executor = nil
+				next.LastError = reconciledStale
+			}
+			changed = append(changed, "state")
+		}
+	} else if req.State == queueStatusQueued && next.Status == queueStatusRunning && next.Executor == nil {
+		// Allow atomic PATCH {"state":"待办","executor":{...}} on manual 进行中 / legacy WAL zombie cards.
+		next.Status = queueStatusQueued
+		next.DispatchedAt, next.StartedAt, next.ExecutionStartedAt = nil, nil, nil
+		next.TurnID, next.Attempt, next.LastError = "", "", ""
+		next.CoalescedCompletions = nil
+		next.CheckRestart, next.RestartPending = false, false
+		next.clearCompletionPreempt()
+		next.clearStall()
+		changed = append(changed, "state")
+	}
 	if req.Prompt != nil && *req.Prompt != next.Prompt {
 		next.Prompt = *req.Prompt
 		changed = append(changed, "prompt")
@@ -313,7 +350,12 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 			if strings.TrimSpace(next.Prompt) == "" {
 				return bad("an assigned item requires a prompt")
 			}
-			keepsLane := !it.RetryHeld && it.Executor != nil && it.lane() == next.lane()
+			if next.NewSession && cronQueuePrefix(next.IdempotencyKey) == "" {
+				if busy, why := c.laneBusyLocked(executor, views, id); busy {
+					return nil, http.StatusConflict, fmt.Errorf("%w (%s)", errQueueSessionBusy, why)
+				}
+			}
+			keepsLane := !it.RetryHeld && it.Status == queueStatusQueued && it.Executor != nil && it.lane() == next.lane()
 			if !keepsLane && !queueLaneAdmits(c.laneOrderLocked(next.lane()), next.Priority) {
 				return nil, http.StatusTooManyRequests, errors.New("session queue is full")
 			}
@@ -325,14 +367,22 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		next.clearCompletionPreempt()
 		next.CoalescedCompletions = nil
 		next.CheckRestart, next.RestartPending = false, false
+		next.clearStall()
 		switch next.Status {
 		case queueStatusRunning:
+			next.DispatchedAt, next.ExecutionStartedAt = nil, nil
+			next.TurnID, next.Attempt, next.LastError = "", "", ""
 			next.StartedAt = &now
 		case queueStatusQueued:
-			next.StartedAt = nil
+			next.DispatchedAt, next.StartedAt, next.ExecutionStartedAt = nil, nil, nil
+			next.TurnID, next.Attempt, next.LastError = "", "", ""
 		case queueStatusDone:
+			next.DispatchedAt, next.ExecutionStartedAt = nil, nil
+			next.TurnID, next.Attempt, next.LastError = "", "", ""
 			next.Result, next.FinishedAt, next.Reason = queueResultDelivered, &now, reason
 		case queueStatusCancelled:
+			next.DispatchedAt, next.ExecutionStartedAt = nil, nil
+			next.TurnID, next.Attempt, next.LastError = "", "", ""
 			next.FinishedAt, next.Reason = &now, reason
 			if reason == "" {
 				next.Reason = added[0]

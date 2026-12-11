@@ -519,6 +519,9 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		if code, err := c.checkEnqueueTarget(it); err != nil {
 			return queueEnqueueResponse{}, code, err
 		}
+		if c.views != nil {
+			views = c.views()
+		}
 	}
 
 	c.mu.Lock()
@@ -534,6 +537,10 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 				return queueEnqueueResponse{}, http.StatusServiceUnavailable, errors.New("queue state not persisted")
 			} else if reused != nil {
 				return c.enqueueResponseLocked(reused, views), http.StatusOK, nil
+			}
+		} else if it.NewSession {
+			if busy, why := c.laneBusyLocked(it.Executor, views, ""); busy {
+				return queueEnqueueResponse{}, http.StatusConflict, fmt.Errorf("%w (%s)", errQueueSessionBusy, why)
 			}
 		}
 		if !queueLaneAdmits(lane, it.Priority) {
@@ -755,11 +762,64 @@ func (c *queueCenter) markStartedLocked(it *queueItem, turnID string, started ti
 	return c.commitLocked("started", next)
 }
 
+// hasDispatchedTurn reports whether the item currently owns an executor-dispatched turn.
+// Manually tracked board cards (Executor == nil) never own an active executor turn, even
+// if legacy WAL records retained a stale DispatchedAt from an earlier failed attempt.
+func (it *queueItem) hasDispatchedTurn() bool {
+	return it.Status == queueStatusRunning && it.Executor != nil && it.DispatchedAt != nil
+}
+
+// laneBusyLocked reports whether target's executor lane currently has an active turn
+// (center-tracked or reported non-idle by the executor fleet) or an in-flight start/stop RPC.
+func (c *queueCenter) laneBusyLocked(target *queueSource, views map[string]queueView, excludeID string) (bool, string) {
+	if target == nil {
+		return false, ""
+	}
+	lane := target.Instance + "\x00" + target.Project + "\x00" + target.SessionKey
+	now := c.now()
+	view := views[target.Instance]
+	for _, other := range c.items {
+		if other.ID == excludeID || other.lane() != lane {
+			continue
+		}
+		if c.inflight[other.ID] || c.takeoverStops[other.ID] {
+			return true, "turn start/stop in progress for " + other.ID
+		}
+		if other.hasDispatchedTurn() {
+			if stale := c.staleDispatchedTurnReasonLocked(other, view, now); stale != "" {
+				return true, "stale running item " + other.ID + " (" + stale + ")"
+			}
+			return true, "running item " + other.ID
+		}
+		if other.NewSession && c.queueItemDispatchableLocked(other) {
+			return true, "queued new_session item " + other.ID
+		}
+	}
+	if views != nil && !view.Reachable {
+		if !view.Known {
+			return true, "executor unknown; cannot verify session is idle"
+		}
+		return true, "executor unreachable; cannot verify session is idle"
+	}
+	if view.Reachable {
+		if row, ok := view.session(target.Project, target.SessionKey); ok && row.State != "idle" {
+			if row.ItemID != "" {
+				return true, fmt.Sprintf("executor session %s (item %s)", row.State, row.ItemID)
+			}
+			if row.TurnSource != "" {
+				return true, fmt.Sprintf("executor session %s (%s)", row.State, row.TurnSource)
+			}
+			return true, "executor session " + row.State
+		}
+	}
+	return false, ""
+}
+
 func (c *queueCenter) failedItem(it *queueItem, reason string) *queueItem {
 	next := it.clone()
 	next.Status, next.LastError, next.Reason = queueStatusQueued, reason, ""
 	next.CoalescedCompletions = nil
-	next.Executor, next.FinishedAt = nil, nil
+	next.Executor, next.DispatchedAt, next.FinishedAt = nil, nil, nil
 	next.CheckRestart, next.RestartPending = false, false
 	next.clearStall()
 	next.note(c.now(), next.Status, reason)
@@ -798,7 +858,7 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 	}
 	if (body.Attempt != "" && body.Attempt != it.Attempt) ||
 		(it.TurnID != "" && body.TurnID != "" && body.TurnID != it.TurnID) ||
-		it.Status != queueStatusRunning || it.DispatchedAt == nil {
+		!it.hasDispatchedTurn() {
 		// The turn may report late or retry an already-committed outcome.
 		return http.StatusOK, nil
 	}
@@ -870,7 +930,7 @@ func (c *queueCenter) step(ctx context.Context) {
 		if it.CheckRestart {
 			c.checkRestartAfterDisconnectLocked(it, views[it.Instance])
 		}
-		if it.Status != queueStatusRunning || it.Executor == nil || it.DispatchedAt == nil {
+		if !it.hasDispatchedTurn() {
 			continue
 		}
 		if c.checkRunningLocked(it, views[it.Instance], now) {
@@ -955,33 +1015,44 @@ func (c *queueCenter) step(ctx context.Context) {
 	}
 }
 
+func (c *queueCenter) staleDispatchedTurnReasonLocked(it *queueItem, view queueView, now time.Time) string {
+	if !it.hasDispatchedTurn() {
+		return ""
+	}
+	if it.StopRequestedAt != nil && !it.StopFailed {
+		return "" // a pending stop receipt wins; after a failed stop fall back to lost-finish/timeouts
+	}
+	if it.StartedAt == nil {
+		if now.Sub(*it.DispatchedAt) >= c.dispatchTimeout && !c.inflight[it.ID] {
+			return "dispatch_failed"
+		}
+		return ""
+	}
+	if view.Reachable && view.FetchedAt != nil && view.FetchedAt.After(*it.StartedAt) {
+		if row, ok := view.session(it.Project, it.SessionKey); !ok || row.ItemID != it.ID ||
+			(it.TurnID != "" && row.TurnID != "" && row.TurnID != it.TurnID) {
+			return "lost-finish"
+		}
+	}
+	if !view.Reachable && view.UnreachableSince != nil &&
+		now.Sub(*view.UnreachableSince) >= queueExecutorGrace {
+		return "lost-finish: executor unreachable"
+	}
+	if !view.Known && now.Sub(*it.StartedAt) >= queueExecutorGrace {
+		return "lost-finish: executor unknown"
+	}
+	if now.Sub(*it.StartedAt) >= c.turnTimeout {
+		return "timed_out: no finished report within " + c.turnTimeout.String()
+	}
+	return ""
+}
+
 func (c *queueCenter) checkRunningLocked(it *queueItem, view queueView, now time.Time) bool {
 	resumable := c.resumeAfterRestart && (it.Kind == queueKindOrder || it.Kind == queueKindCompletion)
 	if resumable && queueExecutionRestarted(it, view) {
 		return c.resumeRestartLocked(it)
 	}
-	if it.StopRequestedAt != nil && !it.StopFailed {
-		return false // a pending stop receipt wins; after a failed stop fall back to lost-finish/timeouts
-	}
-	var reason string
-	if it.StartedAt == nil {
-		if now.Sub(*it.DispatchedAt) >= c.dispatchTimeout && !c.inflight[it.ID] {
-			reason = "dispatch_failed"
-		}
-	} else {
-		if now.Sub(*it.StartedAt) >= c.turnTimeout {
-			reason = "timed_out: no finished report within " + c.turnTimeout.String()
-		}
-		if view.Reachable && view.FetchedAt != nil && view.FetchedAt.After(*it.StartedAt) {
-			if row, ok := view.session(it.Project, it.SessionKey); !ok || row.ItemID != it.ID {
-				reason = "lost-finish"
-			}
-		}
-		if !view.Reachable && view.UnreachableSince != nil &&
-			now.Sub(*view.UnreachableSince) >= queueExecutorGrace {
-			reason = "lost-finish: executor unreachable"
-		}
-	}
+	reason := c.staleDispatchedTurnReasonLocked(it, view, now)
 	if reason == "lost-finish: executor unreachable" && resumable {
 		next := c.failedItem(it, reason)
 		next.CheckRestart = true

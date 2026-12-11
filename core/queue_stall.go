@@ -15,10 +15,12 @@ const (
 	queueAutoStopLimit     = 2
 	queueCodeStalled       = "stalled"
 	queueCodeTurnRunning   = "turn_running"
+	queueCodeSessionBusy   = "session_busy"
 )
 
 var (
 	errQueueStalled     = errors.New("stalled: executor turn has no recent events")
+	errQueueSessionBusy = errors.New("new_session cannot run concurrently while target session is busy; lane is single-in-flight")
 	errQueueTurnChanged = errors.New("executor turn ended or activity resumed")
 	errQueueStopPending = errors.New("executor turn already stopping")
 )
