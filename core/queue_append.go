@@ -215,7 +215,7 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 	}
 	var stop queueStopRequest
 	var claimed bool
-	if err == nil && req.Kind == queueAppendTakeover && it.Status == queueStatusRunning {
+	if err == nil && req.Kind == queueAppendTakeover && it.hasDispatchedTurn() {
 		stop, claimed = c.claimTakeoverStopLocked(next)
 	}
 	c.mu.Unlock()
@@ -336,7 +336,7 @@ func takeoverStopNeeded(it *queueItem) bool {
 	if it.Kind == queueKindCompletion {
 		return it.Status == queueStatusQueued && it.PreemptStopAttempt != "" && it.PreemptStopTurnID != ""
 	}
-	return it.Status == queueStatusCancelled && it.SupersededBy != "" && it.Attempt != ""
+	return it.Status == queueStatusCancelled && it.SupersededBy != "" && it.Executor != nil && it.Attempt != ""
 }
 
 // claimTakeoverStopLocked reserves the RPC before dispatch can inspect the lane.
