@@ -661,12 +661,30 @@ func TestQueueDirectPreemptProtectsPendingMessages(t *testing.T) {
 
 func TestQueueDirectPreemptMissingFieldsBadRequestMessage(t *testing.T) {
 	e, _, _ := qxEnv(t)
-	_, remote, _ := directPreemptTestCenter(t, e)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	err := remote.stopSession(ctx, queueSessionStopRequest{Project: "test", Preempt: true})
-	if err == nil || !strings.Contains(err.Error(), "HTTP 400") || strings.Contains(err.Error(), "last_event_at") {
-		t.Fatalf("unexpected preempt 400 error: %v", err)
+	api := &APIServer{engines: map[string]*Engine{"test": e}}
+	x := newQueueExecutor(api, context.Background(), nil)
+
+	// Preempt=true missing fields must mention project/session_key/turn_started_at and NOT last_event_at.
+	reqPreempt := httptest.NewRequest(http.MethodPost, "/x/sessions/stop", strings.NewReader(`{"project":"test","preempt":true}`))
+	recPreempt := httptest.NewRecorder()
+	x.serveSessionStop(recPreempt, reqPreempt)
+	if recPreempt.Code != http.StatusBadRequest {
+		t.Fatalf("preempt missing fields status = %d, want 400 (body=%q)", recPreempt.Code, recPreempt.Body.String())
+	}
+	bodyPreempt := recPreempt.Body.String()
+	if !strings.Contains(bodyPreempt, "project, session_key and turn_started_at are required") || strings.Contains(bodyPreempt, "last_event_at") {
+		t.Fatalf("unexpected preempt 400 body: %q", bodyPreempt)
+	}
+
+	// Negative control: Preempt=false missing fields MUST mention last_event_at.
+	reqStall := httptest.NewRequest(http.MethodPost, "/x/sessions/stop", strings.NewReader(`{"project":"test","preempt":false}`))
+	recStall := httptest.NewRecorder()
+	x.serveSessionStop(recStall, reqStall)
+	if recStall.Code != http.StatusBadRequest {
+		t.Fatalf("non-preempt missing fields status = %d, want 400 (body=%q)", recStall.Code, recStall.Body.String())
+	}
+	if !strings.Contains(recStall.Body.String(), "last_event_at") {
+		t.Fatalf("expected non-preempt 400 body to mention last_event_at, got: %q", recStall.Body.String())
 	}
 }
 
@@ -878,9 +896,11 @@ func TestQueueDirectPreemptRebaseGuards(t *testing.T) {
 			t.Fatalf("busyCronPrefix item preempted primary timer: calls=%d", preemptCalls)
 		}
 
-		// (b) Halted fallback group blocks direct preempt even if target lane row is not marked Halted.
+		// (b) Halted fallback primary group blocks direct preempt via claimDirectPreemptLocked -> isItemGroupHalted,
+		// even when the active fallback target lane itself (qcKey) is NOT halted.
 		e2 := newQCEnv(t, t.TempDir())
 		started2 := e2.c.now().Add(-10 * time.Second)
+		primaryHaltedKey := "feishu:oc_primary_halted:ou_u"
 		e2.rows[qcProject+"\x00"+qcKey] = queueSession{
 			Project:       qcProject,
 			SessionKey:    qcKey,
@@ -896,17 +916,20 @@ func TestQueueDirectPreemptRebaseGuards(t *testing.T) {
 					Known:     true,
 					Reachable: true,
 					FetchedAt: &cur,
-					Sessions:  []queueSession{e2.rows[qcProject+"\x00"+qcKey]},
+					Sessions:  []queueSession{{Project: qcProject, SessionKey: primaryHaltedKey, State: "idle"}},
 				},
 				"backup": {
 					Known:     true,
 					Reachable: true,
 					FetchedAt: &cur,
-					Sessions:  []queueSession{{Project: qcProject, SessionKey: qcKey, State: "idle"}},
+					Sessions:  []queueSession{e2.rows[qcProject+"\x00"+qcKey]},
 				},
 			}
 		}
-		e2.c.halt = func(string) (bool, error) { return true, nil }
+		primaryHalted := true
+		e2.c.halt = func(sessionKey string) (bool, error) {
+			return primaryHalted && sessionKey == primaryHaltedKey, nil
+		}
 		preemptCalls2 := 0
 		e2.c.stopSession = func(_ context.Context, _ string, req queueSessionStopRequest) error {
 			if req.Preempt {
@@ -921,16 +944,22 @@ func TestQueueDirectPreemptRebaseGuards(t *testing.T) {
 			Status:            queueStatusQueued,
 			Priority:          "P1",
 			Preempt:           true,
-			PrimaryExecutor:   &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
+			PrimaryExecutor:   &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: primaryHaltedKey},
 			FallbackExecutors: []queueSource{{Instance: "backup", Project: qcProject, SessionKey: qcKey}},
 		}
-		itHalted.assign(itHalted.PrimaryExecutor)
+		itHalted.assign(&itHalted.FallbackExecutors[0])
 		e2.c.mu.Lock()
 		e2.c.items[itHalted.ID] = itHalted
 		e2.c.mu.Unlock()
 		e2.c.step(ctx)
 		if preemptCalls2 != 0 {
-			t.Fatalf("halted fallback group item preempted background turn: calls=%d", preemptCalls2)
+			t.Fatalf("halted fallback primary group item preempted background turn on backup lane: calls=%d", preemptCalls2)
+		}
+		// Positive control: once the primary group halt is lifted, direct preempt proceeds on backup lane.
+		primaryHalted = false
+		e2.c.step(ctx)
+		if preemptCalls2 != 1 {
+			t.Fatalf("expected direct preempt after primary group halt lifted, calls=%d", preemptCalls2)
 		}
 	})
 
@@ -1540,4 +1569,196 @@ func TestQueueDirectPreemptRebaseGuards(t *testing.T) {
 		eng.stopInteractiveSession(sessKey2, p, "reply")
 		<-drainDone2
 	})
+
+	t.Run("deferred backend FIFO human messages block preempt across queued scheduled turn", func(t *testing.T) {
+		eng, p, ag := qxEnv(t)
+		api := &APIServer{engines: map[string]*Engine{"test": eng}}
+		qx := newQueueExecutor(api, context.Background(), nil)
+		qx.halt = func(string) (bool, error) { return false, nil }
+		sessKey := "test:chat:deferred-fifo-protect"
+		sess := eng.sessions.GetOrCreateActive(sessKey)
+		if !sess.TryLock() {
+			t.Fatal("failed to lock test session")
+		}
+		defer sess.Unlock()
+
+		baseAS, err := ag.StartSession(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defAS := &deferredQueueTestSession{AgentSession: baseAS, pending: 1}
+		started := time.Now().UTC().Add(-time.Second)
+		sess.setQueueTurn(started, "timer", "", time.Minute)
+		state := &interactiveState{
+			agentSession:     defAS,
+			logicalSessionID: sess.ID,
+			platform:         p,
+			replyCtx:         "reply",
+			stopCh:           make(chan struct{}),
+		}
+		eng.interactiveMu.Lock()
+		eng.interactiveStates[sessKey] = state
+		eng.interactiveMu.Unlock()
+
+		// Even if TurnSource were "timer", stopSession(Preempt=true) must refuse with 409 while PendingMidTurnMessages() > 0.
+		code, err := qx.stopSession(context.Background(), queueSessionStopRequest{
+			Project:       "test",
+			SessionKey:    sessKey,
+			TurnStartedAt: started,
+			Preempt:       true,
+		})
+		if code != http.StatusConflict || !errors.Is(err, errQueueTurnChanged) {
+			t.Fatalf("stopSession with deferred human FIFO = HTTP %d %v, want 409 errQueueTurnChanged", code, err)
+		}
+
+		// Also verify drainPendingMessages upgrades TurnSource to "human" when popping a scheduled message while FIFO is non-empty.
+		sessKey2 := sessKey + "-drain"
+		sess2 := eng.sessions.GetOrCreateActive(sessKey2)
+		if !sess2.TryLock() {
+			t.Fatal("failed to lock session 2")
+		}
+		state2 := &interactiveState{
+			agentSession:     defAS,
+			logicalSessionID: sess2.ID,
+			platform:         p,
+			replyCtx:         "reply",
+			stopCh:           make(chan struct{}),
+			pendingMessages: []queuedMessage{{
+				platform:      p,
+				replyCtx:      "reply",
+				content:       "queued cron",
+				userID:        "cron",
+				messageID:     "m-cron",
+				msgSessionKey: sessKey2,
+			}},
+		}
+		eng.interactiveMu.Lock()
+		eng.interactiveStates[sessKey2] = state2
+		eng.interactiveMu.Unlock()
+
+		drainDone := make(chan struct{})
+		go func() {
+			defer close(drainDone)
+			eng.drainPendingMessages(state2, sess2, eng.sessions, sessKey2)
+		}()
+		waitFor(t, func() bool {
+			state2.mu.Lock()
+			rem := len(state2.pendingMessages)
+			state2.mu.Unlock()
+			return rem == 0
+		}, 2*time.Second)
+		if snap := eng.queueSessionSnapshot()[sessKey2]; snap.TurnSource != "human" {
+			t.Fatalf("TurnSource after popping cron with deferred human FIFO = %q, want human", snap.TurnSource)
+		}
+		eng.stopInteractiveSession(sessKey2, p, "reply")
+		<-drainDone
+	})
+
+	t.Run("drainPendingMessages exits silently when direct preempt hits before send", func(t *testing.T) {
+		eng, p, ag := qxEnv(t)
+		sessKey := "test:chat:drain-preempt-silent"
+		sess := eng.sessions.GetOrCreateActive(sessKey)
+		if !sess.TryLock() {
+			t.Fatal("failed to lock test session")
+		}
+		as, err := ag.StartSession(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Close backend so !as.Alive() would emit MsgError if directPreempted were not checked.
+		_ = as.Close()
+		turnDone := make(chan struct{})
+		sess.mu.Lock()
+		sess.directPreemptDone = turnDone
+		sess.mu.Unlock()
+		state := &interactiveState{
+			agentSession:     as,
+			logicalSessionID: sess.ID,
+			platform:         p,
+			replyCtx:         "reply",
+			stopCh:           make(chan struct{}),
+			directPreempted:  true,
+			pendingMessages: []queuedMessage{{
+				platform:      p,
+				replyCtx:      "reply",
+				content:       "queued timer preempted before send",
+				userID:        "timer",
+				messageID:     "m-silent",
+				msgSessionKey: sessKey,
+			}},
+		}
+		eng.interactiveMu.Lock()
+		eng.interactiveStates[sessKey] = state
+		eng.interactiveMu.Unlock()
+		p.clearSent()
+
+		unlocked := eng.drainPendingMessages(state, sess, eng.sessions, sessKey)
+		if !unlocked {
+			sess.Unlock()
+		}
+		select {
+		case <-turnDone:
+		default:
+			t.Fatal("expected directPreemptDone to be closed after silent drain exit")
+		}
+		if sent := p.getSent(); len(sent) != 0 {
+			t.Fatalf("drainPendingMessages emitted error on directPreempted: %v", sent)
+		}
+		for _, h := range sess.GetHistory(10) {
+			if strings.Contains(h.Content, "preempted before send") {
+				t.Fatalf("drainPendingMessages polluted history on directPreempted: %+v", h)
+			}
+		}
+	})
+
+	t.Run("cmdPs upgrades TurnSource to human and blocks direct preempt", func(t *testing.T) {
+		eng, p, ag := qxEnv(t)
+		sess := eng.sessions.GetOrCreateActive(directPreemptTestKey)
+		if !sess.TryLock() {
+			t.Fatal("failed to lock test session")
+		}
+		defer sess.Unlock()
+		started := time.Now().UTC().Add(-time.Second)
+		sess.setQueueTurn(started, "timer", "", time.Minute)
+		as, err := ag.StartSession(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		iKey := eng.interactiveKeyForSessionKey(directPreemptTestKey)
+		state := &interactiveState{
+			agentSession:     as,
+			logicalSessionID: sess.ID,
+			platform:         p,
+			replyCtx:         "reply",
+			stopCh:           make(chan struct{}),
+		}
+		eng.interactiveMu.Lock()
+		eng.interactiveStates[iKey] = state
+		eng.interactiveMu.Unlock()
+
+		eng.cmdPs(p, &Message{SessionKey: directPreemptTestKey, UserID: "ou_human", ReplyCtx: "reply"}, []string{"also", "check", "this"})
+		if snap := eng.queueSessionSnapshot()[directPreemptTestKey]; snap.TurnSource != "human" {
+			t.Fatalf("TurnSource after cmdPs = %q, want human", snap.TurnSource)
+		}
+	})
+}
+
+type deferredQueueTestSession struct {
+	AgentSession
+	pending int
+}
+
+func (s *deferredQueueTestSession) EnqueueMidTurn(DeferredMessage) error {
+	s.pending++
+	return nil
+}
+
+func (s *deferredQueueTestSession) PendingMidTurnMessages() int {
+	return s.pending
+}
+
+func (s *deferredQueueTestSession) ClearMidTurnMessages() int {
+	n := s.pending
+	s.pending = 0
+	return n
 }

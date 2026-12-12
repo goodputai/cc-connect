@@ -1272,6 +1272,14 @@ func (c *queueCenter) step(ctx context.Context) {
 			continue
 		}
 		if c.directPreempts[lane].inFlight {
+			for _, head := range c.laneOrderLocked(lane) {
+				if head.Preempt && c.queueItemDispatchableLocked(head) {
+					if prefix := cronQueuePrefix(head.IdempotencyKey); prefix != "" {
+						busyCronPrefix[prefix] = true
+					}
+					break
+				}
+			}
 			continue
 		}
 		for _, head := range c.laneOrderLocked(lane) {
