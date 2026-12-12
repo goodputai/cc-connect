@@ -215,6 +215,7 @@ func (x *queueExecutor) applySessions(instance string, rows []queueSession) []qu
 			// still owns the turn. Keep that turn visible in the snapshot.
 			idx = len(rows)
 			rows = append(rows, queueSession{Instance: instance, Project: project, SessionKey: key, State: "starting"})
+			rowIndex[[2]string{project, key}] = idx
 		}
 		row := &rows[idx]
 		startedAt := active.start.StartedAt

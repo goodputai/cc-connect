@@ -141,6 +141,7 @@ func (c *queueCenter) reconcileCancelledTurnLocked(it *queueItem, event string, 
 	} else {
 		next.CancelStopPending, next.StopRecheckAfter = false, nil
 	}
+	next.note(c.now(), next.Status, note)
 	if err := c.commitLocked(note, next); err != nil {
 		return err
 	}

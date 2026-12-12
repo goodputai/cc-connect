@@ -347,6 +347,12 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		canReconcile := req.State == queueStatusDone || req.State == queueStatusCancelled || req.State == queueStatusQueued
 		if canReconcile && views != nil {
 			reconciledStale = c.staleDispatchedTurnReasonLocked(it, views[it.Instance], now)
+			// A turn that merely exceeded turnTimeout while the executor is still
+			// reachable and running must still go through CancelStopPending so the
+			// center actively stops it instead of silently dropping the stop RPC.
+			if cancelling && strings.HasPrefix(reconciledStale, "timed_out") {
+				reconciledStale = ""
+			}
 		}
 		hasNonCancelConflict := (req.State != "" && req.State != queueStatusCancelled) ||
 			req.Prompt != nil || req.Priority != nil || req.Executor != nil || req.WaitsOn != nil
@@ -573,7 +579,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		}
 		changed = append(changed, "state")
 	}
-	keepsQueuedLane := !it.RetryHeld && it.Status == queueStatusQueued && next.Status == queueStatusQueued &&
+	keepsQueuedLane := !cancelling && !it.RetryHeld && it.Status == queueStatusQueued && next.Status == queueStatusQueued &&
 		it.Executor != nil && next.Executor != nil && it.lane() == next.lane()
 	if keepsQueuedLane && isHighQueuePriority(it.Priority) && !isHighQueuePriority(next.Priority) &&
 		len(c.laneOrderLocked(next.lane())) > queueLaneNormalLimit {
