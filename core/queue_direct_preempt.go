@@ -43,7 +43,7 @@ func (it *queueItem) clearDirectPreempt() {
 
 // Bind every eligible request to the observed turn and charge the attempt
 // in the WAL before sending it. All requests for this turn share a budget.
-func (c *queueCenter) claimDirectPreemptLocked(instance, lane string, row queueSession, now time.Time) (queueSessionStop, bool) {
+func (c *queueCenter) claimDirectPreemptLocked(instance, lane string, row queueSession, now time.Time, busyCronPrefix map[string]bool) (queueSessionStop, bool) {
 	if c.disableTakeover || c.stopSession == nil || row.Halted || row.State != "busy" || row.ItemID != "" ||
 		!isPreemptibleDirectTurnSource(row.TurnSource) || row.TurnStartedAt == nil || row.TurnStartedAt.IsZero() {
 		return queueSessionStop{}, false
@@ -53,17 +53,29 @@ func (c *queueCenter) claimDirectPreemptLocked(instance, lane string, row queueS
 	if !stop.inFlight && !stop.startedAt.Equal(started) {
 		stop = queueDirectPreempt{startedAt: started}
 	}
+	tick := c.tick
+	if tick <= 0 {
+		tick = queuePollInterval
+	}
 	var matching []*queueItem
 	for _, it := range c.laneOrderLocked(lane) {
 		if !it.Preempt || !c.queueItemDispatchableLocked(it) ||
 			(it.PreemptTurnStartedAt != nil && !it.PreemptTurnStartedAt.Equal(started)) {
 			continue
 		}
+		if prefix := cronQueuePrefix(it.IdempotencyKey); prefix != "" && busyCronPrefix[prefix] {
+			continue
+		}
+		if it.hasFallback() {
+			if halted, err := c.isItemGroupHalted(it); err != nil || halted {
+				continue
+			}
+		}
 		matching = append(matching, it)
 		if it.PreemptAttempts > stop.attempts {
 			stop.attempts = it.PreemptAttempts
 			if it.PreemptAttemptedAt != nil {
-				stop.retryAt = it.PreemptAttemptedAt.Add(c.tick)
+				stop.retryAt = it.PreemptAttemptedAt.Add(tick)
 			}
 		}
 	}
@@ -71,7 +83,8 @@ func (c *queueCenter) claimDirectPreemptLocked(instance, lane string, row queueS
 		return queueSessionStop{}, false
 	}
 	send := !stop.inFlight && !stop.accepted && stop.attempts < queueDirectPreemptMaxAttempts && !now.Before(stop.retryAt)
-	active := send || stop.inFlight || stop.accepted || stop.attempts < queueDirectPreemptMaxAttempts
+	active := send || stop.inFlight || (stop.accepted && now.Before(stop.retryAt)) ||
+		(!stop.accepted && stop.attempts < queueDirectPreemptMaxAttempts)
 	var changes []*queueItem
 	for _, it := range matching {
 		if !send && it.PreemptTurnStartedAt != nil {
@@ -111,10 +124,14 @@ func (c *queueCenter) requestDirectPreempt(ctx context.Context, stop queueSessio
 	defer cancel()
 	err := c.stopSession(stopCtx, stop.instance, stop.request)
 	c.mu.Lock()
+	tick := c.tick
+	if tick <= 0 {
+		tick = queuePollInterval
+	}
 	state := c.directPreempts[stop.lane]
 	state.inFlight = false
 	state.accepted = err == nil
-	state.retryAt = c.now().Add(c.tick)
+	state.retryAt = c.now().Add(tick)
 	c.directPreempts[stop.lane] = state
 	c.mu.Unlock()
 
