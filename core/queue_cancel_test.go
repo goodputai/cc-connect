@@ -780,3 +780,65 @@ func assertCancelReleasesSuccessor(t *testing.T, env *qcEnv, id, follow string) 
 		t.Fatalf("successor did not complete: %+v", env.c.lookup(follow))
 	}
 }
+
+func TestQueueCancelRebaseGuards(t *testing.T) {
+	t.Run("cancelled item rejects DAG field mutation on repeat cancel", func(t *testing.T) {
+		e := newQCEnv(t, t.TempDir())
+		id := e.mustEnqueue("cancel-dag-immutable")
+		if _, code, err := e.c.cancel(id, "no longer needed"); code != http.StatusOK || err != nil {
+			t.Fatalf("initial cancel = HTTP %d %v", code, err)
+		}
+		stage := queueStageImpl
+		if _, code, _ := e.c.patch(id, queuePatchRequest{
+			State:  queueStatusCancelled,
+			Reason: "retry with stage",
+			Stage:  &stage,
+		}); code != http.StatusConflict {
+			t.Fatalf("repeat cancel with DAG field = HTTP %d, want 409", code)
+		}
+	})
+
+	t.Run("cancel stop pending blocks new_session enqueue until released", func(t *testing.T) {
+		e := newQCEnv(t, t.TempDir())
+		ctx := context.Background()
+		id := e.mustEnqueue("running-before-cancel")
+		e.c.step(ctx)
+		// Even if cached view looks idle, CancelStopPending keeps the lane busy.
+		e.rows[qcProject+"\x00"+qcKey] = queueSession{Project: qcProject, SessionKey: qcKey, State: "idle"}
+		cancelForObservationTest(t, e, id)
+
+		_, code, err := e.c.enqueue(queueEnqueueRequest{
+			IdempotencyKey: "new-session-during-cancel",
+			Title:          "blocked new session",
+			Line:           "L1",
+			Owner:          "o1",
+			RegisteredBy:   "b1",
+			Prompt:         "run fresh",
+			NewSession:     true,
+			Executor:       &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
+		})
+		if code != http.StatusConflict || err == nil {
+			t.Fatalf("new_session enqueue during CancelStopPending = HTTP %d %v, want 409", code, err)
+		}
+
+		// Once the cancelled turn finishes reporting, CancelStopPending clears and new_session is admitted.
+		active := e.c.lookup(id)
+		if _, err := e.c.report(id, "finished", queueTurnReport{
+			Status: queueReportFailed, Reason: "stopped", Attempt: active.Attempt, TurnID: active.TurnID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, code, err := e.c.enqueue(queueEnqueueRequest{
+			IdempotencyKey: "new-session-after-cancel",
+			Title:          "admitted new session",
+			Line:           "L1",
+			Owner:          "o1",
+			RegisteredBy:   "b1",
+			Prompt:         "run fresh",
+			NewSession:     true,
+			Executor:       &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
+		}); code != http.StatusCreated || err != nil {
+			t.Fatalf("new_session enqueue after cancel release = HTTP %d %v, want 201", code, err)
+		}
+	})
+}
