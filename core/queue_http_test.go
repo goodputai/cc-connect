@@ -85,6 +85,31 @@ func TestQueueFleetDropsStaleSessions(t *testing.T) {
 	}
 }
 
+func TestQueueFleetDepthLeavesSchedulerSnapshotUnchanged(t *testing.T) {
+	env := newQCEnv(t, t.TempDir())
+	env.mustEnqueue("waiting")
+	fleet := queueFleet{
+		peers: []*queueRemote{{name: qcLocal}},
+		nodes: map[string]queueFleetNode{
+			qcLocal: {Instance: qcLocal, Reachable: true, Sessions: []queueSession{
+				{Project: qcProject, SessionKey: qcKey, State: "busy", TurnSource: "timer"},
+			}},
+		},
+	}
+	httpView := fleet.snapshot()
+	env.c.applyDepth(httpView)
+	if httpView[0].Sessions[0].QueueDepth != 1 || fleet.snapshot()[0].Sessions[0].QueueDepth != 0 {
+		t.Fatal("serving queue depth changed the cached executor view")
+	}
+	// Direct negative control for applyDepth's own slices.Clone: sharing the backing slice must not mutate orig.
+	orig := []queueSession{{Project: qcProject, SessionKey: qcKey, State: "busy", TurnSource: "timer"}}
+	nodes := []queueFleetNode{{Instance: qcLocal, Reachable: true, Sessions: orig}}
+	env.c.applyDepth(nodes)
+	if nodes[0].Sessions[0].QueueDepth != 1 || orig[0].QueueDepth != 0 {
+		t.Fatalf("applyDepth mutated caller backing slice: node=%d orig=%d", nodes[0].Sessions[0].QueueDepth, orig[0].QueueDepth)
+	}
+}
+
 func TestQueueSessionSnapshotColdAndBusy(t *testing.T) {
 	manager := NewSessionManager("")
 	key := "test:chat:user"
