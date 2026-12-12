@@ -136,12 +136,15 @@ func isStandaloneQuotaError(text string) bool {
 		"rpc error:",
 		"failed:",
 		"request failed",
-		"{",
 		"[error",
 	} {
 		if strings.HasPrefix(lower, prefix) {
 			return true
 		}
+	}
+	if strings.HasPrefix(lower, "{") &&
+		(strings.Contains(lower, `"error"`) || strings.Contains(lower, `"code":429`) || strings.Contains(lower, `"code": 429`)) {
+		return true
 	}
 	return false
 }
@@ -164,7 +167,8 @@ func cronFallbackReason(reason, detail string) (string, bool) {
 	switch {
 	case rLower == queueReasonBotNotInChat || isBotNotInChatText(r) || isBotNotInChatText(detail):
 		return queueReasonBotNotInChat, true
-	case rLower == queueReasonQuotaExceeded || isQuotaOrRateLimitText(r) || isQuotaOrRateLimitText(detail):
+	case rLower == queueReasonQuotaExceeded || strings.HasPrefix(rLower, queueReasonQuotaExceeded+":") ||
+		isQuotaOrRateLimitText(r) || isQuotaOrRateLimitText(detail):
 		return queueReasonQuotaExceeded, true
 	case isEmptyResponseText(r) || isEmptyResponseText(detail):
 		return queueReasonEmptyResponse, true
@@ -318,6 +322,10 @@ func (c *queueCenter) isItemGroupHalted(it *queueItem) (bool, error) {
 	return false, nil
 }
 
+func (v queueView) uninitialized() bool {
+	return v.Known && !v.Reachable && v.FetchedAt == nil && v.UnreachableSince == nil
+}
+
 // checkFallbackCandidate evaluates whether a single executor target is healthy
 // and ready to run. It returns http.StatusLocked when the target group is halted
 // so callers never bypass stop-group-work via fallback.
@@ -332,6 +340,9 @@ func (c *queueCenter) checkFallbackCandidate(it *queueItem, views map[string]que
 	view, known := views[src.Instance]
 	if !known || !view.Known {
 		return http.StatusNotFound, queueReasonExecutorUnavail, errors.New("instance not found")
+	}
+	if view.uninitialized() {
+		return http.StatusServiceUnavailable, "fleet_warming", errors.New("executor status unavailable")
 	}
 	if !view.Reachable {
 		return http.StatusServiceUnavailable, queueReasonExecutorUnavail, errors.New("executor unreachable")
@@ -364,7 +375,7 @@ func (c *queueCenter) selectEnqueueFallbackTarget(it *queueItem, views map[strin
 	for idx := range candidates {
 		cand := candidates[idx]
 		code, reason, err := c.checkFallbackCandidate(it, views, &cand, true)
-		if code == http.StatusLocked || reason == "halt_check_failed" {
+		if code == http.StatusLocked || reason == "halt_check_failed" || reason == "fleet_warming" {
 			return -1, nil, false, code, err
 		}
 		if err == nil {
@@ -461,7 +472,7 @@ func (c *queueCenter) failOrFallbackLocked(it *queueItem, views map[string]queue
 			err := c.finishLocked(next, haltReason)
 			return true, err
 		}
-		if checkErr != nil {
+		if checkErr != nil && skipReason != "fleet_warming" {
 			skipped = append(skipped, queueFallbackEvent{
 				At:     now,
 				From:   cand,

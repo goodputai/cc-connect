@@ -706,12 +706,17 @@ func TestCronFallbackQuotaHeuristicsNoFalsePositives(t *testing.T) {
 			"今日巡检正常：0 次 HTTP 429，无 quota exceeded 告警。",
 			"巡检完成：昨日出现 1 次 HTTP 429 / quota exceeded，当前已恢复。",
 			"Daily scan complete: 0 HTTP 429 errors and no quota exceeded events today.",
+			`{"status":"ok","rate_limit_exceeded":0}`,
+			`{"http_429":0,"note":"no quota exceeded"}`,
 		}
 		for _, reply := range normalReplies {
 			st, reason := queueFinishStatus(queueReportDone, "", reply)
 			if st != queueReportDone {
 				t.Errorf("normal reply %q wrongly flipped to %s (%s)", reply, st, reason)
 			}
+		}
+		if canonical, ok := cronFallbackReason("quota_exceeded: agent_error", ""); !ok || canonical != queueReasonQuotaExceeded {
+			t.Fatalf("cronFallbackReason(quota_exceeded: agent_error) = (%q, %v), want (%q, true)", canonical, ok, queueReasonQuotaExceeded)
 		}
 	})
 
@@ -850,7 +855,7 @@ func TestCronFallbackPersistenceAcrossCenterRestart(t *testing.T) {
 	c1.views = func() map[string]queueView {
 		now := clock
 		return map[string]queueView{
-			"ser7": {Known: true, Reachable: false},
+			"ser7": {Known: true, Reachable: false, UnreachableSince: &now},
 			"n239": {Known: true, Reachable: true, FetchedAt: &now, Sessions: []queueSession{
 				{Instance: "n239", Project: "vps-haiku", SessionKey: "feishu:oc_bugscan:ou_main", State: "idle"},
 			}},
@@ -914,6 +919,16 @@ func TestCronFallbackDispatchStatusCodes(t *testing.T) {
 			} else {
 				if it.Instance != "ser7" || it.FallbackIndex != 0 {
 					t.Fatalf("expected NO failover, got inst=%s idx=%d", it.Instance, it.FallbackIndex)
+				}
+				if it.Status != queueStatusQueued || it.DispatchedAt != nil {
+					t.Fatalf("expected clean requeue without aging to dispatch_failed: status=%s dispatchedAt=%v", it.Status, it.DispatchedAt)
+				}
+				// Advance past queueDispatchTimeout and verify repeated ticks still never bypass fail-closed guard.
+				e.advance(queueDispatchTimeout + time.Minute)
+				e.c.step(context.Background())
+				it = e.c.lookup(res.ID)
+				if it.Instance != "ser7" || it.FallbackIndex != 0 || it.Status != queueStatusQueued {
+					t.Fatalf("after dispatchTimeout must still stay on ser7 without failover: inst=%s idx=%d status=%s", it.Instance, it.FallbackIndex, it.Status)
 				}
 			}
 		})
@@ -1003,5 +1018,146 @@ func TestCronFallbackUTF8TruncationAndSchedulerUpdateJob(t *testing.T) {
 	}
 	if cleared := store.Get("j1"); len(cleared.FallbackExecutors) != 0 {
 		t.Fatalf("expected empty fallback_executors after clear, got %+v", cleared.FallbackExecutors)
+	}
+}
+
+func TestCronFallbackColdStartFleetWarmingNoFalseFailover(t *testing.T) {
+	t.Run("uninitialized_fleet_blocks_false_enqueue_and_step_failover", func(t *testing.T) {
+		e := newFBEnv(t)
+		res, code, err := e.c.enqueue(cronFallbackReq("cron:daily-bug-scan:20261212T0020"))
+		if err != nil || code != http.StatusCreated {
+			t.Fatalf("enqueue: HTTP %d err=%v", code, err)
+		}
+
+		// Simulate cold-start views: Known=true, Reachable=false, FetchedAt=nil, UnreachableSince=nil.
+		coldViews := func() map[string]queueView {
+			return map[string]queueView{
+				"ser7": {Known: true, Reachable: false, Sessions: []queueSession{}},
+				"n239": {Known: true, Reachable: false, Sessions: []queueSession{}},
+			}
+		}
+		origViews := e.c.views
+		e.c.views = coldViews
+
+		if _, code2, err2 := e.c.enqueue(cronFallbackReq("cron:daily-bug-scan:20261212T0021")); code2 != http.StatusServiceUnavailable || err2 == nil {
+			t.Fatalf("cold-start enqueue = HTTP %d err=%v, want 503", code2, err2)
+		}
+		e.c.step(context.Background())
+		it := e.c.lookup(res.ID)
+		if it.Status != queueStatusQueued || it.Instance != "ser7" || it.FallbackIndex != 0 {
+			t.Fatalf("cold-start step must not false-failover or kill: status=%s inst=%s idx=%d", it.Status, it.Instance, it.FallbackIndex)
+		}
+		if len(e.alerts) != 0 {
+			t.Fatalf("cold-start must emit zero alerts, got %+v", e.alerts)
+		}
+
+		e.c.views = origViews
+		e.c.step(context.Background())
+		if got := e.sentInstances(); len(got) != 1 || got[0] != "ser7" {
+			t.Fatalf("expected normal dispatch on ser7 after warmup, got %v", got)
+		}
+	})
+
+	t.Run("primary_real_failure_switches_to_warming_backup_and_waits_for_poll", func(t *testing.T) {
+		e := newFBEnv(t)
+		res, code, err := e.c.enqueue(cronFallbackReq("cron:daily-bug-scan:20261212T0020"))
+		if err != nil || code != http.StatusCreated {
+			t.Fatalf("enqueue: HTTP %d err=%v", code, err)
+		}
+		e.c.step(context.Background())
+
+		origViews := e.c.views
+		e.c.views = func() map[string]queueView {
+			v := origViews()
+			v["n239"] = queueView{Known: true, Reachable: false, Sessions: []queueSession{}}
+			return v
+		}
+		e.finish(res.ID, queueReportFailed, "agent_error", "Individual quota reached")
+		it := e.c.lookup(res.ID)
+		if it.Status != queueStatusQueued || it.Instance != "n239" || it.FallbackIndex != 1 {
+			t.Fatalf("expected switch to warming n239 in queued state, got status=%s inst=%s idx=%d", it.Status, it.Instance, it.FallbackIndex)
+		}
+		e.c.step(context.Background())
+		if it := e.c.lookup(res.ID); it.Status != queueStatusQueued || it.Instance != "n239" {
+			t.Fatalf("expected n239 to wait while warming, got status=%s inst=%s", it.Status, it.Instance)
+		}
+		e.c.views = origViews
+		e.c.step(context.Background())
+		if got := e.sentInstances(); len(got) != 2 || got[1] != "n239" {
+			t.Fatalf("expected dispatch to n239 after warmup, got %v", got)
+		}
+	})
+}
+
+func TestCronFallbackManagementAPIAtomicPatchAndDuplicateResponse(t *testing.T) {
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sched := NewCronScheduler(store)
+	job := &CronJob{
+		ID: "mgmt1", Project: "ser7-claude-ourzhishi", SessionKey: "feishu:oc_bugscan:ou_main",
+		CronExpr: "20 8 * * *", Prompt: "scan", Enabled: false, QueueDispatch: false,
+	}
+	if err := store.Add(job); err != nil {
+		t.Fatal(err)
+	}
+	mgmt := &ManagementServer{cronScheduler: sched}
+
+	patch := func(body map[string]any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPatch, "/api/v1/cron/mgmt1", bytes.NewReader(raw))
+		rec := httptest.NewRecorder()
+		mgmt.handleCronByID(rec, req)
+		return rec
+	}
+
+	rec := patch(map[string]any{
+		"queue_dispatch":     true,
+		"primary_executor":   "ser7/ser7-claude-ourzhishi/feishu:oc_bugscan:ou_main",
+		"fallback_executors": "n239/vps-haiku/feishu:oc_bugscan:ou_main",
+		"fallback_key":       "daily-bug-scan",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("atomic enable+fallback PATCH = HTTP %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	got := store.Get("mgmt1")
+	if !got.QueueDispatch || got.PrimaryExecutor == nil || len(got.FallbackExecutors) != 1 || got.FallbackKey != "daily-bug-scan" {
+		t.Fatalf("unexpected job after atomic PATCH: %+v", got)
+	}
+
+	if rec := patch(map[string]any{"queue_dispatch": false}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("disable queue_dispatch with fallback set = HTTP %d, want 400", rec.Code)
+	}
+
+	rec = patch(map[string]any{
+		"queue_dispatch":     false,
+		"primary_executor":   "",
+		"fallback_executors": "",
+		"fallback_key":       "",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("atomic clear+disable PATCH = HTTP %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	got = store.Get("mgmt1")
+	if got.QueueDispatch || got.PrimaryExecutor != nil || len(got.FallbackExecutors) != 0 || got.FallbackKey != "" {
+		t.Fatalf("expected cleared fallback fields after atomic PATCH: %+v", got)
+	}
+
+	// Verify enqueueResponseLocked does not leak LastError on RestartPending active items.
+	e := newFBEnv(t)
+	res, code, err := e.c.enqueue(cronFallbackReq("cron:daily-bug-scan:20261212T0020"))
+	if err != nil || code != http.StatusCreated {
+		t.Fatalf("enqueue: HTTP %d err=%v", code, err)
+	}
+	e.c.mu.Lock()
+	it := e.c.items[res.ID].clone()
+	it.RestartPending = true
+	it.LastError = "lost-finish: executor restarted"
+	e.c.items[res.ID] = it
+	dup := e.c.enqueueResponseLocked(it, e.c.views())
+	e.c.mu.Unlock()
+	if dup.Error != "" {
+		t.Fatalf("active RestartPending item must not expose Error in enqueue response, got %q", dup.Error)
 	}
 }

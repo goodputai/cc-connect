@@ -432,8 +432,10 @@ func (c *queueCenter) enqueueResponseLocked(it *queueItem, views map[string]queu
 		ID:            it.ID,
 		Status:        it.Status,
 		Position:      c.positionLocked(it),
-		Error:         it.LastError,
 		FallbackAlert: it.FallbackAlert,
+	}
+	if it.Executor == nil || it.Result == queueResultBlocked {
+		res.Error = it.LastError
 	}
 	if it.Status == queueStatusQueued && it.Executor != nil && c.targetStalledLocked(it.Executor, views) {
 		res.Stalled, res.Code = true, queueCodeStalled
@@ -1206,6 +1208,9 @@ func (c *queueCenter) step(ctx context.Context) {
 		}
 		view := views[it.Instance]
 		if !view.Reachable {
+			if view.uninitialized() {
+				continue
+			}
 			for _, head := range c.laneOrderLocked(lane) {
 				if !c.queueItemDispatchableLocked(head) || !head.hasFallback() {
 					continue
@@ -1375,8 +1380,10 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 		}
 	}
 	report, status, err := c.startTurn(ctx, snapshot.Instance, req)
+	isStopMarker503 := err != nil && status == http.StatusServiceUnavailable &&
+		strings.Contains(strings.ToLower(err.Error()), "stop marker")
 	var views map[string]queueView
-	if err != nil && snapshot.hasFallback() && c.views != nil &&
+	if err != nil && !isStopMarker503 && snapshot.hasFallback() && c.views != nil &&
 		(status == http.StatusNotFound || status == http.StatusBadRequest || status == http.StatusServiceUnavailable) {
 		views = c.views()
 	}
@@ -1427,7 +1434,7 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 		if err := c.markStartedLocked(it, report.TurnID, report.StartedAt); err != nil {
 			slog.Error("queue start not persisted", "item_id", it.ID, "error", err)
 		}
-	case status == http.StatusConflict || status == http.StatusLocked:
+	case status == http.StatusConflict || status == http.StatusLocked || isStopMarker503:
 		next, now := it.clone(), c.now()
 		next.Status, next.DispatchedAt = queueStatusQueued, nil
 		next.CoalescedCompletions = nil
@@ -1446,7 +1453,7 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 			}
 		}
 		c.persistFailureLocked(it, fmt.Sprintf("rejected by executor: %v", err))
-	case status == http.StatusServiceUnavailable && it.hasFallback() && !strings.Contains(strings.ToLower(err.Error()), "stop marker"):
+	case status == http.StatusServiceUnavailable && it.hasFallback():
 		handled, fbErr := c.failOrFallbackLocked(it, views, queueReasonExecutorUnavail, err.Error(), "", "")
 		if fbErr != nil {
 			slog.Error("queue fallback after 503 not persisted", "item_id", it.ID, "error", fbErr)

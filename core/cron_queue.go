@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
@@ -176,14 +177,25 @@ func (c *queueCenter) reuseCronLocked(it *queueItem, lane []*queueItem, prefix s
 			return current, nil
 		}
 	}
-	candidates := lane
-	if it.hasFallback() {
-		candidates = make([]*queueItem, 0, len(c.items))
-		for _, item := range c.items {
-			if cronQueuePrefix(item.IdempotencyKey) == prefix {
-				candidates = append(candidates, item)
-			}
+	candidates := make([]*queueItem, 0, len(lane))
+	seen := make(map[string]bool, len(lane))
+	for _, item := range lane {
+		candidates = append(candidates, item)
+		seen[item.ID] = true
+	}
+	for _, item := range c.items {
+		if seen[item.ID] || cronQueuePrefix(item.IdempotencyKey) != prefix {
+			continue
 		}
+		if it.hasFallback() || item.hasFallback() {
+			candidates = append(candidates, item)
+			seen[item.ID] = true
+		}
+	}
+	if len(candidates) > 1 {
+		sort.Slice(candidates, func(i, j int) bool {
+			return candidates[i].Seq < candidates[j].Seq
+		})
 	}
 	for _, pending := range candidates {
 		if pending.Kind != queueKindOrder || pending.StartedAt != nil || pending.ExecutionStartedAt != nil ||
