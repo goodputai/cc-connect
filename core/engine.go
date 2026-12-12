@@ -11213,17 +11213,33 @@ func (e *Engine) stopManualInteractiveSession(sessionKey, interactiveKey string)
 	e.interactiveMu.Lock()
 	var sideKey string
 	var side *interactiveState
+	fallbackPrefix := ""
+	if sessionKey != "" && interactiveKey != sessionKey {
+		fallbackPrefix = ":" + sessionKey + "#queue:"
+	}
+	var fallbackKey string
+	var fallbackSide *interactiveState
 	for key, state := range e.interactiveStates {
-		if !strings.HasPrefix(key, interactiveKey+"#queue:") {
+		exact := strings.HasPrefix(key, interactiveKey+"#queue:")
+		if !exact && (fallbackPrefix == "" || !strings.Contains(key, fallbackPrefix)) {
 			continue
 		}
 		state.mu.Lock()
 		active := !state.stopped && state.queueTurn != nil
 		state.mu.Unlock()
-		if active {
+		if !active {
+			continue
+		}
+		if exact {
 			sideKey, side = key, state
 			break
 		}
+		if fallbackSide == nil {
+			fallbackKey, fallbackSide = key, state
+		}
+	}
+	if side == nil && fallbackSide != nil {
+		sideKey, side = fallbackKey, fallbackSide
 	}
 	e.interactiveMu.Unlock()
 	closed := func() {}

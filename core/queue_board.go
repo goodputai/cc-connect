@@ -343,13 +343,14 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		return bad("cannot change executor while cancelling")
 	}
 	reconciledStale := ""
-	if it.hasDispatchedTurn() &&
-		((req.State != "" && req.State != queueStatusCancelled) || req.Prompt != nil || req.Priority != nil || req.Executor != nil || req.WaitsOn != nil) {
+	if it.hasDispatchedTurn() {
 		canReconcile := req.State == queueStatusDone || req.State == queueStatusCancelled || req.State == queueStatusQueued
 		if canReconcile && views != nil {
 			reconciledStale = c.staleDispatchedTurnReasonLocked(it, views[it.Instance], now)
 		}
-		if reconciledStale == "" {
+		hasNonCancelConflict := (req.State != "" && req.State != queueStatusCancelled) ||
+			req.Prompt != nil || req.Priority != nil || req.Executor != nil || req.WaitsOn != nil
+		if hasNonCancelConflict && reconciledStale == "" {
 			return conflict("turn is running; use /stop")
 		}
 	}
@@ -379,6 +380,8 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 				next.LastError = reconciledStale
 			}
 			changed = append(changed, "state")
+		} else if req.State == queueStatusCancelled {
+			next.TurnID, next.Attempt = "", ""
 		}
 	} else if req.State == queueStatusQueued && next.Status == queueStatusRunning && next.Executor == nil {
 		// Allow atomic PATCH {"state":"待办","executor":{...}} on manual 进行中 / legacy WAL zombie cards.
