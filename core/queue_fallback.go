@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -16,7 +17,7 @@ const (
 	queueReasonEmptyResponse     = "empty_response"
 	queueReasonExecutorUnavail   = "executor_unreachable"
 	queueReasonFallbackExhausted = "fallback_exhausted"
-	queueStandaloneQuotaMaxLen   = 400
+	queueStandaloneQuotaMaxLen   = 280
 )
 
 type queueFallbackEvent struct {
@@ -33,14 +34,16 @@ type queueNoticeRequest struct {
 	Text       string `json:"text"`
 }
 
-func isFeishuBotNotInChatError(err error) bool {
+// isBotNotInChatError detects platform errors indicating the bot is no longer
+// a member of the target chat (e.g. Feishu OpenAPI code=230002).
+func isBotNotInChatError(err error) bool {
 	if err == nil {
 		return false
 	}
-	return isFeishuBotNotInChatText(err.Error())
+	return isBotNotInChatText(err.Error())
 }
 
-func isFeishuBotNotInChatText(text string) bool {
+func isBotNotInChatText(text string) bool {
 	lower := strings.ToLower(strings.TrimSpace(text))
 	if lower == "" {
 		return false
@@ -86,12 +89,61 @@ func isQuotaOrRateLimitText(text string) bool {
 	return false
 }
 
+func hasCJK(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+// isStandaloneQuotaError detects raw provider/CLI quota or 429 error envelopes
+// emitted as the entire final reply text. Callers must pass the full untruncated
+// response on the executor side; never call this on truncated tails.
 func isStandaloneQuotaError(text string) bool {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" || len(trimmed) > queueStandaloneQuotaMaxLen {
 		return false
 	}
-	return isQuotaOrRateLimitText(trimmed)
+	if strings.Count(trimmed, "\n") > 2 || hasCJK(trimmed) {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if !isQuotaOrRateLimitText(lower) {
+		return false
+	}
+	for _, exact := range []string{
+		"individual quota reached",
+		"quota exceeded",
+		"insufficient_quota",
+		"resource_exhausted",
+		"rate limit exceeded",
+		"rate_limit_exceeded",
+		"too many requests",
+	} {
+		if lower == exact || strings.HasPrefix(lower, exact+":") || strings.HasPrefix(lower, exact+" ") || strings.HasPrefix(lower, exact+".") {
+			return true
+		}
+	}
+	for _, prefix := range []string{
+		"error:",
+		"error ",
+		"api error",
+		"http 429",
+		"429 ",
+		"status 429",
+		"rpc error:",
+		"failed:",
+		"request failed",
+		"{",
+		"[error",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func isEmptyResponseText(text string) bool {
@@ -110,7 +162,7 @@ func cronFallbackReason(reason, detail string) (string, bool) {
 	r := strings.TrimSpace(reason)
 	rLower := strings.ToLower(r)
 	switch {
-	case rLower == queueReasonBotNotInChat || isFeishuBotNotInChatText(r) || isFeishuBotNotInChatText(detail):
+	case rLower == queueReasonBotNotInChat || isBotNotInChatText(r) || isBotNotInChatText(detail):
 		return queueReasonBotNotInChat, true
 	case rLower == queueReasonQuotaExceeded || isQuotaOrRateLimitText(r) || isQuotaOrRateLimitText(detail):
 		return queueReasonQuotaExceeded, true
@@ -212,12 +264,58 @@ func formatFallbackExhaustedAlert(it *queueItem, history []queueFallbackEvent) s
 		it.fallbackLabel(), it.ID, strings.Join(parts, " -> "))
 }
 
-func truncateQueueTail(s string, maxBytes int) string {
+func formatFallbackSwitchHistoryAlert(it *queueItem, skipped []queueFallbackEvent, to queueSource) string {
+	if len(skipped) <= 1 {
+		if len(skipped) == 1 {
+			return formatFallbackSwitchAlert(it, skipped[0].From, to, skipped[0].Reason, skipped[0].Detail)
+		}
+		return fmt.Sprintf("【定时任务降级】%s (%s) 已自动切换至备用实例 %s 执行。", it.fallbackLabel(), it.ID, queueTargetLabel(to))
+	}
+	parts := make([]string, 0, len(skipped))
+	for _, ev := range skipped {
+		entry := fmt.Sprintf("%s(%s)", queueTargetLabel(ev.From), ev.Reason)
+		if d := strings.TrimSpace(ev.Detail); d != "" && !strings.EqualFold(d, ev.Reason) {
+			entry = fmt.Sprintf("%s(%s: %s)", queueTargetLabel(ev.From), ev.Reason, truncateQueueTail(d, 80))
+		}
+		parts = append(parts, entry)
+	}
+	return fmt.Sprintf("【定时任务降级】%s (%s) 前序实例均不可用（%s），已自动切换至备用实例 %s 执行。",
+		it.fallbackLabel(), it.ID, strings.Join(parts, " -> "), queueTargetLabel(to))
+}
+
+func truncateQueueTail(s string, maxRunes int) string {
 	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
-	if maxBytes <= 0 || len(s) <= maxBytes {
+	if maxRunes <= 0 {
 		return s
 	}
-	return s[:maxBytes] + "..."
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "..."
+}
+
+func (c *queueCenter) isItemGroupHalted(it *queueItem) (bool, error) {
+	if it == nil {
+		return false, nil
+	}
+	seen := make(map[string]bool, 2)
+	check := func(sessionKey string) (bool, error) {
+		if sessionKey == "" || seen[sessionKey] {
+			return false, nil
+		}
+		seen[sessionKey] = true
+		return c.halt(sessionKey)
+	}
+	if halted, err := check(it.SessionKey); err != nil || halted {
+		return halted, err
+	}
+	if it.PrimaryExecutor != nil {
+		if halted, err := check(it.PrimaryExecutor.SessionKey); err != nil || halted {
+			return halted, err
+		}
+	}
+	return false, nil
 }
 
 // checkFallbackCandidate evaluates whether a single executor target is healthy
@@ -266,8 +364,8 @@ func (c *queueCenter) selectEnqueueFallbackTarget(it *queueItem, views map[strin
 	for idx := range candidates {
 		cand := candidates[idx]
 		code, reason, err := c.checkFallbackCandidate(it, views, &cand, true)
-		if code == http.StatusLocked {
-			return -1, nil, false, http.StatusLocked, err
+		if code == http.StatusLocked || reason == "halt_check_failed" {
+			return -1, nil, false, code, err
 		}
 		if err == nil {
 			if idx > 0 {
@@ -323,13 +421,35 @@ func (c *queueCenter) failOrFallbackLocked(it *queueItem, views map[string]queue
 		Detail: truncateQueueTail(firstNonEmpty(detail, triggerReason), 240),
 	})
 
+	// Never bypass group halt (or fail-open on halt-check error) via fallback.
+	if halted, haltErr := c.isItemGroupHalted(next); haltErr != nil || halted {
+		next.FallbackHistory = append(next.FallbackHistory, skipped...)
+		abortReason := "fallback aborted: group is stopped"
+		if haltErr != nil {
+			abortReason = "fallback aborted: cannot check group stop marker"
+		}
+		next = c.failedItem(next, abortReason)
+		next.FallbackAlert = abortReason
+		if tail != "" {
+			next.Tail = finalReplyTail(tail)
+		}
+		if replyMsgID != "" {
+			next.ReplyMessageID = replyMsgID
+		}
+		err := c.finishLocked(next, abortReason)
+		return true, err
+	}
+
 	for idx := it.FallbackIndex + 1; idx <= len(it.FallbackExecutors); idx++ {
 		cand := it.FallbackExecutors[idx-1]
 		code, skipReason, checkErr := c.checkFallbackCandidate(next, views, &cand, false)
-		if code == http.StatusLocked {
-			// Respect group stop marker: never bypass halt via fallback.
+		if code == http.StatusLocked || skipReason == "halt_check_failed" {
+			// Respect group stop marker fail-closed: never bypass halt via fallback.
 			next.FallbackHistory = append(next.FallbackHistory, skipped...)
 			haltReason := "fallback aborted: group is stopped"
+			if skipReason == "halt_check_failed" {
+				haltReason = "fallback aborted: cannot check group stop marker"
+			}
 			next = c.failedItem(next, haltReason)
 			next.FallbackAlert = haltReason
 			if tail != "" {
@@ -361,7 +481,7 @@ func (c *queueCenter) failOrFallbackLocked(it *queueItem, views map[string]queue
 		next.FinishedAt = nil
 		next.LastError = ""
 		next.Reason = ""
-		alert := formatFallbackSwitchAlert(next, from, to, canonical, detail)
+		alert := formatFallbackSwitchHistoryAlert(next, skipped, to)
 		next.FallbackAlert = alert
 		next.note(now, queueStatusQueued, fmt.Sprintf("fallback %s -> %s (%s)", queueTargetLabel(from), queueTargetLabel(to), canonical))
 		if err := c.commitLocked("fallback switched", next); err != nil {

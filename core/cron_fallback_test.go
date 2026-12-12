@@ -1,16 +1,20 @@
 package core
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 type fbNode struct {
@@ -277,7 +281,9 @@ func TestCronFallbackPrimaryTriggersAutoFailover(t *testing.T) {
 		{
 			name: "standalone_quota_done_text",
 			fail: func(e *fbEnv, id string) {
-				e.finish(id, queueReportDone, "", "Individual quota reached")
+				// Executor runs queueFinishStatus on the full untruncated reply before reporting.
+				st, reason := queueFinishStatus(queueReportDone, "", "Individual quota reached")
+				e.finish(id, st, reason, "Individual quota reached")
 			},
 			wantReason: queueReasonQuotaExceeded,
 		},
@@ -644,4 +650,358 @@ func TestCronFallbackNegativeGuardsAndBackwardCompat(t *testing.T) {
 		}
 		_ = fmt.Sprint(got.ID)
 	})
+
+	t.Run("fallback_key_only_refuses_local_run_when_center_unreachable", func(t *testing.T) {
+		engine, _, _ := qxEnv(t)
+		engine.cronQueue.Store(&cronQueueDispatch{
+			instance: "n239",
+			enqueue: func(context.Context, queueEnqueueRequest) (queueEnqueueResponse, int, error) {
+				return queueEnqueueResponse{}, 0, errors.New("dial tcp: connection refused")
+			},
+		})
+		job := &CronJob{
+			ID: "keyonly", Project: "vps-haiku", SessionKey: "test:chat:commander",
+			Prompt: "scan", QueueDispatch: true, FallbackKey: "daily-bug-scan",
+		}
+		handled, err := engine.tryQueueCron(job, time.Now())
+		if !handled || err == nil {
+			t.Fatalf("fallback_key-only job must not fall back to uncoordinated local run: handled=%v err=%v", handled, err)
+		}
+	})
+}
+
+func TestCronFallbackQuotaHeuristicsNoFalsePositives(t *testing.T) {
+	t.Run("long_report_ending_with_429_stays_done_across_executor_and_center", func(t *testing.T) {
+		e := newFBEnv(t)
+		res, code, err := e.c.enqueue(cronFallbackReq("cron:daily-bug-scan:20261212T0020"))
+		if err != nil || code != http.StatusCreated {
+			t.Fatalf("enqueue: HTTP %d err=%v", code, err)
+		}
+		e.c.step(context.Background())
+
+		longReply := strings.Repeat("Normal daily scan finding summary line.\n", 150) +
+			"Appendix: yesterday observed 0 occurrences of API Error: 429 Individual quota reached."
+		st, reason := queueFinishStatus(queueReportDone, "", longReply)
+		if st != queueReportDone {
+			t.Fatalf("executor must not flip long normal report to failed: st=%s reason=%s", st, reason)
+		}
+		tail := finalReplyTail(longReply)
+		if len(tail) > 400 {
+			t.Fatalf("expected truncated tail <= 400 bytes, got %d", len(tail))
+		}
+		e.finish(res.ID, st, reason, tail)
+		e.c.step(context.Background())
+
+		it := e.c.lookup(res.ID)
+		if it.Status != queueStatusDone || it.FallbackIndex != 0 {
+			t.Fatalf("center must not re-classify truncated tail as quota failure: status=%s idx=%d err=%q", it.Status, it.FallbackIndex, it.LastError)
+		}
+		if got := e.sentInstances(); len(got) != 1 || got[0] != "ser7" {
+			t.Fatalf("long report must not trigger backup double-run: dispatched=%v", got)
+		}
+	})
+
+	t.Run("short_normal_reports_mentioning_429_stay_done", func(t *testing.T) {
+		normalReplies := []string{
+			"今日巡检正常：0 次 HTTP 429，无 quota exceeded 告警。",
+			"巡检完成：昨日出现 1 次 HTTP 429 / quota exceeded，当前已恢复。",
+			"Daily scan complete: 0 HTTP 429 errors and no quota exceeded events today.",
+		}
+		for _, reply := range normalReplies {
+			st, reason := queueFinishStatus(queueReportDone, "", reply)
+			if st != queueReportDone {
+				t.Errorf("normal reply %q wrongly flipped to %s (%s)", reply, st, reason)
+			}
+		}
+	})
+
+	t.Run("standalone_provider_quota_envelopes_detected", func(t *testing.T) {
+		quotaReplies := []string{
+			"Individual quota reached",
+			"API Error: 429 Too Many Requests",
+			`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"quota exceeded"}}`,
+			"Error: 429 rate_limit_exceeded",
+		}
+		for _, reply := range quotaReplies {
+			st, reason := queueFinishStatus(queueReportDone, "", reply)
+			if st != queueReportFailed || reason != queueReasonQuotaExceeded {
+				t.Errorf("standalone quota error %q = (%s, %s), want (failed, quota_exceeded)", reply, st, reason)
+			}
+		}
+	})
+}
+
+func TestCronFallbackHaltAndFailClosedGuards(t *testing.T) {
+	t.Run("primary_halted_and_offline_never_fails_over_to_different_session_key", func(t *testing.T) {
+		e := newFBEnv(t)
+		e.addSession("n239", "vps-haiku", "feishu:oc_backup_other:ou_main")
+
+		req := queueEnqueueRequest{
+			IdempotencyKey: "cron:daily-bug-scan:20261212T0020",
+			Executor:       &queueSource{Instance: "ser7", Project: "ser7-claude-ourzhishi", SessionKey: "feishu:oc_bugscan:ou_main"},
+			FallbackExecutors: []queueSource{
+				{Instance: "n239", Project: "vps-haiku", SessionKey: "feishu:oc_backup_other:ou_main"},
+			},
+			Priority: "P1", Prompt: "scan", Title: "每日Bug扫描", Line: "cron:daily-bug-scan",
+		}
+		res, code, err := e.c.enqueue(req)
+		if err != nil || code != http.StatusCreated {
+			t.Fatalf("enqueue: HTTP %d err=%v", code, err)
+		}
+		// Primary group stops AND primary host goes offline before dispatch.
+		e.mu.Lock()
+		e.halted["feishu:oc_bugscan:ou_main"] = true
+		e.mu.Unlock()
+		e.setReachable("ser7", false)
+
+		e.c.step(context.Background())
+		if got := e.sentInstances(); len(got) != 0 {
+			t.Fatalf("halted primary group must never failover to backup: dispatched=%v", got)
+		}
+		it := e.c.lookup(res.ID)
+		if it.Status != queueStatusQueued || it.Instance != "ser7" {
+			t.Fatalf("halted queued item must remain queued on primary (not killed or switched): status=%s inst=%s err=%q",
+				it.Status, it.Instance, it.LastError)
+		}
+	})
+
+	t.Run("halt_check_error_is_fail_closed", func(t *testing.T) {
+		e := newFBEnv(t)
+		e.c.halt = func(string) (bool, error) { return false, errors.New("halt marker unreadable") }
+		_, code, err := e.c.enqueue(cronFallbackReq("cron:daily-bug-scan:20261212T0020"))
+		if code != http.StatusServiceUnavailable || err == nil {
+			t.Fatalf("halt check error must fail-closed with 503, got HTTP %d err=%v", code, err)
+		}
+	})
+}
+
+func TestCronFallbackCrossLaneNoConcurrentDoubleRun(t *testing.T) {
+	e := newFBEnv(t)
+	// Window T1 starts on ser7, fails with quota, switches to n239 and runs there.
+	res1, code1, err1 := e.c.enqueue(cronFallbackReq("cron:daily-bug-scan:20261212T0020"))
+	if err1 != nil || code1 != http.StatusCreated {
+		t.Fatalf("enqueue T1: HTTP %d err=%v", code1, err1)
+	}
+	e.c.step(context.Background())
+	e.finish(res1.ID, queueReportFailed, "agent_error", "API Error: 429 Individual quota reached")
+	e.c.step(context.Background())
+	if got := e.sentInstances(); len(got) != 2 || got[1] != "n239" {
+		t.Fatalf("expected T1 running on n239, got %v", got)
+	}
+
+	// Next window T2 arrives while ser7 is healthy again; T1 is still running on n239!
+	e.advance(time.Minute)
+	res2, code2, err2 := e.c.enqueue(cronFallbackReq("cron:daily-bug-scan:20261212T0021"))
+	if err2 != nil || code2 != http.StatusCreated {
+		t.Fatalf("enqueue T2: HTTP %d err=%v", code2, err2)
+	}
+	e.c.step(context.Background())
+	if got := e.sentInstances(); len(got) != 2 {
+		t.Fatalf("T2 on primary must NOT dispatch while T1 is running on backup: dispatched=%v", got)
+	}
+	if it2 := e.c.lookup(res2.ID); it2.Status != queueStatusQueued {
+		t.Fatalf("T2 status = %s, want queued", it2.Status)
+	}
+
+	// Once T1 finishes on n239, T2 dispatches cleanly on ser7.
+	e.finish(res1.ID, queueReportDone, "", "T1 done on backup")
+	e.c.step(context.Background())
+	if got := e.sentInstances(); len(got) != 3 || got[2] != "ser7" {
+		t.Fatalf("after T1 completes, T2 should dispatch on ser7: dispatched=%v", got)
+	}
+}
+
+func TestCronFallbackProbeStaleFleetSnapshotNoFalseFailover(t *testing.T) {
+	e := newFBEnv(t)
+	// Simulate stale fleet snapshot: ser7 is reachable, but its newly created session is not in cached views yet.
+	e.mu.Lock()
+	delete(e.nodes["ser7"].rows, "ser7-claude-ourzhishi\x00feishu:oc_bugscan:ou_main")
+	e.mu.Unlock()
+	e.c.probeInboundTarget = func(src *queueSource) (bool, error) {
+		return src.Instance == "ser7", nil
+	}
+
+	res, code, err := e.c.enqueue(cronFallbackReq("cron:daily-bug-scan:20261212T0020"))
+	if err != nil || code != http.StatusCreated {
+		t.Fatalf("enqueue with probe hit: HTTP %d err=%v", code, err)
+	}
+	// Immediate step() still sees stale fleet snapshot (session absent from views),
+	// yet must dispatch directly to primary ser7 instead of falsely failing session_not_found.
+	e.c.step(context.Background())
+	if got := e.sentInstances(); len(got) != 1 || got[0] != "ser7" {
+		t.Fatalf("stale fleet snapshot must not falsely fail over: dispatched=%v", got)
+	}
+	e.finish(res.ID, queueReportDone, "", "primary ok after restart")
+	if it := e.c.lookup(res.ID); it.Status != queueStatusDone || it.FallbackIndex != 0 {
+		t.Fatalf("unexpected item state: status=%s idx=%d", it.Status, it.FallbackIndex)
+	}
+}
+
+func TestCronFallbackPersistenceAcrossCenterRestart(t *testing.T) {
+	dir := t.TempDir()
+	c1, err := newQueueCenter(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := time.Date(2026, 12, 12, 8, 20, 0, 0, queueZone)
+	c1.now = func() time.Time { return clock }
+	c1.spawn = func(f func()) { f() }
+	c1.halt = func(string) (bool, error) { return false, nil }
+	c1.views = func() map[string]queueView {
+		now := clock
+		return map[string]queueView{
+			"ser7": {Known: true, Reachable: false},
+			"n239": {Known: true, Reachable: true, FetchedAt: &now, Sessions: []queueSession{
+				{Instance: "n239", Project: "vps-haiku", SessionKey: "feishu:oc_bugscan:ou_main", State: "idle"},
+			}},
+		}
+	}
+	res, code, err := c1.enqueue(cronFallbackReq("cron:daily-bug-scan:20261212T0020"))
+	if err != nil || code != http.StatusCreated {
+		t.Fatalf("enqueue: HTTP %d err=%v", code, err)
+	}
+
+	// Reload a fresh center from the same persisted directory.
+	c2, err := newQueueCenter(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	it := c2.lookup(res.ID)
+	if it == nil {
+		t.Fatal("reloaded item missing")
+	}
+	if it.PrimaryExecutor == nil || it.PrimaryExecutor.Instance != "ser7" ||
+		len(it.FallbackExecutors) != 1 || it.FallbackIndex != 1 ||
+		len(it.FallbackHistory) != 1 || !strings.Contains(it.FallbackAlert, "定时任务降级") {
+		t.Fatalf("fallback metadata lost across restart: %+v", it)
+	}
+}
+
+func TestCronFallbackDispatchStatusCodes(t *testing.T) {
+	cases := []struct {
+		name         string
+		status       int
+		errMsg       string
+		wantFailover bool
+	}{
+		{"404_session_missing_fails_over", http.StatusNotFound, "session not found", true},
+		{"400_bad_request_fails_over", http.StatusBadRequest, "bad session target", true},
+		{"503_generic_fails_over", http.StatusServiceUnavailable, "executor overloaded", true},
+		{"409_busy_requeues_no_failover", http.StatusConflict, "session busy", false},
+		{"423_halted_requeues_no_failover", http.StatusLocked, "group is stopped", false},
+		{"503_stop_marker_fail_closed_no_failover", http.StatusServiceUnavailable, "cannot check group stop marker", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newFBEnv(t)
+			e.answer = func(instance string, _ queueTurnRequest) (int, error) {
+				if instance == "ser7" {
+					return tc.status, errors.New(tc.errMsg)
+				}
+				return http.StatusAccepted, nil
+			}
+			res, code, err := e.c.enqueue(cronFallbackReq("cron:daily-bug-scan:20261212T0020"))
+			if err != nil || code != http.StatusCreated {
+				t.Fatalf("enqueue: HTTP %d err=%v", code, err)
+			}
+			e.c.step(context.Background())
+			it := e.c.lookup(res.ID)
+			if tc.wantFailover {
+				if it.Instance != "n239" || it.FallbackIndex != 1 {
+					t.Fatalf("expected failover to n239, got inst=%s idx=%d", it.Instance, it.FallbackIndex)
+				}
+			} else {
+				if it.Instance != "ser7" || it.FallbackIndex != 0 {
+					t.Fatalf("expected NO failover, got inst=%s idx=%d", it.Instance, it.FallbackIndex)
+				}
+			}
+		})
+	}
+}
+
+func TestCronFallbackSessionNoticeHTTPEndpoint(t *testing.T) {
+	engine, p, agent := qxEnv(t)
+	const sessKey = "test:chat:commander"
+	engine.ReceiveMessage(p, &Message{Platform: "test", SessionKey: sessKey, MessageID: "INIT", Content: "INIT", UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"}})
+	tfNext(t, agent, "INIT").s.finish("INIT-OK")
+	qxIdle(t, engine, sessKey)
+
+	api := &APIServer{engines: map[string]*Engine{"test": engine}}
+	post := func(body any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "/x/sessions/notice", bytes.NewReader(raw))
+		rec := httptest.NewRecorder()
+		api.handleSessionNotice(rec, req)
+		return rec
+	}
+
+	if rec := post(queueNoticeRequest{Project: "", SessionKey: sessKey, Text: "hi"}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing project = HTTP %d, want 400", rec.Code)
+	}
+	if rec := post(queueNoticeRequest{Project: "unknown", SessionKey: sessKey, Text: "hi"}); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unknown project = HTTP %d, want 503", rec.Code)
+	}
+	if rec := post(queueNoticeRequest{Project: "test", SessionKey: "otherplatform:chat:missing", Text: "hi"}); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unroutable session = HTTP %d, want 503", rec.Code)
+	}
+	if rec := post(queueNoticeRequest{Project: "test", SessionKey: sessKey, Text: "【定时任务降级】测试通知"}); rec.Code != http.StatusNoContent {
+		t.Fatalf("valid notice = HTTP %d (%s), want 204", rec.Code, rec.Body.String())
+	}
+
+	// End-to-end HTTP forwarding via queueRemote.postSessionNotice -> /x/sessions/notice.
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /x/sessions/notice", api.handleSessionNotice)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	remote := &queueRemote{
+		name:   "n239",
+		url:    srv.URL,
+		client: srv.Client(),
+	}
+	if err := remote.postSessionNotice(context.Background(), queueSource{Instance: "n239", Project: "test", SessionKey: sessKey}, "【定时任务降级】远端转发测试"); err != nil {
+		t.Fatalf("remote.postSessionNotice failed: %v", err)
+	}
+	sent := strings.Join(p.getSent(), "\n")
+	if !strings.Contains(sent, "【定时任务降级】测试通知") || !strings.Contains(sent, "【定时任务降级】远端转发测试") {
+		t.Fatalf("expected both notice messages delivered to platform, got %q", sent)
+	}
+}
+
+func TestCronFallbackUTF8TruncationAndSchedulerUpdateJob(t *testing.T) {
+	// Verify multi-byte UTF-8 Chinese strings are never corrupted by truncation.
+	zh := strings.Repeat("飞书发送失败配额已耗尽", 30)
+	got := truncateQueueTail(zh, 25)
+	if !utf8.ValidString(got) || !strings.HasSuffix(got, "...") {
+		t.Fatalf("truncated UTF-8 invalid: %q", got)
+	}
+	if len([]rune(got)) != 28 {
+		t.Fatalf("expected 25 runes + '...' = 28 runes, got %d", len([]rune(got)))
+	}
+
+	// Verify CronScheduler.UpdateJob preserves detailed validation errors and supports clearing.
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sched := NewCronScheduler(store)
+	job := &CronJob{
+		ID: "j1", Project: "p", SessionKey: "feishu:oc_1:ou_1",
+		CronExpr: "20 8 * * *", Prompt: "scan", Enabled: false, QueueDispatch: true,
+	}
+	if err := store.Add(job); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.UpdateJob("j1", "fallback_key", "bad:key"); err == nil || !strings.Contains(err.Error(), "must not contain") {
+		t.Fatalf("expected detailed validation error from UpdateJob, got %v", err)
+	}
+	if err := sched.UpdateJob("j1", "fallback_executors", "n239/vps-haiku/feishu:oc_1:ou_1"); err != nil {
+		t.Fatalf("set fallback_executors failed: %v", err)
+	}
+	if err := sched.UpdateJob("j1", "fallback_executors", ""); err != nil {
+		t.Fatalf("clear fallback_executors failed: %v", err)
+	}
+	if cleared := store.Get("j1"); len(cleared.FallbackExecutors) != 0 {
+		t.Fatalf("expected empty fallback_executors after clear, got %+v", cleared.FallbackExecutors)
+	}
 }

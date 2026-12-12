@@ -69,7 +69,7 @@ func (o *queueTurnObservation) recordReplyID(id string) {
 // Before rolling back the center, disable executor guards and drain in-flight reports.
 const queueReasonToolStepLimit = "tool_step_limit"
 
-// queueFinishStatus also validates completion reports from older executors.
+// queueFinishStatus classifies the full (untruncated) turn reply on the executor.
 func queueFinishStatus(status, reason, content string) (string, string) {
 	if status != queueReportDone {
 		return status, reason
@@ -84,6 +84,22 @@ func queueFinishStatus(status, reason, content string) (string, string) {
 		}
 		return queueReportFailed, queueReasonQuotaExceeded
 	}
+	return queueFinishStatusEmpty(status, reason, content)
+}
+
+// queueFinishStatusCenter validates completion reports from older executors on
+// the center side without running standalone-quota heuristics on truncated tails.
+func queueFinishStatusCenter(status, reason, tail string) (string, string) {
+	if status != queueReportDone {
+		return status, reason
+	}
+	if stripped, ok := stripTrailingSilent(tail); ok {
+		tail = stripped
+	}
+	return queueFinishStatusEmpty(status, reason, strings.TrimSpace(tail))
+}
+
+func queueFinishStatusEmpty(status, reason, content string) (string, string) {
 	if content != "" && !isSilentReply(content) {
 		placeholder := false
 		for _, translated := range messages[MsgEmptyResponse] {
@@ -285,7 +301,7 @@ func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager
 		// Feishu resolves literal @names as well as native mention markup.
 		plain := strings.NewReplacer("@", "＠", "<", "＜").Replace(req.Prompt)
 		if err := platform.Send(engine.ctx, replyCtx, plain); err != nil {
-			if isFeishuBotNotInChatError(err) {
+			if isBotNotInChatError(err) {
 				slog.Warn("queue prompt copy failed: bot not in chat", "item_id", req.ItemID, "error", err)
 				session.Unlock()
 				observation.finish(queueReportFailed, queueReasonBotNotInChat, err.Error())

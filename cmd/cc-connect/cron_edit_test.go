@@ -48,7 +48,19 @@ func TestParseCronEditValue(t *testing.T) {
 		{"session_mode string", "session_mode", "reuse", "reuse", false},
 		{"queue board snapshot", "queue_board_snapshot", "A", "A", false},
 		{"clear queue board snapshot", "queue_board_snapshot", "", "", false},
+		{"primary executor clear", "primary_executor", "", "", false},
+		{"fallback executors clear", "fallback_executors", "", "", false},
+		{"fallback key clear", "fallback_key", "", "", false},
 		{"unknown field defaults to string", "made_up_field", "anything", "anything", false},
+	}
+
+	for _, field := range []string{"queue_board_snapshot", "primary_executor", "fallback_executors", "fallback_key"} {
+		if !cronEditAllowsEmpty(field) {
+			t.Errorf("cronEditAllowsEmpty(%q) = false, want true", field)
+		}
+	}
+	if cronEditAllowsEmpty("prompt") {
+		t.Errorf("cronEditAllowsEmpty(prompt) = true, want false")
 	}
 
 	for _, tt := range tests {

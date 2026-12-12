@@ -646,7 +646,7 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 	if it.hasFallback() && fallbackSelectedIdx > 0 {
 		orig := *it.PrimaryExecutor
 		firstEv := it.FallbackHistory[0]
-		enqueueSwitchAlert = formatFallbackSwitchAlert(it, orig, enqueueSwitchTarget, firstEv.Reason, firstEv.Detail)
+		enqueueSwitchAlert = formatFallbackSwitchHistoryAlert(it, it.FallbackHistory, enqueueSwitchTarget)
 		it.FallbackAlert = enqueueSwitchAlert
 		it.note(c.now(), queueStatusQueued, fmt.Sprintf("fallback %s -> %s (%s)", queueTargetLabel(orig), queueTargetLabel(enqueueSwitchTarget), firstEv.Reason))
 	}
@@ -1056,7 +1056,9 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 		if body.Status != queueReportDone && body.Status != queueReportFailed {
 			return http.StatusBadRequest, errors.New("status must be done or failed")
 		}
-		body.Status, body.Reason = queueFinishStatus(body.Status, body.Reason, body.Tail)
+		// Never run standalone quota heuristics on the truncated 300-rune body.Tail;
+		// only check empty-response completeness here.
+		body.Status, body.Reason = queueFinishStatusCenter(body.Status, body.Reason, body.Tail)
 	}
 	var views map[string]queueView
 	if event == "finished" && c.views != nil {
@@ -1145,6 +1147,7 @@ func (c *queueCenter) step(ctx context.Context) {
 	sort.Slice(items, func(i, j int) bool { return items[i].Seq < items[j].Seq })
 	sessionStops := c.sessionStallsLocked(items, views, now)
 	busy := make(map[string]bool)
+	busyCronPrefix := make(map[string]bool)
 	for _, it := range items {
 		if active := c.takeoverStopFromViewLocked(it, views[it.Instance]); active != nil {
 			if req, ok := c.claimTakeoverStopLocked(active); ok {
@@ -1154,6 +1157,9 @@ func (c *queueCenter) step(ctx context.Context) {
 		if it.PreemptStopAttempt != "" && (c.inflight[it.ID] || c.takeoverStops[it.ID]) {
 			// Do not dispatch while the old start or stop RPC can still update this receipt.
 			busy[it.lane()] = true
+			if prefix := cronQueuePrefix(it.IdempotencyKey); prefix != "" {
+				busyCronPrefix[prefix] = true
+			}
 		}
 		if it.CheckRestart {
 			c.checkRestartAfterDisconnectLocked(it, views[it.Instance])
@@ -1168,6 +1174,9 @@ func (c *queueCenter) step(ctx context.Context) {
 			stops = append(stops, c.items[it.ID])
 		}
 		busy[it.lane()] = true
+		if prefix := cronQueuePrefix(it.IdempotencyKey); prefix != "" {
+			busyCronPrefix[prefix] = true
+		}
 		if it.StartedAt == nil && !c.inflight[it.ID] {
 			view := views[it.Instance]
 			if !view.Reachable {
@@ -1192,42 +1201,41 @@ func (c *queueCenter) step(ctx context.Context) {
 		}
 		lane := it.lane()
 		busy[lane] = true
-		view := views[it.Instance]
-		if !view.Reachable {
-			for _, head := range c.laneOrderLocked(lane) {
-				if c.queueItemDispatchableLocked(head) && head.hasFallback() {
-					if _, err := c.failOrFallbackLocked(head, views, queueReasonExecutorUnavail, "executor unreachable", "", ""); err != nil {
-						slog.Error("queue fallback on unreachable lane not persisted", "item_id", head.ID, "error", err)
-					}
-				}
-			}
-			continue
-		}
 		if halted, err := c.halt(it.SessionKey); err != nil || halted {
 			continue
 		}
-		if row, ok := view.session(it.Project, it.SessionKey); !ok {
-			switchedAny := false
+		view := views[it.Instance]
+		if !view.Reachable {
 			for _, head := range c.laneOrderLocked(lane) {
-				if c.queueItemDispatchableLocked(head) && head.hasFallback() {
-					switched, err := c.failOrFallbackLocked(head, views, "session_not_found", errQueueSessionNotFound.Error(), "", "")
-					if err != nil {
-						slog.Error("queue fallback on missing session not persisted", "item_id", head.ID, "error", err)
-					}
-					if switched {
-						switchedAny = true
-					}
+				if !c.queueItemDispatchableLocked(head) || !head.hasFallback() {
+					continue
+				}
+				if prefix := cronQueuePrefix(head.IdempotencyKey); prefix != "" && busyCronPrefix[prefix] {
+					continue
+				}
+				if halted, err := c.isItemGroupHalted(head); err != nil || halted {
+					continue
+				}
+				if _, err := c.failOrFallbackLocked(head, views, queueReasonExecutorUnavail, "executor unreachable", "", ""); err != nil {
+					slog.Error("queue fallback on unreachable lane not persisted", "item_id", head.ID, "error", err)
 				}
 			}
-			if switchedAny {
-				continue
-			}
-		} else if row.State != "idle" {
+			continue
+		}
+		if row, ok := view.session(it.Project, it.SessionKey); ok && row.State != "idle" {
 			continue
 		}
 		for _, head := range c.laneOrderLocked(lane) {
 			if !c.queueItemDispatchableLocked(head) {
 				continue
+			}
+			if prefix := cronQueuePrefix(head.IdempotencyKey); prefix != "" && busyCronPrefix[prefix] {
+				continue
+			}
+			if head.hasFallback() {
+				if halted, err := c.isItemGroupHalted(head); err != nil || halted {
+					continue
+				}
 			}
 			next := head.clone()
 			next.clearCompletionPreempt()
@@ -1243,6 +1251,9 @@ func (c *queueCenter) step(ctx context.Context) {
 			if err := c.commitLocked("dispatched", next); err != nil {
 				slog.Error("queue dispatch not persisted", "item_id", head.ID, "error", err)
 			} else {
+				if prefix := cronQueuePrefix(next.IdempotencyKey); prefix != "" {
+					busyCronPrefix[prefix] = true
+				}
 				launch = append(launch, next)
 			}
 			break
@@ -1435,7 +1446,7 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 			}
 		}
 		c.persistFailureLocked(it, fmt.Sprintf("rejected by executor: %v", err))
-	case status == http.StatusServiceUnavailable && it.hasFallback():
+	case status == http.StatusServiceUnavailable && it.hasFallback() && !strings.Contains(strings.ToLower(err.Error()), "stop marker"):
 		handled, fbErr := c.failOrFallbackLocked(it, views, queueReasonExecutorUnavail, err.Error(), "", "")
 		if fbErr != nil {
 			slog.Error("queue fallback after 503 not persisted", "item_id", it.ID, "error", fbErr)

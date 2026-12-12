@@ -528,8 +528,12 @@ func runCronInfo(args []string) {
 			switch field {
 			case "queue_dispatch":
 				val, ok = false, true
-			case "queue_board_snapshot":
+			case "queue_board_snapshot", "fallback_key":
 				val, ok = "", true
+			case "primary_executor":
+				val, ok = nil, true
+			case "fallback_executors":
+				val, ok = []any{}, true
 			}
 		}
 		if !ok {
@@ -557,6 +561,15 @@ func runCronInfo(args []string) {
 		os.Exit(1)
 	}
 	fmt.Println(prettyJSON.String())
+}
+
+func cronEditAllowsEmpty(field string) bool {
+	switch field {
+	case "queue_board_snapshot", "primary_executor", "fallback_executors", "fallback_key":
+		return true
+	default:
+		return false
+	}
 }
 
 func runCronEdit(args []string) {
@@ -596,7 +609,7 @@ func runCronEdit(args []string) {
 		fmt.Fprintln(os.Stderr, "Run 'cc-connect cron edit --help' for usage.")
 		os.Exit(1)
 	}
-	if !hasValue || (valueStr == "" && field != "queue_board_snapshot") {
+	if !hasValue || (valueStr == "" && !cronEditAllowsEmpty(field)) {
 		fmt.Fprintln(os.Stderr, "Error: value is required")
 		fmt.Fprintln(os.Stderr, "Run 'cc-connect cron edit --help' for usage.")
 		os.Exit(1)

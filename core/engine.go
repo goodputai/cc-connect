@@ -5216,7 +5216,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	recordTurnSendErr := func(err error) {
 		if err != nil {
 			turnSendsFailed.Store(true)
-			if isFeishuBotNotInChatError(err) {
+			if isBotNotInChatError(err) {
 				turnBotNotInChatErr.Store(err.Error())
 			}
 		}
@@ -5273,6 +5273,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		cardThinkingText = ""
 		cardAnswerText.Reset()
 		turnSendsFailed.Store(false)
+		turnBotNotInChatErr.Store("")
 		unconfirmedPreviewSegment = false
 
 		render := func(content string) string {
@@ -6743,7 +6744,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				errMsg := event.Error.Error()
 				if queueTurn != nil {
 					reason := "agent_error"
-					if isFeishuBotNotInChatText(errMsg) {
+					if isBotNotInChatText(errMsg) {
 						reason = queueReasonBotNotInChat
 					} else if isQuotaOrRateLimitText(errMsg) {
 						reason = queueReasonQuotaExceeded

@@ -75,7 +75,7 @@ func (e *Engine) cronAgentPrompt(prompt string) string {
 
 func (e *Engine) tryQueueCron(job *CronJob, triggeredAt time.Time) (bool, error) {
 	queue := e.cronQueue.Load()
-	hasFallbackCfg := job.PrimaryExecutor != nil || len(job.FallbackExecutors) > 0
+	hasFallbackCfg := job.PrimaryExecutor != nil || len(job.FallbackExecutors) > 0 || strings.TrimSpace(job.FallbackKey) != ""
 	if queue == nil || queue.instance == "" {
 		if hasFallbackCfg {
 			return true, fmt.Errorf("cron %s fallback requires configured queue executor instance", job.ID)

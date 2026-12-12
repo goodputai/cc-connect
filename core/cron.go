@@ -39,6 +39,7 @@ func ParseCronTarget(raw string) (CronTarget, error) {
 		if err := json.Unmarshal([]byte(s), &t); err != nil {
 			return CronTarget{}, fmt.Errorf("invalid cron target JSON: %w", err)
 		}
+		t = normalizeCronTarget(t)
 		if err := validateCronTarget(t, "target"); err != nil {
 			return CronTarget{}, err
 		}
@@ -61,6 +62,14 @@ func ParseCronTarget(raw string) (CronTarget, error) {
 		return CronTarget{}, err
 	}
 	return t, nil
+}
+
+func normalizeCronTarget(t CronTarget) CronTarget {
+	return CronTarget{
+		Instance:   strings.TrimSpace(t.Instance),
+		Project:    strings.TrimSpace(t.Project),
+		SessionKey: strings.TrimSpace(t.SessionKey),
+	}
 }
 
 func validateCronTarget(t CronTarget, label string) error {
@@ -188,8 +197,11 @@ func validateCronQueue(job *CronJob) error {
 			return fmt.Errorf("fallback_key %q must not contain ':' or whitespace", key)
 		}
 	}
+	job.FallbackKey = strings.TrimSpace(job.FallbackKey)
 	if job.PrimaryExecutor != nil {
-		if err := validateCronTarget(*job.PrimaryExecutor, "primary_executor"); err != nil {
+		norm := normalizeCronTarget(*job.PrimaryExecutor)
+		job.PrimaryExecutor = &norm
+		if err := validateCronTarget(norm, "primary_executor"); err != nil {
 			return err
 		}
 	}
@@ -198,7 +210,9 @@ func validateCronQueue(job *CronJob) error {
 		if job.PrimaryExecutor != nil {
 			seen = append(seen, *job.PrimaryExecutor)
 		}
-		for i, fb := range job.FallbackExecutors {
+		for i := range job.FallbackExecutors {
+			fb := normalizeCronTarget(job.FallbackExecutors[i])
+			job.FallbackExecutors[i] = fb
 			if err := validateCronTarget(fb, fmt.Sprintf("fallback_executors[%d]", i)); err != nil {
 				return err
 			}
@@ -795,7 +809,8 @@ func (cs *CronScheduler) UpdateJob(id string, field string, value any) error {
 		}
 	}
 
-	if field == "queue_dispatch" || field == "queue_board_snapshot" {
+	switch field {
+	case "queue_dispatch", "queue_board_snapshot", "primary_executor", "fallback_executors", "fallback_key":
 		return cs.store.updateFields(id, map[string]any{field: value})
 	}
 
