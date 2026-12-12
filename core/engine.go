@@ -5660,7 +5660,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					sendWorkspace(p, replyCtx, notice)
 				}
 				if queueTurn != nil {
-					queueTurn.finish(queueReportDone, queueReasonToolStepLimit, notice)
+					if errText, _ := turnBotNotInChatErr.Load().(string); errText != "" {
+						queueTurn.finish(queueReportFailed, queueReasonBotNotInChat, errText)
+					} else {
+						queueTurn.finish(queueReportDone, queueReasonToolStepLimit, notice)
+					}
 				}
 				// Do not compact a stopped backend. The next successful turn
 				// uses its own reported context, or the usual text fallback.

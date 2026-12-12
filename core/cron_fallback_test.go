@@ -708,6 +708,11 @@ func TestCronFallbackQuotaHeuristicsNoFalsePositives(t *testing.T) {
 			"Daily scan complete: 0 HTTP 429 errors and no quota exceeded events today.",
 			`{"status":"ok","rate_limit_exceeded":0}`,
 			`{"http_429":0,"note":"no quota exceeded"}`,
+			`{"ok":true,"error":null,"summary":"no quota exceeded in last 1h"}`,
+			`{"status":"healthy","error":"","note":"rate limit exceeded earlier, recovered"}`,
+			`{"status":"ok","code":200,"note":"429 count 0"}`,
+			`{"error":null,"note":"quota exceeded yesterday"}`,
+			`{"error":"syntax error in SQL"}`,
 		}
 		for _, reply := range normalReplies {
 			st, reason := queueFinishStatus(queueReportDone, "", reply)
@@ -725,6 +730,9 @@ func TestCronFallbackQuotaHeuristicsNoFalsePositives(t *testing.T) {
 			"Individual quota reached",
 			"API Error: 429 Too Many Requests",
 			`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"quota exceeded"}}`,
+			`{"code":429,"message":"request limit"}`,
+			`{"error":{"code":429,"message":"slow down"}}`,
+			"{\n  \"error\": {\n    \"code\": 429,\n    \"status\": \"RESOURCE_EXHAUSTED\",\n    \"message\": \"Individual quota reached\"\n  }\n}",
 			"Error: 429 rate_limit_exceeded",
 		}
 		for _, reply := range quotaReplies {
@@ -732,6 +740,12 @@ func TestCronFallbackQuotaHeuristicsNoFalsePositives(t *testing.T) {
 			if st != queueReportFailed || reason != queueReasonQuotaExceeded {
 				t.Errorf("standalone quota error %q = (%s, %s), want (failed, quota_exceeded)", reply, st, reason)
 			}
+		}
+		if !isQuotaOrRateLimitText(`{"code":429,"message":"request limit"}`) {
+			t.Fatal("isQuotaOrRateLimitText must detect JSON \"code\":429")
+		}
+		if canonical, ok := cronFallbackReason("agent_error", `{"error":{"code":429,"message":"slow down"}}`); !ok || canonical != queueReasonQuotaExceeded {
+			t.Fatalf("cronFallbackReason(JSON 429) = (%q, %v), want (%q, true)", canonical, ok, queueReasonQuotaExceeded)
 		}
 	})
 }
@@ -1160,4 +1174,57 @@ func TestCronFallbackManagementAPIAtomicPatchAndDuplicateResponse(t *testing.T) 
 	if dup.Error != "" {
 		t.Fatalf("active RestartPending item must not expose Error in enqueue response, got %q", dup.Error)
 	}
+}
+
+func TestCronFallbackStoreDeepCopyAndValidationNoDataRace(t *testing.T) {
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := &CronJob{
+		ID: "race1", Project: "ser7-claude-ourzhishi", SessionKey: "feishu:oc_bugscan:ou_main",
+		CronExpr: "20 8 * * *", Prompt: "scan", Enabled: true, QueueDispatch: true,
+		PrimaryExecutor:   &CronTarget{Instance: "ser7", Project: "ser7-claude-ourzhishi", SessionKey: "feishu:oc_bugscan:ou_main"},
+		FallbackExecutors: []CronTarget{{Instance: "n239", Project: "vps-haiku", SessionKey: "feishu:oc_bugscan:ou_main"}},
+		FallbackKey:       "daily-bug-scan",
+	}
+	if err := store.Add(job); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify failed updateFields check never mutates stored job slice.
+	checkErr := store.updateFields("race1", map[string]any{"description": "tmp"}, func(*CronJob) error {
+		return errors.New("rejected check")
+	})
+	if checkErr == nil {
+		t.Fatal("expected check error")
+	}
+	if got := store.Get("race1"); got.Description != "" || len(got.FallbackExecutors) != 1 || got.FallbackExecutors[0].Instance != "n239" {
+		t.Fatalf("rollback corrupted stored job: %+v", got)
+	}
+
+	// Run concurrent Get/List/MarkRun/updateFields/validateCronQueue under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				got := store.Get("race1")
+				if got != nil {
+					_ = validateCronQueue(got)
+					_ = got.FallbackExecutors[0].Instance
+				}
+				for _, item := range store.List() {
+					_ = item.FallbackExecutors[0].Instance
+				}
+				if id%2 == 0 {
+					store.MarkRun("race1", nil)
+				} else {
+					_ = store.updateFields("race1", map[string]any{"description": fmt.Sprintf("run-%d-%d", id, i)})
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }

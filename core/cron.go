@@ -178,6 +178,27 @@ func validateCronJob(j *CronJob) error {
 	return validateCronQueue(j)
 }
 
+func (j *CronJob) clone() *CronJob {
+	if j == nil {
+		return nil
+	}
+	cp := *j
+	if j.Silent != nil {
+		v := *j.Silent
+		cp.Silent = &v
+	}
+	if j.PrimaryExecutor != nil {
+		p := *j.PrimaryExecutor
+		cp.PrimaryExecutor = &p
+	}
+	if len(j.FallbackExecutors) > 0 {
+		cp.FallbackExecutors = append([]CronTarget(nil), j.FallbackExecutors...)
+	} else {
+		cp.FallbackExecutors = nil
+	}
+	return &cp
+}
+
 func validateCronQueue(job *CronJob) error {
 	if !validQueueBoard(job.QueueBoardSnapshot) {
 		return fmt.Errorf("queue_board_snapshot must be A, B or DH")
@@ -210,9 +231,9 @@ func validateCronQueue(job *CronJob) error {
 		if job.PrimaryExecutor != nil {
 			seen = append(seen, *job.PrimaryExecutor)
 		}
-		for i := range job.FallbackExecutors {
-			fb := normalizeCronTarget(job.FallbackExecutors[i])
-			job.FallbackExecutors[i] = fb
+		normalized := make([]CronTarget, len(job.FallbackExecutors))
+		for i, raw := range job.FallbackExecutors {
+			fb := normalizeCronTarget(raw)
 			if err := validateCronTarget(fb, fmt.Sprintf("fallback_executors[%d]", i)); err != nil {
 				return err
 			}
@@ -221,8 +242,10 @@ func validateCronQueue(job *CronJob) error {
 					return fmt.Errorf("fallback_executors[%d] duplicates an earlier target (%s/%s)", i, fb.Instance, fb.Project)
 				}
 			}
+			normalized[i] = fb
 			seen = append(seen, fb)
 		}
+		job.FallbackExecutors = normalized
 	}
 	return nil
 }
@@ -266,7 +289,7 @@ func (s *CronStore) save() error {
 func (s *CronStore) Add(job *CronJob) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.jobs = append(s.jobs, job)
+	s.jobs = append(s.jobs, job.clone())
 	return s.save()
 }
 
@@ -353,7 +376,9 @@ func (s *CronStore) List() []*CronJob {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]*CronJob, len(s.jobs))
-	copy(out, s.jobs)
+	for i, j := range s.jobs {
+		out[i] = j.clone()
+	}
 	return out
 }
 
@@ -363,7 +388,7 @@ func (s *CronStore) ListByProject(project string) []*CronJob {
 	var out []*CronJob
 	for _, j := range s.jobs {
 		if j.Project == project {
-			out = append(out, j)
+			out = append(out, j.clone())
 		}
 	}
 	return out
@@ -375,7 +400,7 @@ func (s *CronStore) ListBySessionKey(sessionKey string) []*CronJob {
 	var out []*CronJob
 	for _, j := range s.jobs {
 		if j.SessionKey == sessionKey {
-			out = append(out, j)
+			out = append(out, j.clone())
 		}
 	}
 	return out
@@ -386,8 +411,7 @@ func (s *CronStore) Get(id string) *CronJob {
 	defer s.mu.Unlock()
 	for _, j := range s.jobs {
 		if j.ID == id {
-			copy := *j
-			return &copy
+			return j.clone()
 		}
 	}
 	return nil
@@ -406,25 +430,25 @@ func (s *CronStore) updateFields(id string, fields map[string]any, checks ...fun
 		if job.ID != id {
 			continue
 		}
-		next := *job
+		next := job.clone()
 		for field, value := range fields {
 			switch field {
 			case "id", "created_at", "last_run", "last_error":
 				return fmt.Errorf("cron field %q is read-only", field)
 			}
-			if err := updateJobField(&next, field, value); err != nil {
+			if err := updateJobField(next, field, value); err != nil {
 				return err
 			}
 		}
-		if err := validateCronQueue(&next); err != nil {
+		if err := validateCronQueue(next); err != nil {
 			return err
 		}
 		for _, check := range checks {
-			if err := check(&next); err != nil {
+			if err := check(next); err != nil {
 				return err
 			}
 		}
-		s.jobs[index] = &next
+		s.jobs[index] = next
 		if err := s.save(); err != nil {
 			s.jobs[index] = job
 			return fmt.Errorf("persist cron change: %w", err)
@@ -906,8 +930,7 @@ func (cs *CronScheduler) RunJobNow(id string) error {
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrCronProjectNotFound, job.Project)
 	}
-	snapshot := *job
-	go cs.runJob(&snapshot, true)
+	go cs.runJob(job.clone(), true)
 	return nil
 }
 

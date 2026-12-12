@@ -93,26 +93,30 @@ func (e *Engine) tryQueueCron(job *CronJob, triggeredAt time.Time) (bool, error)
 		}
 	}
 	fallbacks := make([]queueSource, 0, len(job.FallbackExecutors))
-	localTargetKey := ""
-	if primary.Instance == queue.instance && primary.Project == job.Project {
-		localTargetKey = primary.SessionKey
+	localTargetKeys := make([]string, 0, 1+len(job.FallbackExecutors))
+	seenLocalKeys := make(map[string]bool, 1+len(job.FallbackExecutors))
+	addLocalKey := func(src queueSource) {
+		if src.Instance == queue.instance && src.Project == job.Project && src.SessionKey != "" && !seenLocalKeys[src.SessionKey] {
+			seenLocalKeys[src.SessionKey] = true
+			localTargetKeys = append(localTargetKeys, src.SessionKey)
+		}
 	}
+	addLocalKey(*primary)
 	for _, fb := range job.FallbackExecutors {
-		fallbacks = append(fallbacks, queueSource{
+		src := queueSource{
 			Instance:   fb.Instance,
 			Project:    fb.Project,
 			SessionKey: fb.SessionKey,
-		})
-		if localTargetKey == "" && fb.Instance == queue.instance && fb.Project == job.Project {
-			localTargetKey = fb.SessionKey
 		}
+		fallbacks = append(fallbacks, src)
+		addLocalKey(src)
 	}
-	// Register a local lane before enqueueing if this instance is primary or a
-	// fallback candidate, including jobs that run before the first chat message
+	// Register local lanes before enqueueing for every candidate targeting this
+	// instance/project, including jobs that run before the first chat message
 	// after a restart.
-	if localTargetKey != "" {
-		_, manager := e.sessionContextForKey(localTargetKey)
-		manager.GetOrCreateActive(localTargetKey)
+	for _, key := range localTargetKeys {
+		_, manager := e.sessionContextForKey(key)
+		manager.GetOrCreateActive(key)
 	}
 	silent := job.Silent != nil && *job.Silent
 	newSession := job.UsesNewSessionPerRun()

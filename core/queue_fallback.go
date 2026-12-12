@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -79,6 +80,10 @@ func isQuotaOrRateLimitText(text string) bool {
 		"status=429",
 		"code=429",
 		"code: 429",
+		`"code":429`,
+		`"code": 429`,
+		`"status":429`,
+		`"status": 429`,
 		"error 429",
 		"api error: 429",
 	} {
@@ -98,18 +103,91 @@ func hasCJK(s string) bool {
 	return false
 }
 
+func isJSONQuotaError(trimmed, lower string) bool {
+	if len(trimmed) > 512 || hasCJK(trimmed) {
+		return false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil || len(obj) == 0 {
+		return false
+	}
+	if okVal, hasOK := obj["ok"]; hasOK {
+		if b, isBool := okVal.(bool); isBool && b {
+			return false
+		}
+	}
+	if okVal, hasSuccess := obj["success"]; hasSuccess {
+		if b, isBool := okVal.(bool); isBool && b {
+			return false
+		}
+	}
+	if statusStr, ok := obj["status"].(string); ok {
+		s := strings.ToLower(strings.TrimSpace(statusStr))
+		if s == "ok" || s == "healthy" || s == "success" || s == "pass" {
+			return false
+		}
+	}
+	checkCode429 := func(m map[string]any) bool {
+		for _, k := range []string{"code", "status", "status_code", "http_status"} {
+			v, exists := m[k]
+			if !exists || v == nil {
+				continue
+			}
+			switch tv := v.(type) {
+			case float64:
+				if int(tv) == http.StatusTooManyRequests {
+					return true
+				}
+			case string:
+				if strings.TrimSpace(tv) == "429" {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	has429Code := checkCode429(obj)
+	hasErrPayload := false
+	if rawErr, exists := obj["error"]; exists && rawErr != nil {
+		switch tv := rawErr.(type) {
+		case string:
+			if strings.TrimSpace(tv) != "" {
+				hasErrPayload = true
+			}
+		case bool:
+			if tv {
+				hasErrPayload = true
+			}
+		case map[string]any:
+			if len(tv) > 0 {
+				hasErrPayload = true
+				if checkCode429(tv) {
+					has429Code = true
+				}
+			}
+		}
+	}
+	if has429Code {
+		return true
+	}
+	return hasErrPayload && isQuotaOrRateLimitText(lower)
+}
+
 // isStandaloneQuotaError detects raw provider/CLI quota or 429 error envelopes
 // emitted as the entire final reply text. Callers must pass the full untruncated
 // response on the executor side; never call this on truncated tails.
 func isStandaloneQuotaError(text string) bool {
 	trimmed := strings.TrimSpace(text)
-	if trimmed == "" || len(trimmed) > queueStandaloneQuotaMaxLen {
-		return false
-	}
-	if strings.Count(trimmed, "\n") > 2 || hasCJK(trimmed) {
+	if trimmed == "" || hasCJK(trimmed) {
 		return false
 	}
 	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(trimmed, "{") {
+		return isJSONQuotaError(trimmed, lower)
+	}
+	if len(trimmed) > queueStandaloneQuotaMaxLen || strings.Count(trimmed, "\n") > 2 {
+		return false
+	}
 	if !isQuotaOrRateLimitText(lower) {
 		return false
 	}
@@ -141,10 +219,6 @@ func isStandaloneQuotaError(text string) bool {
 		if strings.HasPrefix(lower, prefix) {
 			return true
 		}
-	}
-	if strings.HasPrefix(lower, "{") &&
-		(strings.Contains(lower, `"error"`) || strings.Contains(lower, `"code":429`) || strings.Contains(lower, `"code": 429`)) {
-		return true
 	}
 	return false
 }
@@ -251,7 +325,7 @@ func formatFallbackSwitchAlert(it *queueItem, from, to queueSource, reason, deta
 	if d := strings.TrimSpace(detail); d != "" && !strings.EqualFold(d, reason) {
 		why = fmt.Sprintf("%s: %s", reason, truncateQueueTail(d, 160))
 	}
-	return fmt.Sprintf("【定时任务降级】%s (%s) 主实例 %s 失败（%s），已自动切换至备用实例 %s 执行。",
+	return fmt.Sprintf("【定时任务降级】%s (%s) 实例 %s 失败（%s），已自动切换至备用实例 %s 执行。",
 		it.fallbackLabel(), it.ID, queueTargetLabel(from), why, queueTargetLabel(to))
 }
 
