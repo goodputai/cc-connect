@@ -1097,4 +1097,74 @@ func TestQueueCancelRebaseGuards(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("timed_out_running_turn_still_sends_cancel_stop", func(t *testing.T) {
+		ctx := context.Background()
+		e := newQCEnv(t, t.TempDir())
+		var activeTurnID, activeItemID string
+		var stops int
+		e.c.views = func() map[string]queueView {
+			now := e.c.now()
+			row := queueSession{Project: qcProject, SessionKey: qcKey, State: "idle"}
+			if activeTurnID != "" {
+				row.State = "busy"
+				row.ItemID = activeItemID
+				row.TurnID = activeTurnID
+			}
+			return map[string]queueView{
+				qcLocal: {
+					Known:     true,
+					Reachable: true,
+					FetchedAt: &now,
+					Sessions:  []queueSession{row},
+				},
+			}
+		}
+		e.c.stopTurn = func(_ context.Context, _ string, req queueStopRequest) error {
+			if req.ItemID != activeItemID || req.TurnID != activeTurnID || !req.Takeover {
+				t.Errorf("unexpected stopTurn req: %+v", req)
+			}
+			stops++
+			return nil
+		}
+
+		it, code, err := e.c.enqueue(queueEnqueueRequest{
+			IdempotencyKey: "timeout-running-cancel-1",
+			Title:          "long turn",
+			Line:           "L1",
+			Owner:          "o1",
+			RegisteredBy:   "b1",
+			Prompt:         "run long",
+			Executor:       &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
+		})
+		if code != http.StatusCreated || err != nil {
+			t.Fatalf("enqueue = HTTP %d %v", code, err)
+		}
+		e.c.step(ctx)
+		running := e.c.lookup(it.ID)
+		if running == nil || running.Status != queueStatusRunning || running.TurnID == "" {
+			t.Fatalf("expected running item with TurnID, got %+v", running)
+		}
+		activeItemID, activeTurnID = running.ID, running.TurnID
+
+		// Advance past turnTimeout while the executor is still reachable and
+		// reporting the same turn as busy.
+		e.advance(e.c.turnTimeout + time.Minute)
+
+		got, code, err := e.c.cancel(it.ID, "stop timed-out running turn")
+		if code != http.StatusOK || err != nil {
+			t.Fatalf("cancel = HTTP %d %v", code, err)
+		}
+		if got.Status != queueStatusCancelled || !got.CancelStopPending || got.TurnID != activeTurnID {
+			t.Fatalf("expected active timed-out turn cancel to stay CancelStopPending with TurnID, got %+v", got)
+		}
+
+		e.c.step(ctx)
+		if stops != 1 {
+			t.Fatalf("expected 1 stopTurn RPC for timed-out running turn, got %d", stops)
+		}
+		if after := e.c.lookup(it.ID); after == nil || after.CancelStopPending {
+			t.Fatalf("expected CancelStopPending cleared after stop accepted, got %+v", after)
+		}
+	})
 }

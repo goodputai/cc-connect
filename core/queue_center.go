@@ -1205,7 +1205,9 @@ func (c *queueCenter) step(ctx context.Context) {
 			}
 		}
 		view := views[it.Instance]
-		it = c.reconcileCancelledStopViewLocked(it, view, now)
+		if views != nil {
+			it = c.reconcileCancelledStopViewLocked(it, view, now)
+		}
 		if active := c.takeoverStopFromViewLocked(it, view); active != nil {
 			if req, ok := c.claimTakeoverStopLocked(active); ok {
 				takeovers = append(takeovers, claimedStop{active.Instance, req})
