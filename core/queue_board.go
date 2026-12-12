@@ -205,28 +205,22 @@ type queuePatchRequest struct {
 }
 
 func (c *queueCenter) cancel(id, reason string) (*queueItem, int, error) {
+	if strings.TrimSpace(reason) == "" {
+		return nil, http.StatusBadRequest, errors.New("cancellation requires a reason")
+	}
 	return c.patch(id, queuePatchRequest{State: queueStatusCancelled, Reason: reason})
 }
 
 func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, error) {
 	bad := func(text string) (*queueItem, int, error) { return nil, http.StatusBadRequest, errors.New(text) }
-	if req.Prompt != nil && strings.TrimSpace(*req.Prompt) == "" {
-		return bad("prompt cannot be empty")
-	}
-	if req.Priority != nil && !validQueuePriority(*req.Priority) {
-		return bad("priority must be P0, P1, P2 or P3")
-	}
 	if req.State != "" && !validQueueState(req.State) {
 		return bad("unknown state")
 	}
 	reason := strings.TrimSpace(req.Reason)
 	added := queueEvidence(nil, req.Evidence, "")
-	if req.Due != nil && reason == "" {
-		return bad("changing due requires a reason")
-	}
-	var waits *queueWaits
-	if req.WaitsOn != nil && json.Unmarshal(req.WaitsOn, &waits) != nil {
-		return bad("waits_on must be a list of item IDs")
+	cancelling := req.State == queueStatusCancelled
+	if cancelling && reason == "" && len(added) == 0 {
+		return bad("cancellation requires a reason")
 	}
 	soloEvidenceNull := req.SoloEvidence != nil && strings.TrimSpace(string(req.SoloEvidence)) == "null"
 	var soloEvidence *queueSoloEvidence
@@ -255,7 +249,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		repoRef = repoRef.normalize()
 	}
 	var executor *queueSource
-	if req.Executor != nil {
+	if req.Executor != nil && !cancelling {
 		if err := json.Unmarshal(req.Executor, &executor); err != nil || (executor != nil && !queueTargetValid(executor)) {
 			return bad("executor must have instance, project and session_key")
 		}
@@ -279,6 +273,14 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		return nil, http.StatusNotFound, errors.New("item not found")
 	}
 	conflict := func(text string) (*queueItem, int, error) { return nil, http.StatusConflict, errors.New(text) }
+	if it.Status == queueStatusCancelled && cancelling &&
+		req.Prompt == nil && req.Priority == nil && req.Board == nil && req.Line == nil &&
+		req.Due == nil && req.WaitsOn == nil && req.Executor == nil &&
+		req.Stage == nil && req.DocOnly == nil && req.SoloEvidence == nil &&
+		req.LinearOrder == nil && req.TrainID == nil && req.RepoRef == nil {
+		// Only a pure repeat cancellation acknowledges the original outcome.
+		return it.clone(), http.StatusOK, nil
+	}
 	if it.Status == queueStatusCancelled {
 		return conflict("finished items cannot be changed")
 	}
@@ -324,21 +326,44 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 			}
 		}
 	}
+	if req.Prompt != nil && strings.TrimSpace(*req.Prompt) == "" {
+		return bad("prompt cannot be empty")
+	}
+	if req.Priority != nil && !validQueuePriority(*req.Priority) {
+		return bad("priority must be P0, P1, P2 or P3")
+	}
+	if req.Due != nil && reason == "" {
+		return bad("changing due requires a reason")
+	}
+	var waits *queueWaits
+	if req.WaitsOn != nil && json.Unmarshal(req.WaitsOn, &waits) != nil {
+		return bad("waits_on must be a list of item IDs")
+	}
+	if req.Executor != nil && cancelling {
+		return bad("cannot change executor while cancelling")
+	}
 	reconciledStale := ""
-	if it.hasDispatchedTurn() &&
-		(req.State != "" || req.Prompt != nil || req.Priority != nil || req.Executor != nil || req.WaitsOn != nil) {
+	if it.hasDispatchedTurn() {
 		canReconcile := req.State == queueStatusDone || req.State == queueStatusCancelled || req.State == queueStatusQueued
 		if canReconcile && views != nil {
 			reconciledStale = c.staleDispatchedTurnReasonLocked(it, views[it.Instance], now)
+			// A turn that merely exceeded turnTimeout while the executor is still
+			// reachable and running must still go through CancelStopPending so the
+			// center actively stops it instead of silently dropping the stop RPC.
+			if cancelling && strings.HasPrefix(reconciledStale, "timed_out") {
+				reconciledStale = ""
+			}
 		}
-		if reconciledStale == "" {
+		hasNonCancelConflict := (req.State != "" && req.State != queueStatusCancelled) ||
+			req.Prompt != nil || req.Priority != nil || req.Executor != nil || req.WaitsOn != nil
+		if hasNonCancelConflict && reconciledStale == "" {
 			return conflict("turn is running; use /stop")
 		}
 	}
 	if req.State == queueStatusRunning && it.Status == queueStatusQueued && (it.Executor != nil || executor != nil) {
 		return conflict("assigned items enter 进行中 through dispatch")
 	}
-	if (req.State == queueStatusDone || req.State == queueStatusCancelled) && reason == "" && len(added) == 0 {
+	if req.State == queueStatusDone && reason == "" && len(added) == 0 {
 		return bad("completion or cancellation requires evidence or a reason")
 	}
 
@@ -361,6 +386,8 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 				next.LastError = reconciledStale
 			}
 			changed = append(changed, "state")
+		} else if req.State == queueStatusCancelled {
+			next.TurnID, next.Attempt = "", ""
 		}
 	} else if req.State == queueStatusQueued && next.Status == queueStatusRunning && next.Executor == nil {
 		// Allow atomic PATCH {"state":"待办","executor":{...}} on manual 进行中 / legacy WAL zombie cards.
@@ -530,7 +557,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 			next.LastError = next.Reason
 		}
 		changed = append(changed, "state")
-	} else if req.State != "" && req.State != next.Status {
+	} else if req.State != "" && req.State != queueStatusCancelled && req.State != next.Status {
 		next.Status = req.State
 		next.clearCompletionPreempt()
 		next.CoalescedCompletions = nil
@@ -549,17 +576,10 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 			next.TurnID, next.Attempt, next.LastError = "", "", ""
 			next.Result, next.FinishedAt, next.Reason = queueResultDelivered, &now, reason
 			next.RetryHeld = false
-		case queueStatusCancelled:
-			next.DispatchedAt, next.ExecutionStartedAt = nil, nil
-			next.TurnID, next.Attempt, next.LastError = "", "", ""
-			next.FinishedAt, next.Reason = &now, reason
-			if reason == "" {
-				next.Reason = added[0]
-			}
 		}
 		changed = append(changed, "state")
 	}
-	keepsQueuedLane := !it.RetryHeld && it.Status == queueStatusQueued && next.Status == queueStatusQueued &&
+	keepsQueuedLane := !cancelling && !it.RetryHeld && it.Status == queueStatusQueued && next.Status == queueStatusQueued &&
 		it.Executor != nil && next.Executor != nil && it.lane() == next.lane()
 	if keepsQueuedLane && isHighQueuePriority(it.Priority) && !isHighQueuePriority(next.Priority) &&
 		len(c.laneOrderLocked(next.lane())) > queueLaneNormalLimit {
@@ -571,6 +591,26 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	}
 	if err := next.validateBoard(); err != nil {
 		return nil, http.StatusBadRequest, err
+	}
+	if req.State == queueStatusCancelled {
+		if reason == "" {
+			reason = added[0]
+		}
+		note := c.markCancelled(next, reason)
+		if err := next.validateStageEvidence(); err != nil {
+			return nil, http.StatusBadRequest, err
+		}
+		if err := c.validateStageOrderLocked(next); err != nil {
+			return nil, http.StatusBadRequest, err
+		}
+		if reconciledStale == "" {
+			c.prepareCancelledStop(next, it)
+		}
+		if err := c.cancelDependenciesLocked(next, note, views); err != nil {
+			return nil, http.StatusServiceUnavailable, fmt.Errorf("queue state not persisted: %w", err)
+		}
+		c.signal()
+		return next.clone(), http.StatusOK, nil
 	}
 	if err := next.validateStageEvidence(); err != nil {
 		return nil, http.StatusBadRequest, err
@@ -585,8 +625,6 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	next.note(now, next.Status, note)
 	var err error
 	switch {
-	case req.State == queueStatusCancelled && it.Status != queueStatusCancelled:
-		err = c.cancelDependenciesLocked(next, note, views)
 	case req.State == queueStatusDone && it.Status != queueStatusDone:
 		wakeSuffix := ""
 		if next.Stage != "" {

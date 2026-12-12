@@ -49,6 +49,7 @@ type queueTurnObservation struct {
 	lastEventAt time.Time
 	stallAfter  time.Duration
 	stopStarted bool
+	manualStop  bool
 	finished    bool
 }
 
@@ -68,6 +69,18 @@ func (o *queueTurnObservation) recordReplyID(id string) {
 // first: older centers automatically retry unread appends on this report.
 // Before rolling back the center, disable executor guards and drain in-flight reports.
 const queueReasonToolStepLimit = "tool_step_limit"
+
+// Upgrade the center before executors. Older centers read this as a failure
+// and return the order to the pending list. The report schema is unchanged.
+const queueReasonManualStop = "manual_stop"
+
+func (o *queueTurnObservation) markManualStop() {
+	o.mu.Lock()
+	if !o.finished {
+		o.manualStop = true
+	}
+	o.mu.Unlock()
+}
 
 // queueFinishStatus classifies the full (untruncated) turn reply on the executor.
 func queueFinishStatus(status, reason, content string) (string, string) {
@@ -123,8 +136,12 @@ func (o *queueTurnObservation) finish(status, reason, content string) {
 		o.mu.Lock()
 		id := o.replyID
 		o.finished = true
+		manualStop := o.manualStop
 		o.mu.Unlock()
 		status, reason := queueFinishStatus(status, reason, content)
+		if manualStop {
+			status, reason, content = queueReportFailed, queueReasonManualStop, ""
+		}
 		firstLine, _, _ := strings.Cut(content, "\n")
 		if !strings.HasPrefix(firstLine, "【阻塞】") {
 			firstLine = ""
@@ -183,26 +200,37 @@ func queueGroupHalted(sessionKey string) (bool, error) {
 	return err == nil, err
 }
 
-func (x *queueExecutor) applySessions(rows []queueSession) {
+func (x *queueExecutor) applySessions(instance string, rows []queueSession) []queueSession {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	for i := range rows {
-		for _, active := range x.items {
-			if rows[i].Project == active.request.Project && rows[i].SessionKey == active.request.SessionKey {
-				startedAt := active.start.StartedAt
-				active.observation.mu.Lock()
-				lastEvent := active.observation.lastEventAt
-				active.observation.mu.Unlock()
-				rows[i].ItemID, rows[i].TurnStartedAt = active.request.ItemID, &startedAt
-				rows[i].LastEventAt, rows[i].TurnID = &lastEvent, active.start.TurnID
-				if rows[i].State == "idle" || rows[i].State == "starting" {
-					// Keep the item visible while its finished report is
-					// waiting for a durable acknowledgement from the center.
-					rows[i].State, rows[i].TurnSource = "busy", "center"
-				}
-			}
+	rowIndex := make(map[[2]string]int, len(rows))
+	for i, row := range rows {
+		rowIndex[[2]string{row.Project, row.SessionKey}] = i
+	}
+	for _, active := range x.items {
+		project, key := active.request.Project, active.request.SessionKey
+		idx, ok := rowIndex[[2]string{project, key}]
+		if !ok {
+			// The logical session may have been removed while the executor
+			// still owns the turn. Keep that turn visible in the snapshot.
+			idx = len(rows)
+			rows = append(rows, queueSession{Instance: instance, Project: project, SessionKey: key, State: "starting"})
+			rowIndex[[2]string{project, key}] = idx
+		}
+		row := &rows[idx]
+		startedAt := active.start.StartedAt
+		active.observation.mu.Lock()
+		lastEvent := active.observation.lastEventAt
+		active.observation.mu.Unlock()
+		row.ItemID, row.TurnStartedAt = active.request.ItemID, &startedAt
+		row.LastEventAt, row.TurnID = &lastEvent, active.start.TurnID
+		if row.State == "idle" || row.State == "starting" {
+			// Keep the item visible while its finished report waits for
+			// a durable acknowledgement from the center.
+			row.State, row.TurnSource = "busy", "center"
 		}
 	}
+	return rows
 }
 
 func (x *queueExecutor) accept(req queueTurnRequest) (queueTurnReport, int, error) {

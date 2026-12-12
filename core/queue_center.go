@@ -125,6 +125,7 @@ type queueItem struct {
 	Batch                 string               `json:"batch,omitempty"`
 	TakeoverStopFailures  int                  `json:"takeover_stop_failures,omitempty"`
 	TakeoverStopAccepted  bool                 `json:"takeover_stop_accepted,omitempty"`
+	CancelStopPending     bool                 `json:"cancel_stop_pending,omitempty"`
 	SupersededBy          string               `json:"superseded_by,omitempty"`
 	PreemptedBy           string               `json:"preempted_by,omitempty"`
 	PreemptStopAttempt    string               `json:"preempt_stop_attempt,omitempty"`
@@ -1008,6 +1009,9 @@ func (c *queueCenter) laneBusyLocked(target *queueSource, views map[string]queue
 		if c.inflight[other.ID] || c.takeoverStops[other.ID] {
 			return true, "turn start/stop in progress for " + other.ID
 		}
+		if other.CancelStopPending && takeoverStopNeeded(other) {
+			return true, "cancelling item " + other.ID
+		}
 		if other.hasDispatchedTurn() {
 			if stale := c.staleDispatchedTurnReasonLocked(other, view, now); stale != "" {
 				return true, "stale running item " + other.ID + " (" + stale + ")"
@@ -1072,6 +1076,12 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 	if it == nil {
 		return http.StatusNotFound, errors.New("item not found")
 	}
+	if it.Status == queueStatusCancelled {
+		if err := c.reconcileCancelledTurnLocked(it, event, body); err != nil {
+			return http.StatusServiceUnavailable, err
+		}
+		return http.StatusOK, nil
+	}
 	if event == "finished" && body.Status == queueReportDone && lateAfterLostFinish(it, body) {
 		if body.QueueReceipt == nil && it.appendCount() == 0 {
 			return c.acceptLateDoneLocked(it, body, views)
@@ -1089,6 +1099,15 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 	}
 	var err error
 	switch {
+	case event == "finished" && body.Status == queueReportFailed && body.Reason == queueReasonManualStop:
+		if body.Attempt != "" && body.Attempt == it.Attempt && body.TurnID != "" {
+			next := it.clone()
+			next.TurnID = body.TurnID
+			const reason = "manual /stop"
+			note := c.markCancelled(next, reason)
+			next.Evidence = queueEvidence(next.Evidence, nil, reason)
+			err = c.cancelDependenciesLocked(next, note, views)
+		}
 	// A matching terminal failure confirms the turn ended, even when
 	// stopping the agent process raced with another interruption.
 	case event == "finished" && body.Status == queueReportFailed && it.StopRequestedAt != nil &&
@@ -1151,13 +1170,19 @@ func (c *queueCenter) step(ctx context.Context) {
 	busy := make(map[string]bool)
 	busyCronPrefix := make(map[string]bool)
 	for _, it := range items {
-		if active := c.takeoverStopFromViewLocked(it, views[it.Instance]); active != nil {
+		view := views[it.Instance]
+		if views != nil {
+			it = c.reconcileCancelledStopViewLocked(it, view, now)
+		}
+		if active := c.takeoverStopFromViewLocked(it, view); active != nil {
 			if req, ok := c.claimTakeoverStopLocked(active); ok {
 				takeovers = append(takeovers, claimedStop{active.Instance, req})
 			}
 		}
-		if it.PreemptStopAttempt != "" && (c.inflight[it.ID] || c.takeoverStops[it.ID]) {
-			// Do not dispatch while the old start or stop RPC can still update this receipt.
+		if it.CancelStopPending && takeoverStopNeeded(it) ||
+			it.PreemptStopAttempt != "" && (c.inflight[it.ID] || c.takeoverStops[it.ID]) {
+			// Cancellation keeps the lane reserved between stop attempts, even
+			// when no RPC is in flight and the cached view still looks idle.
 			busy[it.lane()] = true
 			if prefix := cronQueuePrefix(it.IdempotencyKey); prefix != "" {
 				busyCronPrefix[prefix] = true
@@ -1169,7 +1194,7 @@ func (c *queueCenter) step(ctx context.Context) {
 		if !it.hasDispatchedTurn() {
 			continue
 		}
-		if c.checkRunningLocked(it, views[it.Instance], views, now) {
+		if c.checkRunningLocked(it, view, views, now) {
 			continue
 		}
 		if c.updateStallLocked(it, views, now) {
@@ -1180,7 +1205,6 @@ func (c *queueCenter) step(ctx context.Context) {
 			busyCronPrefix[prefix] = true
 		}
 		if it.StartedAt == nil && !c.inflight[it.ID] {
-			view := views[it.Instance]
 			if !view.Reachable {
 				continue
 			}
@@ -1357,6 +1381,11 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 	c.mu.Lock()
 	current := c.items[snapshot.ID]
 	if current == nil || current.Status != queueStatusRunning || current.Attempt != snapshot.Attempt {
+		if current != nil && current.CancelStopPending && current.Attempt == snapshot.Attempt && current.TurnID == "" {
+			// This launch did not send a start request, but an earlier
+			// request for the same attempt may have been ambiguous.
+			c.deferCancelledStopRecheckLocked(current, c.now())
+		}
 		delete(c.inflight, snapshot.ID)
 		c.mu.Unlock()
 		return
@@ -1422,6 +1451,31 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 		if claimed {
 			c.stopSupersededTurn(ctx, stop.Instance, req)
 		}
+		return
+	}
+	if it != nil && it.Status == queueStatusCancelled && it.CancelStopPending && it.Attempt == snapshot.Attempt {
+		switch {
+		case err == nil && report.TurnID != "":
+			// Cancel can beat the start response. Reconcile and stop only the
+			// attempt that was actually accepted by the executor.
+			report.Attempt = snapshot.Attempt
+			if err := c.reconcileCancelledTurnLocked(it, "started", report); err != nil {
+				slog.Warn("queue cancelled start not persisted", "item_id", it.ID, "error", err)
+			}
+		case err != nil && status >= http.StatusBadRequest && status < http.StatusInternalServerError && it.TurnID == "":
+			next := it.clone()
+			next.CancelStopPending, next.StopRecheckAfter = false, nil
+			if storeErr := c.commitLocked("cancelled start rejected", next); storeErr != nil {
+				slog.Warn("queue cancelled start rejection not persisted", "item_id", it.ID, "error", storeErr)
+			}
+		case it.TurnID == "":
+			// A snapshot fetched while the start was outstanding cannot
+			// establish absence. Recheck from when the request settled.
+			c.deferCancelledStopRecheckLocked(it, c.now())
+		}
+		delete(c.inflight, snapshot.ID)
+		c.mu.Unlock()
+		c.signal()
 		return
 	}
 	defer c.mu.Unlock()
