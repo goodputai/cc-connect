@@ -198,6 +198,12 @@ func (s *Session) protectQueueTurnWithHumanInput() {
 	}
 }
 
+func (s *Session) isDirectPreempted() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.directPreemptDone != nil
+}
+
 func (s *Session) recordQueueEvent(at time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

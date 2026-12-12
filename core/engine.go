@@ -3292,6 +3292,11 @@ const (
 )
 
 func (e *Engine) queueMessageForBusySessionResult(p Platform, msg *Message, interactiveKey string) busyQueueResult {
+	var humanSession *Session
+	if !isPreemptibleDirectTurnSource(msg.UserID) {
+		_, manager := e.sessionContextForKey(msg.SessionKey)
+		humanSession = manager.LookupActive(msg.SessionKey)
+	}
 	e.interactiveMu.Lock()
 	state, hasState := e.interactiveStates[interactiveKey]
 	if !hasState || state == nil {
@@ -3346,6 +3351,9 @@ func (e *Engine) queueMessageForBusySessionResult(p Platform, msg *Message, inte
 		channelKey:          msg.ChannelKey,
 		userMessageTimeMs:   msg.UserMessageTimeMs,
 	})
+	if humanSession != nil {
+		humanSession.protectQueueTurnWithHumanInput()
+	}
 	runMessageAccepted(msg)
 	queueDepth := len(state.pendingMessages)
 
@@ -3914,6 +3922,9 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 			}
 		}()
 	}
+	if session.isDirectPreempted() {
+		return errDirectTurnPreempted
+	}
 	e.i18n.DetectAndSet(msg.Content)
 	session.AddHistory("user", msg.Content)
 	// Persist user message immediately so crashes between user input and
@@ -3941,6 +3952,9 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		run.startMu.Unlock()
 	}
 	if state == nil {
+		if session.isDirectPreempted() {
+			return errDirectTurnPreempted
+		}
 		return
 	}
 
@@ -4033,6 +4047,10 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 
 	sendStart := time.Now()
 	state.mu.Lock()
+	if state.directPreempted || session.isDirectPreempted() {
+		state.mu.Unlock()
+		return errDirectTurnPreempted
+	}
 	state.currentMessageID = msg.MessageID
 	state.queueTurn = msg.queueTurn
 	state.fromVoice = msg.FromVoice
@@ -4327,6 +4345,10 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string, options interactiveStartOptions) (*interactiveState, error) {
 	e.interactiveMu.Lock()
 	defer e.interactiveMu.Unlock()
+
+	if session != nil && session.isDirectPreempted() {
+		return nil, errDirectTurnPreempted
+	}
 
 	state, ok := e.interactiveStates[sessionKey]
 	if options.ResumeOnly {
@@ -5143,10 +5165,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	}
 	queueTurn := turn.queueTurn
 	inQueuedTurn := false
+	firstTurnCompleted := false
 	defer func() {
 		state.mu.Lock()
 		state.midTurnReady = false
-		if !inQueuedTurn && state.directPreempted && turnErr == nil {
+		if !inQueuedTurn && !firstTurnCompleted && state.directPreempted && turnErr == nil {
 			turnErr = errDirectTurnPreempted
 		}
 		state.mu.Unlock()
@@ -5385,6 +5408,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.mu.Lock()
 				preempted := state.directPreempted
 				p := state.platform
+				as := state.agentSession
 				state.mu.Unlock()
 				if preempted {
 					sp.discard()
@@ -5392,7 +5416,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						stopTyping()
 						stopTyping = nil
 					}
-					if state.agentSession == nil || !state.agentSession.Alive() {
+					if as == nil || !as.Alive() {
 						e.cleanupInteractiveState(sessionKey, state)
 					}
 					return
@@ -6470,6 +6494,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			turnEvent.end("idle", baseResponse)
 			state.mu.Lock()
 			state.lastTurnSucceeded = true
+			if !inQueuedTurn {
+				firstTurnCompleted = true
+			}
 			state.mu.Unlock()
 
 			deliveryErr := error(nil)
@@ -6712,6 +6739,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			return
 
 		case EventError:
+			state.mu.Lock()
+			preempted := state.directPreempted
+			as := state.agentSession
+			state.mu.Unlock()
+			if preempted {
+				sp.discard()
+				if as == nil || !as.Alive() {
+					e.cleanupInteractiveState(sessionKey, state)
+				}
+				return
+			}
 			if recoveryInput != nil && errors.Is(event.Error, ErrAgentHistoryRejected) {
 				input := recoveryInput
 				recoveryInput = nil // retry at most once for this input, even if fresh also fails
@@ -6800,6 +6838,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	}
 
 channelClosed:
+	state.mu.Lock()
+	preempted := state.directPreempted
+	state.mu.Unlock()
+	if preempted {
+		sp.discard()
+		e.cleanupInteractiveState(sessionKey, state)
+		return
+	}
 	// Channel closed - process exited unexpectedly
 	slog.Warn("agent process exited", "session_key", sessionKey)
 	if queueTurn != nil && !state.isStopped() && e.ctx.Err() == nil {

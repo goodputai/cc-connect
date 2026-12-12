@@ -106,6 +106,13 @@ func (c *queueCenter) claimDirectPreemptLocked(instance, lane string, row queueS
 			return queueSessionStop{}, active
 		}
 	}
+	if active && busyCronPrefix != nil {
+		for _, it := range matching {
+			if prefix := cronQueuePrefix(it.IdempotencyKey); prefix != "" {
+				busyCronPrefix[prefix] = true
+			}
+		}
+	}
 	if !send {
 		return queueSessionStop{}, active
 	}

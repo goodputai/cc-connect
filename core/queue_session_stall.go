@@ -193,7 +193,7 @@ func (x *queueExecutor) stopSession(ctx context.Context, req queueSessionStopReq
 	// Close the matched state through the existing stop lifecycle. Graceful
 	// cancellation can re-read the agent's current turn after the match.
 	var turnDone, backendClosed chan struct{}
-	stopped := engine.stopMatchedInteractiveSession(key, true, func(state *interactiveState) bool {
+	stopped := engine.stopMatchedInteractiveSession(key, !req.Preempt, func(state *interactiveState) bool {
 		session.mu.Lock()
 		defer session.mu.Unlock()
 		if ctx.Err() != nil || state.stopped || state.queueTurn != nil || !session.busy || session.queueItemID != "" ||
@@ -201,7 +201,7 @@ func (x *queueExecutor) stopSession(ctx context.Context, req queueSessionStopReq
 			return false
 		}
 		if req.Preempt {
-			if !isPreemptibleDirectTurnSource(session.queueTurnSource) || state.logicalSessionID != session.ID {
+			if !isPreemptibleDirectTurnSource(session.queueTurnSource) || state.logicalSessionID != session.ID || session.directPreemptDone != nil {
 				return false
 			}
 			for _, pending := range state.pendingMessages {

@@ -1065,4 +1065,307 @@ func TestQueueDirectPreemptRebaseGuards(t *testing.T) {
 			t.Fatalf("stopSession on halted group = HTTP %d %v, want 423", code, err)
 		}
 	})
+
+	t.Run("startup race blocks respawn and duplicate preempt stop", func(t *testing.T) {
+		eng, p, ag := qxEnv(t)
+		sess := eng.sessions.GetOrCreateActive(directPreemptTestKey)
+		if !sess.TryLock() {
+			t.Fatal("failed to lock test session")
+		}
+		started := time.Now().UTC().Add(-time.Second)
+		sess.setQueueTurn(started, "timer", "", 0)
+		iKey := eng.interactiveKeyForSessionKey(directPreemptTestKey)
+		oldAgentSess, err := ag.StartSession(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldState := &interactiveState{agentSession: oldAgentSess, logicalSessionID: sess.ID, stopCh: make(chan struct{})}
+		eng.interactiveMu.Lock()
+		eng.interactiveStates[iKey] = oldState
+		eng.interactiveMu.Unlock()
+
+		api := &APIServer{engines: map[string]*Engine{"test": eng}}
+		exec := newQueueExecutor(api, context.Background(), nil)
+		exec.halt = func(string) (bool, error) { return false, nil }
+
+		type stopRes struct {
+			code int
+			err  error
+		}
+		resCh := make(chan stopRes, 1)
+		go func() {
+			code, err := exec.stopSession(context.Background(), queueSessionStopRequest{
+				Project:       "test",
+				SessionKey:    directPreemptTestKey,
+				TurnStartedAt: started,
+				Preempt:       true,
+			})
+			resCh <- stopRes{code, err}
+		}()
+		waitFor(t, func() bool { return sess.isDirectPreempted() }, time.Second)
+
+		// A concurrent retry while directPreemptDone is armed must not overwrite it.
+		if code, err := exec.stopSession(context.Background(), queueSessionStopRequest{
+			Project:       "test",
+			SessionKey:    directPreemptTestKey,
+			TurnStartedAt: started,
+			Preempt:       true,
+		}); code != http.StatusConflict || !errors.Is(err, errQueueTurnChanged) {
+			t.Fatalf("duplicate stopSession = HTTP %d %v, want 409 errQueueTurnChanged", code, err)
+		}
+
+		// Direct turn arriving at startInteractiveStateWith must see directPreempted and refuse to spawn.
+		st, err := eng.startInteractiveStateWith(iKey, p, nil, sess, eng.sessions, nil, directPreemptTestKey, interactiveStartOptions{})
+		if st != nil || !errors.Is(err, errDirectTurnPreempted) {
+			t.Fatalf("startInteractiveStateWith = (%v, %v), want (nil, errDirectTurnPreempted)", st, err)
+		}
+
+		// Releasing session lock unblocks the waiting preempt stop with 202.
+		sess.Unlock()
+		res := <-resCh
+		if res.code != http.StatusAccepted || res.err != nil {
+			t.Fatalf("first stopSession = HTTP %d %v, want 202 nil", res.code, res.err)
+		}
+	})
+
+	t.Run("completed first turn does not return errDirectTurnPreempted if preempted during post-result wrapup", func(t *testing.T) {
+		eng, p, ag := qxEnv(t)
+		sess := eng.sessions.GetOrCreateActive(directPreemptTestKey)
+		iKey := eng.interactiveKeyForSessionKey(directPreemptTestKey)
+		as, err := ag.StartSession(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := &interactiveState{
+			agentSession:     as,
+			logicalSessionID: sess.ID,
+			platform:         p,
+			replyCtx:         "ctx",
+			stopCh:           make(chan struct{}),
+		}
+		eng.interactiveMu.Lock()
+		eng.interactiveStates[iKey] = state
+		eng.interactiveMu.Unlock()
+
+		sendDone := make(chan error, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- eng.processInteractiveEvents(state, sess, eng.sessions, iKey, "m1", time.Now(), nil, sendDone, "ctx")
+		}()
+
+		as.(*tfSession).events <- Event{Type: EventText, Content: "completed reply"}
+		as.(*tfSession).events <- Event{Type: EventResult, Content: "completed reply", Done: true}
+		// Wait until EventResult marks lastTurnSucceeded, then simulate preempt arriving during pendingSend wait.
+		waitFor(t, func() bool {
+			state.mu.Lock()
+			ok := state.lastTurnSucceeded
+			state.mu.Unlock()
+			return ok
+		}, time.Second)
+		state.mu.Lock()
+		state.directPreempted = true
+		state.mu.Unlock()
+		sendDone <- nil
+
+		if gotErr := <-errCh; gotErr != nil {
+			t.Fatalf("completed first turn returned %v after late preempt, want nil", gotErr)
+		}
+	})
+
+	t.Run("preempted EventError and channelClosed suppress error and partial assistant output", func(t *testing.T) {
+		for _, mode := range []string{"event_error", "channel_closed"} {
+			t.Run(mode, func(t *testing.T) {
+				eng, p, ag := qxEnv(t)
+				sess := eng.sessions.GetOrCreateActive(directPreemptTestKey)
+				iKey := eng.interactiveKeyForSessionKey(directPreemptTestKey)
+				as, err := ag.StartSession(context.Background(), "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				state := &interactiveState{
+					agentSession:     as,
+					logicalSessionID: sess.ID,
+					platform:         p,
+					replyCtx:         "ctx",
+					stopCh:           make(chan struct{}),
+				}
+				eng.interactiveMu.Lock()
+				eng.interactiveStates[iKey] = state
+				eng.interactiveMu.Unlock()
+
+				errCh := make(chan error, 1)
+				go func() {
+					errCh <- eng.processInteractiveEvents(state, sess, eng.sessions, iKey, "m1", time.Now(), nil, nil, "ctx")
+				}()
+
+				qas := as.(*tfSession)
+				qas.events <- Event{Type: EventText, Content: "partial secret output"}
+				// Mark directPreempted without closing stopCh so select deterministically takes events branch.
+				state.mu.Lock()
+				state.directPreempted = true
+				state.mu.Unlock()
+				if mode == "event_error" {
+					qas.events <- Event{Type: EventError, Error: errors.New("killed by preempt")}
+				} else {
+					_ = qas.Close()
+				}
+
+				if gotErr := <-errCh; !errors.Is(gotErr, errDirectTurnPreempted) {
+					t.Fatalf("%s returned %v, want errDirectTurnPreempted", mode, gotErr)
+				}
+				for _, h := range sess.GetHistory(10) {
+					if h.Role == "assistant" && strings.Contains(h.Content, "partial") {
+						t.Fatalf("%s leaked partial assistant output into history: %+v", mode, h)
+					}
+				}
+				if sent := p.getSent(); len(sent) != 0 {
+					t.Fatalf("%s leaked platform message on preempt: %v", mode, sent)
+				}
+			})
+		}
+	})
+
+	t.Run("queued human message upgrades TurnSource and preempt suppresses session reset notice", func(t *testing.T) {
+		eng, p, ag := qxEnv(t)
+		sess := eng.sessions.GetOrCreateActive(directPreemptTestKey)
+		if !sess.TryLock() {
+			t.Fatal("failed to lock test session")
+		}
+		defer sess.Unlock()
+		started := time.Now().UTC().Add(-time.Second)
+		sess.setQueueTurn(started, "timer", "", 0)
+		iKey := eng.interactiveKeyForSessionKey(directPreemptTestKey)
+		as, err := ag.StartSession(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := &interactiveState{
+			agentSession:     as,
+			logicalSessionID: sess.ID,
+			platform:         p,
+			replyCtx:         "ctx",
+			stopCh:           make(chan struct{}),
+		}
+		eng.interactiveMu.Lock()
+		eng.interactiveStates[iKey] = state
+		eng.interactiveMu.Unlock()
+
+		// Queue a non-mute timer message first: TurnSource must stay "timer", and preempt must not emit "session reset".
+		resTimer := eng.queueMessageForBusySessionResult(p, &Message{
+			SessionKey: directPreemptTestKey,
+			UserID:     "timer",
+			Content:    "queued timer",
+			ReplyCtx:   "ctx",
+		}, iKey)
+		if resTimer != busyQueueQueued {
+			t.Fatalf("queue timer = %v, want busyQueueQueued", resTimer)
+		}
+		if snap := eng.queueSessionSnapshot()[directPreemptTestKey]; snap.TurnSource != "timer" {
+			t.Fatalf("TurnSource after timer queue = %q, want timer", snap.TurnSource)
+		}
+
+		// Preempt stop with only queued timer message must succeed without sending "session reset".
+		api := &APIServer{engines: map[string]*Engine{"test": eng}}
+		exec := newQueueExecutor(api, context.Background(), nil)
+		exec.halt = func(string) (bool, error) { return false, nil }
+		p.clearSent()
+		doneCh := make(chan int, 1)
+		go func() {
+			code, _ := exec.stopSession(context.Background(), queueSessionStopRequest{
+				Project: "test", SessionKey: directPreemptTestKey, TurnStartedAt: started, Preempt: true,
+			})
+			doneCh <- code
+		}()
+		waitFor(t, func() bool { return sess.isDirectPreempted() }, time.Second)
+		sess.Unlock()
+		if code := <-doneCh; code != http.StatusAccepted {
+			t.Fatalf("stopSession preempt with queued timer = HTTP %d, want 202", code)
+		}
+		for _, txt := range p.getSent() {
+			if strings.Contains(txt, "session reset") {
+				t.Fatalf("preempt emitted unwanted session reset notice: %q", txt)
+			}
+		}
+
+		// Re-arm and queue a human message: TurnSource must immediately upgrade to "human".
+		if !sess.TryLock() {
+			t.Fatal("failed to re-lock test session")
+		}
+		sess.setQueueTurn(started, "timer", "", 0)
+		as2, err := ag.StartSession(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		state2 := &interactiveState{
+			agentSession:     as2,
+			logicalSessionID: sess.ID,
+			platform:         p,
+			replyCtx:         "ctx",
+			stopCh:           make(chan struct{}),
+		}
+		eng.interactiveMu.Lock()
+		eng.interactiveStates[iKey] = state2
+		eng.interactiveMu.Unlock()
+		resHuman := eng.queueMessageForBusySessionResult(p, &Message{
+			SessionKey: directPreemptTestKey,
+			UserID:     "ou_real_human",
+			Content:    "stop and look here",
+			ReplyCtx:   "ctx",
+		}, iKey)
+		if resHuman != busyQueueQueued {
+			t.Fatalf("queue human = %v, want busyQueueQueued", resHuman)
+		}
+		if snap := eng.queueSessionSnapshot()[directPreemptTestKey]; snap.TurnSource != "human" {
+			t.Fatalf("TurnSource after human queue = %q, want human", snap.TurnSource)
+		}
+	})
+
+	t.Run("active cron direct preempt reserves busyCronPrefix within same step", func(t *testing.T) {
+		e := newQCEnv(t, t.TempDir())
+		now := e.c.now()
+		started := now.Add(-5 * time.Second)
+		e.c.views = func() map[string]queueView {
+			cur := e.c.now()
+			return map[string]queueView{
+				qcLocal: {
+					Known:     true,
+					Reachable: true,
+					FetchedAt: &cur,
+					Sessions: []queueSession{
+						{
+							Project: qcProject, SessionKey: qcKey, State: "busy",
+							TurnSource: "timer", TurnStartedAt: &started, LastEventAt: &started,
+						},
+						{Project: qcProject, SessionKey: "feishu:oc_lane2:ou_u", State: "idle"},
+					},
+				},
+			}
+		}
+		e.c.stopSession = func(_ context.Context, _ string, _ queueSessionStopRequest) error {
+			return nil
+		}
+		// Earlier seq item on busy lane triggers direct preempt for cron:shared:.
+		id1 := e.mustEnqueue("cron:shared:20261212T1800", func(req *queueEnqueueRequest) { req.Preempt = true })
+		// Later seq item with same cron prefix on idle lane must NOT jump ahead in the same step.
+		lane2 := queueSource{Instance: qcLocal, Project: qcProject, SessionKey: "feishu:oc_lane2:ou_u"}
+		r2, code, err := e.c.enqueue(queueEnqueueRequest{
+			IdempotencyKey: "cron:shared:20261212T1805",
+			Title:          "cron 2",
+			Line:           "L1",
+			Owner:          "o1",
+			RegisteredBy:   "b1",
+			Prompt:         "run 2",
+			Executor:       &lane2,
+		})
+		if code != http.StatusCreated || err != nil {
+			t.Fatalf("enqueue cron 2 = HTTP %d %v", code, err)
+		}
+		e.c.step(context.Background())
+		if got1 := e.c.lookup(id1); got1.PreemptAttempts != 1 {
+			t.Fatalf("expected cron 1 to attempt preempt, got %+v", got1)
+		}
+		if got2 := e.c.lookup(r2.ID); got2.Status != queueStatusQueued {
+			t.Fatalf("same-prefix cron 2 on idle lane jumped ahead during active preempt: %s", got2.Status)
+		}
+	})
 }
