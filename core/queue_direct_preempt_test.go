@@ -1740,12 +1740,144 @@ func TestQueueDirectPreemptRebaseGuards(t *testing.T) {
 		if snap := eng.queueSessionSnapshot()[directPreemptTestKey]; snap.TurnSource != "human" {
 			t.Fatalf("TurnSource after cmdPs = %q, want human", snap.TurnSource)
 		}
+		api := &APIServer{engines: map[string]*Engine{"test": eng}}
+		qx := newQueueExecutor(api, context.Background(), nil)
+		qx.halt = func(string) (bool, error) { return false, nil }
+		if code, err := qx.stopSession(context.Background(), queueSessionStopRequest{
+			Project:       "test",
+			SessionKey:    directPreemptTestKey,
+			TurnStartedAt: started,
+			Preempt:       true,
+		}); code != http.StatusConflict || !errors.Is(err, errQueueTurnChanged) {
+			t.Fatalf("stopSession after cmdPs = HTTP %d %v, want 409 errQueueTurnChanged", code, err)
+		}
+	})
+
+	t.Run("InjectToBusySession upgrades TurnSource to human and blocks direct preempt", func(t *testing.T) {
+		eng, p, ag := qxEnv(t)
+		sessKey := "test:chat:api-inject-protect"
+		sess := eng.sessions.GetOrCreateActive(sessKey)
+		if !sess.TryLock() {
+			t.Fatal("failed to lock test session")
+		}
+		defer sess.Unlock()
+		started := time.Now().UTC().Add(-time.Second)
+		sess.setQueueTurn(started, "timer", "", time.Minute)
+		baseAS, err := ag.StartSession(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		injectAS := &deferredQueueTestSession{AgentSession: baseAS}
+		iKey := eng.interactiveKeyForSessionKey(sessKey)
+		state := &interactiveState{
+			agentSession:     injectAS,
+			logicalSessionID: sess.ID,
+			platform:         p,
+			replyCtx:         "reply",
+			stopCh:           make(chan struct{}),
+			midTurnReady:     true,
+		}
+		eng.interactiveMu.Lock()
+		eng.interactiveStates[iKey] = state
+		eng.interactiveMu.Unlock()
+
+		status, err := eng.InjectToBusySession(sessKey, "urgent operator override")
+		if err != nil || status != InjectInjected {
+			t.Fatalf("InjectToBusySession = (%q, %v), want (%q, nil)", status, err, InjectInjected)
+		}
+		if snap := eng.queueSessionSnapshot()[sessKey]; snap.TurnSource != "human" {
+			t.Fatalf("TurnSource after InjectToBusySession = %q, want human", snap.TurnSource)
+		}
+		api := &APIServer{engines: map[string]*Engine{"test": eng}}
+		qx := newQueueExecutor(api, context.Background(), nil)
+		qx.halt = func(string) (bool, error) { return false, nil }
+		if code, err := qx.stopSession(context.Background(), queueSessionStopRequest{
+			Project:       "test",
+			SessionKey:    sessKey,
+			TurnStartedAt: started,
+			Preempt:       true,
+		}); code != http.StatusConflict || !errors.Is(err, errQueueTurnChanged) {
+			t.Fatalf("stopSession after InjectToBusySession = HTTP %d %v, want 409 errQueueTurnChanged", code, err)
+		}
+	})
+
+	t.Run("speculative dispatch 409 requeue preserves Preempt for subsequent busy view", func(t *testing.T) {
+		env := newQCEnv(t, t.TempDir())
+		ctx := context.Background()
+		// Start with stale idle cached view so enqueue + step speculatively dispatch.
+		env.rows[qcProject+"\x00"+qcKey] = queueSession{Project: qcProject, SessionKey: qcKey, State: "idle"}
+		var startCalls atomic.Int32
+		env.c.startTurn = func(_ context.Context, _ string, _ queueTurnRequest) (queueTurnReport, int, error) {
+			if startCalls.Add(1) == 1 {
+				return queueTurnReport{}, http.StatusConflict, errors.New("busy")
+			}
+			return queueTurnReport{TurnID: "turn-2", StartedAt: env.c.now()}, http.StatusOK, nil
+		}
+		var preemptCalls atomic.Int32
+		env.c.stopSession = func(_ context.Context, _ string, req queueSessionStopRequest) error {
+			if req.Preempt {
+				preemptCalls.Add(1)
+			}
+			return nil
+		}
+		item, code, err := env.c.enqueue(queueEnqueueRequest{
+			IdempotencyKey: "speculative-409-preempt",
+			Title:          "preempt after stale idle 409",
+			Line:           "L1",
+			Owner:          "o1",
+			RegisteredBy:   "b1",
+			Prompt:         "preempt after stale idle 409",
+			Preempt:        true,
+			Executor:       &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
+		})
+		if err != nil || code != http.StatusCreated {
+			t.Fatalf("enqueue failed: code=%d err=%v", code, err)
+		}
+		getItem := func() *queueItem {
+			env.c.mu.Lock()
+			defer env.c.mu.Unlock()
+			if it := env.c.items[item.ID]; it != nil {
+				return it.clone()
+			}
+			return nil
+		}
+		// Step 1: speculative dispatch on stale idle view gets HTTP 409 and requeues.
+		env.c.step(ctx)
+		waitFor(t, func() bool {
+			got := getItem()
+			return got != nil && got.Status == queueStatusQueued && startCalls.Load() == 1
+		}, 2*time.Second)
+		if got := getItem(); !got.Preempt {
+			t.Fatalf("Preempt was cleared on speculative dispatch 409 requeue: %+v", got)
+		}
+		// Step 2: fleet view refreshes showing busy timer -> item must now preempt it.
+		started := env.c.now().Add(-5 * time.Second)
+		env.rows[qcProject+"\x00"+qcKey] = queueSession{
+			Project: qcProject, SessionKey: qcKey, State: "busy",
+			TurnSource: "timer", TurnStartedAt: &started, LastEventAt: &started,
+		}
+		env.c.step(ctx)
+		waitFor(t, func() bool { return preemptCalls.Load() == 1 }, 2*time.Second)
+		// Step 3: once idle again and startTurn succeeds (StartedAt != nil), Preempt must be cleared.
+		env.rows[qcProject+"\x00"+qcKey] = queueSession{Project: qcProject, SessionKey: qcKey, State: "idle"}
+		env.c.step(ctx)
+		waitFor(t, func() bool {
+			g := getItem()
+			return g != nil && g.Status == queueStatusRunning && g.StartedAt != nil
+		}, 2*time.Second)
+		if gotStarted := getItem(); gotStarted.Preempt {
+			t.Fatalf("Preempt remained true after item started: %+v", gotStarted)
+		}
 	})
 }
 
 type deferredQueueTestSession struct {
 	AgentSession
 	pending int
+}
+
+func (s *deferredQueueTestSession) SendMidTurn(string, string, []ImageAttachment, []FileAttachment) error {
+	return nil
 }
 
 func (s *deferredQueueTestSession) EnqueueMidTurn(DeferredMessage) error {
