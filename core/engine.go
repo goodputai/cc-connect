@@ -6539,6 +6539,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 			state.mu.Lock()
 			state.rotationOutcome = rotationTurnOutcome{Complete: true, Delivered: safeRotation}
+			state.queueTurn = nil
 			state.mu.Unlock()
 			if _, pending := sessions.PendingRotation(sessions.KeyForSession(session.ID), session.ID); pending {
 				return
@@ -6595,6 +6596,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				inQueuedTurn = true
 				session.setQueueTurn(turnStart, queued.userID, "", e.queueStallThreshold())
 				state.pendingMessages = state.pendingMessages[1:]
+				for _, pending := range state.pendingMessages {
+					if !isPreemptibleDirectTurnSource(pending.userID) {
+						session.protectQueueTurnWithHumanInput()
+						break
+					}
+				}
 				remainingQueue := len(state.pendingMessages)
 				state.platform = queued.platform
 				state.replyCtx = queued.replyCtx
@@ -6649,9 +6656,6 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					events = as.Events()
 				}
 
-				state.mu.Lock()
-				state.queueTurn = nil
-				state.mu.Unlock()
 				queueTurn = nil
 
 				nextSend := make(chan error, 1)
@@ -7078,7 +7082,14 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		queued := state.pendingMessages[0]
 		state.pendingMessages = state.pendingMessages[1:]
 		started := time.Now()
+		state.queueTurn = nil
 		session.setQueueTurn(started, queued.userID, "", e.queueStallThreshold())
+		for _, pending := range state.pendingMessages {
+			if !isPreemptibleDirectTurnSource(pending.userID) {
+				session.protectQueueTurnWithHumanInput()
+				break
+			}
+		}
 		cancelIdle := state.agentSessionIdleCancel
 		state.agentSessionIdleCancel = nil
 		state.agentSessionIdleToken = 0

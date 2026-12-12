@@ -669,17 +669,6 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		it.FallbackAlert = enqueueSwitchAlert
 		it.note(c.now(), queueStatusQueued, fmt.Sprintf("fallback %s -> %s (%s)", queueTargetLabel(orig), queueTargetLabel(enqueueSwitchTarget), firstEv.Reason))
 	}
-	if it.Preempt {
-		it.note(it.CreatedAt, it.Status, "direct turn preempt requested")
-		view := views[it.Instance]
-		if row, found := view.session(it.Project, it.SessionKey); view.Reachable && found &&
-			row.State == "busy" && row.ItemID == "" && isPreemptibleDirectTurnSource(row.TurnSource) &&
-			row.TurnStartedAt != nil && !row.TurnStartedAt.IsZero() {
-			// A different turn may own this lane by the first scheduling pass.
-			it.PreemptTurnStartedAt = row.TurnStartedAt
-			it.note(it.CreatedAt, it.Status, "direct turn preempt targeted "+row.TurnStartedAt.Format(time.RFC3339Nano))
-		}
-	}
 	if err := c.validateWaitsLocked(it.ID, it.WaitsOn); err != nil {
 		return queueEnqueueResponse{}, http.StatusBadRequest, err
 	}
@@ -688,6 +677,19 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 	}
 	if err := c.validateStageOrderLocked(it); err != nil {
 		return queueEnqueueResponse{}, http.StatusBadRequest, err
+	}
+	if it.Preempt {
+		it.note(it.CreatedAt, it.Status, "direct turn preempt requested")
+		if c.dependenciesDoneLocked(it.WaitsOn) {
+			view := views[it.Instance]
+			if row, found := view.session(it.Project, it.SessionKey); view.Reachable && found &&
+				row.State == "busy" && row.ItemID == "" && isPreemptibleDirectTurnSource(row.TurnSource) &&
+				row.TurnStartedAt != nil && !row.TurnStartedAt.IsZero() {
+				// A different turn may own this lane by the first scheduling pass.
+				it.PreemptTurnStartedAt = row.TurnStartedAt
+				it.note(it.CreatedAt, it.Status, "direct turn preempt targeted "+row.TurnStartedAt.Format(time.RFC3339Nano))
+			}
+		}
 	}
 	changes := []*queueItem{it}
 	if it.Follows != "" {

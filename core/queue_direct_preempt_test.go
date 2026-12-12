@@ -1368,4 +1368,176 @@ func TestQueueDirectPreemptRebaseGuards(t *testing.T) {
 			t.Fatalf("same-prefix cron 2 on idle lane jumped ahead during active preempt: %s", got2.Status)
 		}
 	})
+
+	t.Run("waits_on_blocked_preempt_defers_target_binding_until_ready", func(t *testing.T) {
+		e := newQCEnv(t, t.TempDir())
+		t1 := e.c.now().Add(-10 * time.Second)
+		t2 := e.c.now().Add(time.Minute)
+		curTurn := &t1
+		var stopped []time.Time
+		e.c.views = func() map[string]queueView {
+			cur := e.c.now()
+			return map[string]queueView{
+				qcLocal: {
+					Known:     true,
+					Reachable: true,
+					FetchedAt: &cur,
+					Sessions: []queueSession{{
+						Project: qcProject, SessionKey: qcKey, State: "busy",
+						TurnSource: "timer", TurnStartedAt: curTurn, LastEventAt: curTurn,
+					}},
+				},
+			}
+		}
+		e.c.stopSession = func(_ context.Context, _ string, req queueSessionStopRequest) error {
+			stopped = append(stopped, req.TurnStartedAt)
+			return nil
+		}
+
+		// Prerequisite A (unassigned board item, still queued).
+		dep, code, err := e.c.enqueue(queueEnqueueRequest{
+			IdempotencyKey: "dag-dep-a",
+			Title:          "dep A",
+			Line:           "L1",
+			Owner:          "o1",
+			RegisteredBy:   "b1",
+		})
+		if code != http.StatusCreated || err != nil {
+			t.Fatalf("enqueue dep A = HTTP %d %v", code, err)
+		}
+
+		// Item B waits_on A and requests Preempt while unrelated turn T1 is running.
+		waits := queueWaits{IDs: []string{dep.ID}}
+		bID := e.mustEnqueue("dag-preempt-b", func(req *queueEnqueueRequest) {
+			req.Preempt = true
+			req.WaitsOn = &waits
+		})
+		if gotB := e.c.lookup(bID); gotB.PreemptTurnStartedAt != nil {
+			t.Fatalf("waits_on blocked item bound T1 prematurely: %+v", gotB.PreemptTurnStartedAt)
+		}
+
+		// T1 finishes and later a new background turn T2 starts; now complete A.
+		curTurn = &t2
+		if _, code, err := e.c.patch(dep.ID, queuePatchRequest{
+			State:  queueStatusDone,
+			Reason: "A completed",
+		}); code != http.StatusOK || err != nil {
+			t.Fatalf("complete dep A = HTTP %d %v", code, err)
+		}
+
+		e.c.step(context.Background())
+		if len(stopped) != 1 || !stopped[0].Equal(t2) {
+			t.Fatalf("expected B to preempt T2 once A completed, stopped=%v", stopped)
+		}
+	})
+
+	t.Run("drain_pending_clears_stale_center_queue_turn_and_keeps_human_behind_timer", func(t *testing.T) {
+		eng, p, ag := qxEnv(t)
+		api := &APIServer{engines: map[string]*Engine{"test": eng}}
+		qx := newQueueExecutor(api, context.Background(), nil)
+		qx.halt = func(string) (bool, error) { return false, nil }
+		sessKey := "test:chat:drain-clear"
+		session := eng.sessions.GetOrCreateActive(sessKey)
+		started := time.Now().UTC().Add(-time.Second)
+
+		// Case 1: drainPendingMessages starts a queued timer after a center turn left state.queueTurn non-nil.
+		as1, err := ag.StartSession(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !session.TryLock() {
+			t.Fatal("failed to lock session 1")
+		}
+		state := &interactiveState{
+			agentSession:     as1,
+			logicalSessionID: session.ID,
+			platform:         p,
+			replyCtx:         "reply",
+			stopCh:           make(chan struct{}),
+			queueTurn:        &queueTurnObservation{}, // stale leftover from completed center turn
+			pendingMessages: []queuedMessage{{
+				platform:      p,
+				replyCtx:      "reply",
+				content:       "queued timer",
+				userID:        "timer",
+				messageID:     "m-timer",
+				msgSessionKey: sessKey,
+			}},
+		}
+		eng.interactiveMu.Lock()
+		eng.interactiveStates[sessKey] = state
+		eng.interactiveMu.Unlock()
+
+		// Run drainPendingMessages in background; once timer starts, stopSession must succeed (not 409).
+		drainDone := make(chan struct{})
+		go func() {
+			defer close(drainDone)
+			eng.drainPendingMessages(state, session, eng.sessions, sessKey)
+		}()
+
+		var turnStart time.Time
+		waitFor(t, func() bool {
+			r, ok := eng.queueSessionSnapshot()[sessKey]
+			if ok && r.TurnSource == "timer" && r.TurnStartedAt != nil {
+				turnStart = *r.TurnStartedAt
+				return true
+			}
+			return false
+		}, 2*time.Second)
+		code, err := qx.stopSession(context.Background(), queueSessionStopRequest{
+			Project:       "test",
+			SessionKey:    sessKey,
+			TurnStartedAt: turnStart,
+			Preempt:       true,
+		})
+		if code != http.StatusAccepted || err != nil {
+			t.Fatalf("stopSession on drained timer = HTTP %d %v, want 202", code, err)
+		}
+		<-drainDone
+
+		// Case 2: queued [timer, human] — popping timer while human remains queued keeps TurnSource="human".
+		as2, err := ag.StartSession(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessKey2 := sessKey + "-2"
+		session2 := eng.sessions.GetOrCreateActive(sessKey2)
+		if !session2.TryLock() {
+			t.Fatal("failed to lock session 2")
+		}
+		session2.setQueueTurn(started, "timer", "", time.Minute)
+		state2 := &interactiveState{
+			agentSession:     as2,
+			logicalSessionID: session2.ID,
+			platform:         p,
+			replyCtx:         "reply",
+			stopCh:           make(chan struct{}),
+			pendingMessages: []queuedMessage{
+				{platform: p, replyCtx: "reply", content: "queued timer", userID: "timer", messageID: "m1", msgSessionKey: sessKey2},
+				{platform: p, replyCtx: "reply", content: "queued human", userID: "ou_human", messageID: "m2", msgSessionKey: sessKey2},
+			},
+		}
+		eng.interactiveMu.Lock()
+		eng.interactiveStates[sessKey2] = state2
+		eng.interactiveMu.Unlock()
+
+		drainDone2 := make(chan struct{})
+		go func() {
+			defer close(drainDone2)
+			eng.drainPendingMessages(state2, session2, eng.sessions, sessKey2)
+		}()
+
+		waitFor(t, func() bool {
+			state2.mu.Lock()
+			remaining := len(state2.pendingMessages)
+			state2.mu.Unlock()
+			return remaining == 1
+		}, 2*time.Second)
+		if r := eng.queueSessionSnapshot()[sessKey2]; r.TurnSource != "human" {
+			t.Fatalf("expected TurnSource=human while human message remains queued, got %q", r.TurnSource)
+		}
+		// Clean up state2.
+		eng.stopInteractiveSession(sessKey2, p, "reply")
+		<-drainDone2
+	})
 }
