@@ -1029,4 +1029,72 @@ func TestQueueCancelRebaseGuards(t *testing.T) {
 			t.Fatalf("manual stop on fallback item switched or failed to cancel terminally: %+v", got)
 		}
 	})
+
+	t.Run("stopManualInteractiveSession matches queue side session across workspace transitions", func(t *testing.T) {
+		const sessKey = "feishu:oc_ws_stop:ou_user"
+		cases := []struct {
+			name           string
+			storedKey      string
+			interactiveKey string
+			wantStopped    bool
+		}{
+			{
+				name:           "wsA to wsB",
+				storedKey:      "wsA:" + sessKey + "#queue:q_side_1",
+				interactiveKey: "wsB:" + sessKey,
+				wantStopped:    true,
+			},
+			{
+				name:           "wsA to unbound",
+				storedKey:      "wsA:" + sessKey + "#queue:q_side_2",
+				interactiveKey: sessKey,
+				wantStopped:    true,
+			},
+			{
+				name:           "unbound to wsA",
+				storedKey:      sessKey + "#queue:q_side_3",
+				interactiveKey: "wsA:" + sessKey,
+				wantStopped:    true,
+			},
+			{
+				name:           "unrelated session negative control",
+				storedKey:      "wsA:feishu:oc_other:ou_user#queue:q_side_4",
+				interactiveKey: "wsB:" + sessKey,
+				wantStopped:    false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				eng, _, ag := qxEnv(t)
+				as, err := ag.StartSession(context.Background(), "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				obs := &queueTurnObservation{}
+				state := &interactiveState{
+					agentSession: as,
+					stopCh:       make(chan struct{}),
+					queueTurn:    obs,
+				}
+				eng.interactiveMu.Lock()
+				eng.interactiveStates[tc.storedKey] = state
+				eng.interactiveMu.Unlock()
+
+				stopped := eng.stopManualInteractiveSession(sessKey, tc.interactiveKey)
+				if stopped != tc.wantStopped {
+					t.Fatalf("stopManualInteractiveSession(%q, %q) = %v, want %v", sessKey, tc.interactiveKey, stopped, tc.wantStopped)
+				}
+				obs.mu.Lock()
+				marked := obs.manualStop
+				obs.mu.Unlock()
+				if tc.wantStopped {
+					if !marked {
+						t.Fatal("expected queueTurn observation to be marked manualStop")
+					}
+				} else if marked {
+					t.Fatal("unrelated queueTurn observation was unexpectedly marked manualStop")
+				}
+			})
+		}
+	})
 }
