@@ -1,0 +1,499 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+)
+
+const (
+	queueReasonBotNotInChat      = "bot_not_in_chat"
+	queueReasonQuotaExceeded     = "quota_exceeded"
+	queueReasonEmptyResponse     = "empty_response"
+	queueReasonExecutorUnavail   = "executor_unreachable"
+	queueReasonFallbackExhausted = "fallback_exhausted"
+	queueStandaloneQuotaMaxLen   = 400
+)
+
+type queueFallbackEvent struct {
+	At     time.Time    `json:"at"`
+	From   queueSource  `json:"from"`
+	To     *queueSource `json:"to,omitempty"`
+	Reason string       `json:"reason"`
+	Detail string       `json:"detail,omitempty"`
+}
+
+type queueNoticeRequest struct {
+	Project    string `json:"project"`
+	SessionKey string `json:"session_key"`
+	Text       string `json:"text"`
+}
+
+func isFeishuBotNotInChatError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return isFeishuBotNotInChatText(err.Error())
+}
+
+func isFeishuBotNotInChatText(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	if strings.Contains(lower, "code=230002") ||
+		strings.Contains(lower, "code: 230002") ||
+		strings.Contains(lower, `"code":230002`) ||
+		strings.Contains(lower, `"code": 230002`) ||
+		strings.Contains(lower, "bot/user can not be out of the chat") {
+		return true
+	}
+	return strings.Contains(lower, "230002") &&
+		(strings.Contains(lower, "out of the chat") || strings.Contains(lower, "not in chat") || strings.Contains(lower, "not in the chat"))
+}
+
+func isQuotaOrRateLimitText(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	for _, needle := range []string{
+		"individual quota reached",
+		"quota reached",
+		"quota exceeded",
+		"insufficient_quota",
+		"resource_exhausted",
+		"rate_limit_exceeded",
+		"rate_limit_error",
+		"rate limit exceeded",
+		"too many requests",
+		"http 429",
+		"status 429",
+		"status=429",
+		"code=429",
+		"code: 429",
+		"error 429",
+		"api error: 429",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isStandaloneQuotaError(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || len(trimmed) > queueStandaloneQuotaMaxLen {
+		return false
+	}
+	return isQuotaOrRateLimitText(trimmed)
+}
+
+func isEmptyResponseText(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	return lower == queueReasonEmptyResponse ||
+		strings.HasPrefix(lower, queueReasonEmptyResponse+":") ||
+		strings.Contains(lower, "produced an empty response")
+}
+
+// cronFallbackReason classifies a failure reason/detail into a canonical fallback
+// trigger category. Returns ("", false) when the failure should not trigger failover.
+func cronFallbackReason(reason, detail string) (string, bool) {
+	r := strings.TrimSpace(reason)
+	rLower := strings.ToLower(r)
+	switch {
+	case rLower == queueReasonBotNotInChat || isFeishuBotNotInChatText(r) || isFeishuBotNotInChatText(detail):
+		return queueReasonBotNotInChat, true
+	case rLower == queueReasonQuotaExceeded || isQuotaOrRateLimitText(r) || isQuotaOrRateLimitText(detail):
+		return queueReasonQuotaExceeded, true
+	case isEmptyResponseText(r) || isEmptyResponseText(detail):
+		return queueReasonEmptyResponse, true
+	case rLower == "agent_process_exited" && strings.TrimSpace(detail) == "":
+		return queueReasonEmptyResponse, true
+	case rLower == queueReasonExecutorUnavail ||
+		rLower == "dispatch_failed" ||
+		rLower == "lost-finish: executor unreachable" ||
+		rLower == "lost-finish: executor unknown" ||
+		rLower == "session_not_found" ||
+		rLower == "executor_unavailable" ||
+		strings.HasPrefix(rLower, "rejected by executor:"):
+		return queueReasonExecutorUnavail, true
+	default:
+		return "", false
+	}
+}
+
+func queueTargetEqual(a, b queueSource) bool {
+	return a.Instance == b.Instance && a.Project == b.Project && a.SessionKey == b.SessionKey
+}
+
+func queueTargetLabel(src queueSource) string {
+	return fmt.Sprintf("%s/%s", src.Instance, src.Project)
+}
+
+func validateQueueFallbackExecutors(primary *queueSource, fallbacks []queueSource) error {
+	if len(fallbacks) == 0 {
+		return nil
+	}
+	if primary == nil || !queueTargetValid(primary) {
+		return errors.New("fallback_executors requires a valid primary executor")
+	}
+	seen := make([]queueSource, 0, len(fallbacks)+1)
+	seen = append(seen, *primary)
+	for i, fb := range fallbacks {
+		if !queueTargetValid(&fb) {
+			return fmt.Errorf("fallback_executors[%d] requires instance, project and session_key", i)
+		}
+		for _, prev := range seen {
+			if queueTargetEqual(prev, fb) {
+				return fmt.Errorf("fallback_executors[%d] duplicates an earlier executor target (%s)", i, queueTargetLabel(fb))
+			}
+		}
+		seen = append(seen, fb)
+	}
+	return nil
+}
+
+func (it *queueItem) fallbackCandidates() []queueSource {
+	primary := it.PrimaryExecutor
+	if primary == nil {
+		primary = it.Executor
+	}
+	if primary == nil {
+		return nil
+	}
+	out := make([]queueSource, 0, 1+len(it.FallbackExecutors))
+	out = append(out, *primary)
+	out = append(out, it.FallbackExecutors...)
+	return out
+}
+
+func (it *queueItem) hasFallback() bool {
+	return len(it.FallbackExecutors) > 0
+}
+
+func (it *queueItem) fallbackLabel() string {
+	if s := strings.TrimSpace(it.Title); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(it.Line); s != "" {
+		return s
+	}
+	return it.ID
+}
+
+func formatFallbackSwitchAlert(it *queueItem, from, to queueSource, reason, detail string) string {
+	why := reason
+	if d := strings.TrimSpace(detail); d != "" && !strings.EqualFold(d, reason) {
+		why = fmt.Sprintf("%s: %s", reason, truncateQueueTail(d, 160))
+	}
+	return fmt.Sprintf("【定时任务降级】%s (%s) 主实例 %s 失败（%s），已自动切换至备用实例 %s 执行。",
+		it.fallbackLabel(), it.ID, queueTargetLabel(from), why, queueTargetLabel(to))
+}
+
+func formatFallbackExhaustedAlert(it *queueItem, history []queueFallbackEvent) string {
+	parts := make([]string, 0, len(history))
+	for _, ev := range history {
+		entry := fmt.Sprintf("%s(%s)", queueTargetLabel(ev.From), ev.Reason)
+		if d := strings.TrimSpace(ev.Detail); d != "" && !strings.EqualFold(d, ev.Reason) {
+			entry = fmt.Sprintf("%s(%s: %s)", queueTargetLabel(ev.From), ev.Reason, truncateQueueTail(d, 100))
+		}
+		parts = append(parts, entry)
+	}
+	return fmt.Sprintf("【定时任务全链路失败】%s (%s) 主备实例均执行失败：%s",
+		it.fallbackLabel(), it.ID, strings.Join(parts, " -> "))
+}
+
+func truncateQueueTail(s string, maxBytes int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	return s[:maxBytes] + "..."
+}
+
+// checkFallbackCandidate evaluates whether a single executor target is healthy
+// and ready to run. It returns http.StatusLocked when the target group is halted
+// so callers never bypass stop-group-work via fallback.
+func (c *queueCenter) checkFallbackCandidate(it *queueItem, views map[string]queueView, src *queueSource, allowProbe bool) (int, string, error) {
+	halted, err := c.halt(src.SessionKey)
+	if err != nil {
+		return http.StatusServiceUnavailable, "halt_check_failed", errors.New("cannot check group stop marker")
+	}
+	if halted {
+		return http.StatusLocked, "group_halted", errors.New("group is stopped")
+	}
+	view, known := views[src.Instance]
+	if !known || !view.Known {
+		return http.StatusNotFound, queueReasonExecutorUnavail, errors.New("instance not found")
+	}
+	if !view.Reachable {
+		return http.StatusServiceUnavailable, queueReasonExecutorUnavail, errors.New("executor unreachable")
+	}
+	if _, ok := view.session(src.Project, src.SessionKey); ok {
+		return http.StatusOK, "", nil
+	}
+	if allowProbe && c.probeInboundTarget != nil &&
+		(strings.HasPrefix(it.IdempotencyKey, "bot:") || cronQueuePrefix(it.IdempotencyKey) != "") {
+		found, probeErr := c.probeInboundTarget(src)
+		if probeErr != nil {
+			return http.StatusServiceUnavailable, queueReasonExecutorUnavail, fmt.Errorf("inbound executor session lookup: %w", probeErr)
+		}
+		if found {
+			return http.StatusOK, "", nil
+		}
+	}
+	return http.StatusNotFound, "session_not_found", errQueueSessionNotFound
+}
+
+// selectEnqueueFallbackTarget picks the first healthy candidate in
+// [primary, fallback_executors...] during enqueue.
+// Returns (selectedIdx, history, allUnavailable, httpCode, err).
+// When allUnavailable is true, err is nil and history contains the failure
+// reason for every candidate so enqueue can persist a visible failed item.
+func (c *queueCenter) selectEnqueueFallbackTarget(it *queueItem, views map[string]queueView) (int, []queueFallbackEvent, bool, int, error) {
+	candidates := it.fallbackCandidates()
+	now := c.now()
+	var events []queueFallbackEvent
+	for idx := range candidates {
+		cand := candidates[idx]
+		code, reason, err := c.checkFallbackCandidate(it, views, &cand, true)
+		if code == http.StatusLocked {
+			return -1, nil, false, http.StatusLocked, err
+		}
+		if err == nil {
+			if idx > 0 {
+				to := cand
+				for i := range events {
+					if i == len(events)-1 {
+						events[i].To = &to
+					}
+				}
+			}
+			return idx, events, false, http.StatusOK, nil
+		}
+		events = append(events, queueFallbackEvent{
+			At:     now,
+			From:   cand,
+			Reason: reason,
+			Detail: err.Error(),
+		})
+	}
+	return -1, events, true, http.StatusServiceUnavailable, nil
+}
+
+// failOrFallbackLocked either switches a fallback-enabled item to its next
+// healthy executor or commits terminal exhaustion with visible failure alerts.
+// Must be called with c.mu held. Returns (handled, err).
+func (c *queueCenter) failOrFallbackLocked(it *queueItem, views map[string]queueView, triggerReason, detail, tail, replyMsgID string) (bool, error) {
+	if !it.hasFallback() {
+		return false, nil
+	}
+	canonical, ok := cronFallbackReason(triggerReason, detail)
+	if !ok {
+		return false, nil
+	}
+	now := c.now()
+	from := *it.Executor
+	next := it.clone()
+	if next.PrimaryExecutor == nil {
+		orig := from
+		next.PrimaryExecutor = &orig
+	}
+	// Clear per-attempt runtime fields before deciding switch vs exhaustion.
+	next.DispatchedAt, next.StartedAt, next.ExecutionStartedAt = nil, nil, nil
+	next.TurnID, next.Attempt = "", ""
+	next.RestartPending, next.CheckRestart = false, false
+	next.CoalescedCompletions = nil
+	next.clearStall()
+
+	var skipped []queueFallbackEvent
+	skipped = append(skipped, queueFallbackEvent{
+		At:     now,
+		From:   from,
+		Reason: canonical,
+		Detail: truncateQueueTail(firstNonEmpty(detail, triggerReason), 240),
+	})
+
+	for idx := it.FallbackIndex + 1; idx <= len(it.FallbackExecutors); idx++ {
+		cand := it.FallbackExecutors[idx-1]
+		code, skipReason, checkErr := c.checkFallbackCandidate(next, views, &cand, false)
+		if code == http.StatusLocked {
+			// Respect group stop marker: never bypass halt via fallback.
+			next.FallbackHistory = append(next.FallbackHistory, skipped...)
+			haltReason := "fallback aborted: group is stopped"
+			next = c.failedItem(next, haltReason)
+			next.FallbackAlert = haltReason
+			if tail != "" {
+				next.Tail = finalReplyTail(tail)
+			}
+			if replyMsgID != "" {
+				next.ReplyMessageID = replyMsgID
+			}
+			err := c.finishLocked(next, haltReason)
+			return true, err
+		}
+		if checkErr != nil {
+			skipped = append(skipped, queueFallbackEvent{
+				At:     now,
+				From:   cand,
+				Reason: skipReason,
+				Detail: checkErr.Error(),
+			})
+			continue
+		}
+		// Found healthy fallback target!
+		to := cand
+		skipped[len(skipped)-1].To = &to
+		next.FallbackHistory = append(next.FallbackHistory, skipped...)
+		next.FallbackIndex = idx
+		next.assign(&to)
+		next.Status = queueStatusQueued
+		next.Result = ""
+		next.FinishedAt = nil
+		next.LastError = ""
+		next.Reason = ""
+		alert := formatFallbackSwitchAlert(next, from, to, canonical, detail)
+		next.FallbackAlert = alert
+		next.note(now, queueStatusQueued, fmt.Sprintf("fallback %s -> %s (%s)", queueTargetLabel(from), queueTargetLabel(to), canonical))
+		if err := c.commitLocked("fallback switched", next); err != nil {
+			return true, err
+		}
+		slog.Warn("queue cron fallback switched",
+			"item_id", next.ID,
+			"from", queueTargetLabel(from),
+			"to", queueTargetLabel(to),
+			"reason", canonical,
+			"detail", truncateQueueTail(detail, 160),
+		)
+		c.signal()
+		mute := next.Visible != nil && next.Visible.Mute
+		c.emitFallbackAlertLocked(next, alert, []queueSource{to}, mute)
+		return true, nil
+	}
+
+	// Exhausted all fallback executors.
+	next.FallbackHistory = append(next.FallbackHistory, skipped...)
+	alert := formatFallbackExhaustedAlert(next, next.FallbackHistory)
+	next.FallbackAlert = alert
+	next = c.failedItem(next, alert)
+	if tail != "" {
+		next.Tail = finalReplyTail(tail)
+	}
+	if replyMsgID != "" {
+		next.ReplyMessageID = replyMsgID
+	}
+	if err := c.finishLocked(next, alert); err != nil {
+		return true, err
+	}
+	slog.Error("queue cron fallback exhausted",
+		"item_id", next.ID,
+		"alert", alert,
+	)
+	targets := c.reachableAlertTargetsLocked(next, views)
+	mute := next.Visible != nil && next.Visible.Mute
+	c.emitFallbackAlertLocked(next, alert, targets, mute)
+	return true, nil
+}
+
+func (c *queueCenter) reachableAlertTargetsLocked(it *queueItem, views map[string]queueView) []queueSource {
+	botNotInChat := make(map[string]bool)
+	for _, ev := range it.FallbackHistory {
+		if ev.Reason == queueReasonBotNotInChat {
+			botNotInChat[queueTargetLabel(ev.From)+"\x00"+ev.From.SessionKey] = true
+		}
+	}
+	var out []queueSource
+	for _, cand := range it.fallbackCandidates() {
+		key := queueTargetLabel(cand) + "\x00" + cand.SessionKey
+		if botNotInChat[key] {
+			continue
+		}
+		if view, ok := views[cand.Instance]; ok && view.Reachable {
+			if _, hasSession := view.session(cand.Project, cand.SessionKey); hasSession {
+				out = append(out, cand)
+			}
+		}
+	}
+	return out
+}
+
+func (c *queueCenter) emitFallbackAlertLocked(it *queueItem, alert string, targets []queueSource, mute bool) {
+	itemID := it.ID
+	if c.stallNotifySession != "" && c.notify != nil {
+		sessionKey := c.stallNotifySession
+		c.spawn(func() { c.notify(sessionKey, alert) })
+	}
+	if mute || len(targets) == 0 || c.notifyFallback == nil {
+		return
+	}
+	copied := append([]queueSource(nil), targets...)
+	c.spawn(func() {
+		for _, target := range copied {
+			if err := c.notifyFallback(target, alert); err == nil {
+				return
+			} else {
+				slog.Warn("queue fallback alert delivery failed", "item_id", itemID, "target", queueTargetLabel(target), "error", err)
+			}
+		}
+	})
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func (s *APIServer) handleSessionNotice(w http.ResponseWriter, r *http.Request) {
+	var req queueNoticeRequest
+	if !decodeQueueJSON(w, r, &req) {
+		return
+	}
+	if req.Project == "" || req.SessionKey == "" || strings.TrimSpace(req.Text) == "" {
+		queueHTTPError(w, http.StatusBadRequest, errors.New("project, session_key and text are required"))
+		return
+	}
+	if err := s.postSessionNotice(r.Context(), req.Project, req.SessionKey, req.Text); err != nil {
+		queueHTTPError(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *APIServer) postSessionNotice(ctx context.Context, project, sessionKey, text string) error {
+	s.mu.RLock()
+	engine := s.engines[project]
+	s.mu.RUnlock()
+	if engine == nil {
+		return errors.New("project not found")
+	}
+	return engine.sendRestartNotice(ctx, sessionKey, text)
+}
+
+func (p *queueRemote) postSessionNotice(ctx context.Context, target queueSource, text string) error {
+	res, err := p.postJSON(ctx, "/x/sessions/notice", queueNoticeRequest{
+		Project:    target.Project,
+		SessionKey: target.SessionKey,
+		Text:       text,
+	})
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("executor returned HTTP %d", res.StatusCode)
+	}
+	return nil
+}

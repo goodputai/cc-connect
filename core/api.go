@@ -336,20 +336,23 @@ func (s *APIServer) handleSessions(w http.ResponseWriter, r *http.Request) {
 
 // CronAddRequest is the JSON body for POST /cron/add.
 type CronAddRequest struct {
-	Project            string `json:"project"`
-	SessionKey         string `json:"session_key"`
-	CronExpr           string `json:"cron_expr"`
-	Prompt             string `json:"prompt"`
-	Exec               string `json:"exec"`
-	WorkDir            string `json:"work_dir"`
-	Description        string `json:"description"`
-	Silent             *bool  `json:"silent,omitempty"`
-	Mute               bool   `json:"mute,omitempty"`
-	QueueDispatch      bool   `json:"queue_dispatch,omitempty"`
-	QueueBoardSnapshot string `json:"queue_board_snapshot,omitempty"`
-	SessionMode        string `json:"session_mode,omitempty"`
-	Mode               string `json:"mode,omitempty"`
-	TimeoutMins        *int   `json:"timeout_mins,omitempty"`
+	Project            string       `json:"project"`
+	SessionKey         string       `json:"session_key"`
+	CronExpr           string       `json:"cron_expr"`
+	Prompt             string       `json:"prompt"`
+	Exec               string       `json:"exec"`
+	WorkDir            string       `json:"work_dir"`
+	Description        string       `json:"description"`
+	Silent             *bool        `json:"silent,omitempty"`
+	Mute               bool         `json:"mute,omitempty"`
+	QueueDispatch      bool         `json:"queue_dispatch,omitempty"`
+	QueueBoardSnapshot string       `json:"queue_board_snapshot,omitempty"`
+	PrimaryExecutor    *CronTarget  `json:"primary_executor,omitempty"`
+	FallbackExecutors  []CronTarget `json:"fallback_executors,omitempty"`
+	FallbackKey        string       `json:"fallback_key,omitempty"`
+	SessionMode        string       `json:"session_mode,omitempty"`
+	Mode               string       `json:"mode,omitempty"`
+	TimeoutMins        *int         `json:"timeout_mins,omitempty"`
 }
 
 func (req CronAddRequest) newJob(project, sessionKey string) *CronJob {
@@ -367,6 +370,9 @@ func (req CronAddRequest) newJob(project, sessionKey string) *CronJob {
 		Mute:               req.Mute,
 		QueueDispatch:      req.QueueDispatch,
 		QueueBoardSnapshot: req.QueueBoardSnapshot,
+		PrimaryExecutor:    req.PrimaryExecutor,
+		FallbackExecutors:  append([]CronTarget(nil), req.FallbackExecutors...),
+		FallbackKey:        strings.TrimSpace(req.FallbackKey),
 		SessionMode:        NormalizeCronSessionMode(req.SessionMode),
 		Mode:               req.Mode,
 		TimeoutMins:        req.TimeoutMins,

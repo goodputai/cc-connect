@@ -78,6 +78,12 @@ func queueFinishStatus(status, reason, content string) (string, string) {
 		content = stripped
 	}
 	content = strings.TrimSpace(content)
+	if isStandaloneQuotaError(content) {
+		if reason = strings.TrimSpace(reason); reason != "" {
+			return queueReportFailed, queueReasonQuotaExceeded + ": " + reason
+		}
+		return queueReportFailed, queueReasonQuotaExceeded
+	}
 	if content != "" && !isSilentReply(content) {
 		placeholder := false
 		for _, translated := range messages[MsgEmptyResponse] {
@@ -279,6 +285,12 @@ func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager
 		// Feishu resolves literal @names as well as native mention markup.
 		plain := strings.NewReplacer("@", "＠", "<", "＜").Replace(req.Prompt)
 		if err := platform.Send(engine.ctx, replyCtx, plain); err != nil {
+			if isFeishuBotNotInChatError(err) {
+				slog.Warn("queue prompt copy failed: bot not in chat", "item_id", req.ItemID, "error", err)
+				session.Unlock()
+				observation.finish(queueReportFailed, queueReasonBotNotInChat, err.Error())
+				return
+			}
 			slog.Warn("queue prompt copy failed", "item_id", req.ItemID, "error", err)
 		}
 	}

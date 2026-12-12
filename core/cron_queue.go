@@ -75,14 +75,44 @@ func (e *Engine) cronAgentPrompt(prompt string) string {
 
 func (e *Engine) tryQueueCron(job *CronJob, triggeredAt time.Time) (bool, error) {
 	queue := e.cronQueue.Load()
+	hasFallbackCfg := job.PrimaryExecutor != nil || len(job.FallbackExecutors) > 0
 	if queue == nil || queue.instance == "" {
+		if hasFallbackCfg {
+			return true, fmt.Errorf("cron %s fallback requires configured queue executor instance", job.ID)
+		}
 		slog.Warn("cron: queue unavailable; executing locally", "job", job.ID, "reason", "queue executor instance not configured")
 		return false, nil
 	}
-	// Register a lane before enqueueing, including jobs that run before the
-	// first chat message after a restart.
-	_, manager := e.sessionContextForKey(job.SessionKey)
-	manager.GetOrCreateActive(job.SessionKey)
+	primary := &queueSource{Instance: queue.instance, Project: job.Project, SessionKey: job.SessionKey}
+	if job.PrimaryExecutor != nil {
+		primary = &queueSource{
+			Instance:   job.PrimaryExecutor.Instance,
+			Project:    job.PrimaryExecutor.Project,
+			SessionKey: job.PrimaryExecutor.SessionKey,
+		}
+	}
+	fallbacks := make([]queueSource, 0, len(job.FallbackExecutors))
+	localTargetKey := ""
+	if primary.Instance == queue.instance && primary.Project == job.Project {
+		localTargetKey = primary.SessionKey
+	}
+	for _, fb := range job.FallbackExecutors {
+		fallbacks = append(fallbacks, queueSource{
+			Instance:   fb.Instance,
+			Project:    fb.Project,
+			SessionKey: fb.SessionKey,
+		})
+		if localTargetKey == "" && fb.Instance == queue.instance && fb.Project == job.Project {
+			localTargetKey = fb.SessionKey
+		}
+	}
+	// Register a local lane before enqueueing if this instance is primary or a
+	// fallback candidate, including jobs that run before the first chat message
+	// after a restart.
+	if localTargetKey != "" {
+		_, manager := e.sessionContextForKey(localTargetKey)
+		manager.GetOrCreateActive(localTargetKey)
+	}
 	silent := job.Silent != nil && *job.Silent
 	newSession := job.UsesNewSessionPerRun()
 	if e.cronScheduler != nil {
@@ -93,10 +123,15 @@ func (e *Engine) tryQueueCron(job *CronJob, triggeredAt time.Time) (bool, error)
 	if title == "" {
 		title, _, _ = strings.Cut(strings.TrimSpace(job.Prompt), "\n")
 	}
-	line := "cron:" + job.ID
+	cronKey := job.ID
+	if k := strings.TrimSpace(job.FallbackKey); k != "" {
+		cronKey = k
+	}
+	line := "cron:" + cronKey
 	req := queueEnqueueRequest{
-		IdempotencyKey: line + ":" + triggeredAt.UTC().Format(cronQueueMinute),
-		Executor:       &queueSource{Instance: queue.instance, Project: job.Project, SessionKey: job.SessionKey},
+		IdempotencyKey:    line + ":" + triggeredAt.UTC().Format(cronQueueMinute),
+		Executor:          primary,
+		FallbackExecutors: fallbacks,
 		// Patrols can read queued P2 receipts in the same turn.
 		Priority: "P1", Prompt: e.cronAgentPrompt(job.Prompt), Title: title, Line: line,
 		BoardSnapshot: job.QueueBoardSnapshot, NewSession: newSession,
@@ -104,6 +139,11 @@ func (e *Engine) tryQueueCron(job *CronJob, triggeredAt time.Time) (bool, error)
 	}
 	report, status, err := queue.enqueue(e.ctx, req)
 	if err == nil {
+		if report.Error != "" {
+			msg := firstNonEmpty(report.FallbackAlert, report.Error)
+			slog.Error("cron: fallback exhausted at enqueue", "job", job.ID, "item_id", report.ID, "error", msg)
+			return true, fmt.Errorf("cron %s failed (%s): %s", job.ID, report.ID, msg)
+		}
 		slog.Info("cron: queued", "job", job.ID, "item_id", report.ID, "reused", status == http.StatusOK)
 		return true, nil
 	}
@@ -111,6 +151,14 @@ func (e *Engine) tryQueueCron(job *CronJob, triggeredAt time.Time) (bool, error)
 		return true, e.ctx.Err()
 	}
 	if status == 0 || status >= http.StatusInternalServerError {
+		// Never silently execute locally on a non-primary mirror/fallback job
+		// when the queue center is unreachable; doing so risks split-brain double runs.
+		if hasFallbackCfg && primary.Instance != queue.instance {
+			return true, fmt.Errorf("enqueue cron %s: queue center unavailable (refusing uncoordinated local fallback): %w", job.ID, err)
+		}
+		if hasFallbackCfg {
+			return true, fmt.Errorf("enqueue cron %s: queue center unavailable for fallback-managed job: %w", job.ID, err)
+		}
 		slog.Warn("cron: queue unavailable; executing locally", "job", job.ID, "error", err)
 		return false, nil
 	}
@@ -122,12 +170,22 @@ func (e *Engine) tryQueueCron(job *CronJob, triggeredAt time.Time) (bool, error)
 func (c *queueCenter) reuseCronLocked(it *queueItem, lane []*queueItem, prefix string) (*queueItem, error) {
 	key := it.IdempotencyKey
 	for _, current := range c.items {
-		if current.lane() == it.lane() && current.CronCoveredThrough >= key &&
+		sameScope := current.lane() == it.lane() || it.hasFallback() || current.hasFallback()
+		if sameScope && current.CronCoveredThrough >= key &&
 			current.IdempotencyKey < key && cronQueuePrefix(current.IdempotencyKey) == prefix {
 			return current, nil
 		}
 	}
-	for _, pending := range lane {
+	candidates := lane
+	if it.hasFallback() {
+		candidates = make([]*queueItem, 0, len(c.items))
+		for _, item := range c.items {
+			if cronQueuePrefix(item.IdempotencyKey) == prefix {
+				candidates = append(candidates, item)
+			}
+		}
+	}
+	for _, pending := range candidates {
 		if pending.Kind != queueKindOrder || pending.StartedAt != nil || pending.ExecutionStartedAt != nil ||
 			cronQueuePrefix(pending.IdempotencyKey) != prefix || !c.queueItemDispatchableLocked(pending) {
 			continue

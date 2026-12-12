@@ -60,37 +60,42 @@ type queueEvent struct {
 }
 
 type queueItem struct {
-	ID                 string        `json:"id"`
-	IdempotencyKey     string        `json:"idempotency_key"`
-	Kind               string        `json:"kind"`
-	Instance           string        `json:"instance,omitempty"`
-	Project            string        `json:"project,omitempty"`
-	SessionKey         string        `json:"session_key,omitempty"`
-	NewSession         bool          `json:"new_session"`
-	Executor           *queueSource  `json:"executor"`
-	Priority           string        `json:"priority"`
-	Prompt             string        `json:"prompt"`
-	Source             *queueSource  `json:"source,omitempty"`
-	WakeSourceOnFinish bool          `json:"wake_source_on_finish"`
-	Coalesce           bool          `json:"coalesce,omitempty"`
-	Visible            *queueVisible `json:"visible,omitempty"`
-	Title              string        `json:"title,omitempty"`
-	Line               string        `json:"line,omitempty"`
-	Board              string        `json:"board,omitempty"`
-	BoardSnapshot      string        `json:"board_snapshot,omitempty"`
-	Owner              string        `json:"owner,omitempty"`
-	RegisteredBy       string        `json:"by,omitempty"`
-	SourceRef          string        `json:"source_ref,omitempty"`
-	Due                string        `json:"due,omitempty"`
-	WaitsOn            *queueWaits   `json:"waits_on,omitempty"`
-	WaitsSince         *time.Time    `json:"waits_since,omitempty"`
-	Evidence           []string      `json:"evidence,omitempty"`
-	LastError          string        `json:"last_error,omitempty"`
-	Stalled            bool          `json:"stalled,omitempty"`
-	LastEventAt        *time.Time    `json:"last_event_at,omitempty"`
-	Attempts           int           `json:"attempts,omitempty"`
-	RetryHeld          bool          `json:"retry_held,omitempty"`
-	StopRequestedAt    *time.Time    `json:"stop_requested_at,omitempty"`
+	ID                 string               `json:"id"`
+	IdempotencyKey     string               `json:"idempotency_key"`
+	Kind               string               `json:"kind"`
+	Instance           string               `json:"instance,omitempty"`
+	Project            string               `json:"project,omitempty"`
+	SessionKey         string               `json:"session_key,omitempty"`
+	NewSession         bool                 `json:"new_session"`
+	Executor           *queueSource         `json:"executor"`
+	PrimaryExecutor    *queueSource         `json:"primary_executor,omitempty"`
+	FallbackExecutors  []queueSource        `json:"fallback_executors,omitempty"`
+	FallbackIndex      int                  `json:"fallback_index,omitempty"`
+	FallbackHistory    []queueFallbackEvent `json:"fallback_history,omitempty"`
+	FallbackAlert      string               `json:"fallback_alert,omitempty"`
+	Priority           string               `json:"priority"`
+	Prompt             string               `json:"prompt"`
+	Source             *queueSource         `json:"source,omitempty"`
+	WakeSourceOnFinish bool                 `json:"wake_source_on_finish"`
+	Coalesce           bool                 `json:"coalesce,omitempty"`
+	Visible            *queueVisible        `json:"visible,omitempty"`
+	Title              string               `json:"title,omitempty"`
+	Line               string               `json:"line,omitempty"`
+	Board              string               `json:"board,omitempty"`
+	BoardSnapshot      string               `json:"board_snapshot,omitempty"`
+	Owner              string               `json:"owner,omitempty"`
+	RegisteredBy       string               `json:"by,omitempty"`
+	SourceRef          string               `json:"source_ref,omitempty"`
+	Due                string               `json:"due,omitempty"`
+	WaitsOn            *queueWaits          `json:"waits_on,omitempty"`
+	WaitsSince         *time.Time           `json:"waits_since,omitempty"`
+	Evidence           []string             `json:"evidence,omitempty"`
+	LastError          string               `json:"last_error,omitempty"`
+	Stalled            bool                 `json:"stalled,omitempty"`
+	LastEventAt        *time.Time           `json:"last_event_at,omitempty"`
+	Attempts           int                  `json:"attempts,omitempty"`
+	RetryHeld          bool                 `json:"retry_held,omitempty"`
+	StopRequestedAt    *time.Time           `json:"stop_requested_at,omitempty"`
 	// A transport failure can be reported before the deadline; a rejected stale
 	// request instead waits for a fresh event before it can be retried.
 	StopFailed            bool                 `json:"stop_failed,omitempty"`
@@ -166,6 +171,8 @@ func (it *queueItem) clone() *queueItem {
 	c.History = append([]queueEvent(nil), it.History...)
 	c.Evidence = append([]string(nil), it.Evidence...)
 	c.Steers = append([]queueSteerRecord(nil), it.Steers...)
+	c.FallbackExecutors = append([]queueSource(nil), it.FallbackExecutors...)
+	c.FallbackHistory = append([]queueFallbackEvent(nil), it.FallbackHistory...)
 	c.WaitsOn = it.WaitsOn.clone()
 	c.LinearOrder = append([]string(nil), it.LinearOrder...)
 	c.SoloEvidence = it.SoloEvidence.clone()
@@ -181,28 +188,29 @@ func (it *queueItem) assign(executor *queueSource) {
 }
 
 type queueEnqueueRequest struct {
-	IdempotencyKey     string        `json:"idempotency_key"`
-	Instance           string        `json:"instance"`
-	Project            string        `json:"project"`
-	SessionKey         string        `json:"session_key"`
-	Executor           *queueSource  `json:"executor"`
-	NewSession         bool          `json:"new_session"`
-	Priority           string        `json:"priority"`
-	Prompt             string        `json:"prompt"`
-	Source             *queueSource  `json:"source"`
-	WakeSourceOnFinish bool          `json:"wake_source_on_finish"`
-	Coalesce           bool          `json:"coalesce,omitempty"`
-	Board              *queueBoard   `json:"board"`
-	BoardSnapshot      string        `json:"board_snapshot,omitempty"`
-	Visible            *queueVisible `json:"visible"`
-	Title              string        `json:"title"`
-	Line               string        `json:"line"`
-	Batch              string        `json:"batch"`
-	Due                string        `json:"due"`
-	Owner              string        `json:"owner"`
-	RegisteredBy       string        `json:"by"`
-	SourceRef          string        `json:"source_ref"`
-	WaitsOn            *queueWaits   `json:"waits_on"`
+	IdempotencyKey     string             `json:"idempotency_key"`
+	Instance           string             `json:"instance"`
+	Project            string             `json:"project"`
+	SessionKey         string             `json:"session_key"`
+	Executor           *queueSource       `json:"executor"`
+	FallbackExecutors  []queueSource      `json:"fallback_executors,omitempty"`
+	NewSession         bool               `json:"new_session"`
+	Priority           string             `json:"priority"`
+	Prompt             string             `json:"prompt"`
+	Source             *queueSource       `json:"source"`
+	WakeSourceOnFinish bool               `json:"wake_source_on_finish"`
+	Coalesce           bool               `json:"coalesce,omitempty"`
+	Board              *queueBoard        `json:"board"`
+	BoardSnapshot      string             `json:"board_snapshot,omitempty"`
+	Visible            *queueVisible      `json:"visible"`
+	Title              string             `json:"title"`
+	Line               string             `json:"line"`
+	Batch              string             `json:"batch"`
+	Due                string             `json:"due"`
+	Owner              string             `json:"owner"`
+	RegisteredBy       string             `json:"by"`
+	SourceRef          string             `json:"source_ref"`
+	WaitsOn            *queueWaits        `json:"waits_on"`
 	Evidence           []string           `json:"evidence"`
 	Follows            string             `json:"follows"`
 	Stage              string             `json:"stage,omitempty"`
@@ -214,11 +222,13 @@ type queueEnqueueRequest struct {
 }
 
 type queueEnqueueResponse struct {
-	ID       string `json:"id"`
-	Status   string `json:"status"`
-	Position int    `json:"position"`
-	Stalled  bool   `json:"stalled,omitempty"`
-	Code     string `json:"code,omitempty"`
+	ID            string `json:"id"`
+	Status        string `json:"status"`
+	Position      int    `json:"position"`
+	Stalled       bool   `json:"stalled,omitempty"`
+	Code          string `json:"code,omitempty"`
+	Error         string `json:"error,omitempty"`
+	FallbackAlert string `json:"fallback_alert,omitempty"`
 }
 
 func (r queueEnqueueResponse) MarshalJSON() ([]byte, error) {
@@ -274,6 +284,7 @@ type queueCenter struct {
 	resumeAfterRestart                                bool
 	disableAppend, disableQueueBrief, disableTakeover bool
 	notifyRestartLimit                                func(queueSource, string)
+	notifyFallback                                    func(queueSource, string) error
 	sessionStalls                                     map[string]queueSessionStall
 	stallAfter                                        time.Duration
 	stopAfter                                         time.Duration
@@ -417,7 +428,13 @@ func (c *queueCenter) positionLocked(it *queueItem) int {
 }
 
 func (c *queueCenter) enqueueResponseLocked(it *queueItem, views map[string]queueView) queueEnqueueResponse {
-	res := queueEnqueueResponse{ID: it.ID, Status: it.Status, Position: c.positionLocked(it)}
+	res := queueEnqueueResponse{
+		ID:            it.ID,
+		Status:        it.Status,
+		Position:      c.positionLocked(it),
+		Error:         it.LastError,
+		FallbackAlert: it.FallbackAlert,
+	}
 	if it.Status == queueStatusQueued && it.Executor != nil && c.targetStalledLocked(it.Executor, views) {
 		res.Stalled, res.Code = true, queueCodeStalled
 	}
@@ -500,10 +517,11 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		SourceRef: req.SourceRef, WaitsOn: req.WaitsOn, Evidence: queueEvidence(nil, req.Evidence, ""),
 		Follows: req.Follows, BoardSnapshot: req.BoardSnapshot,
 		Stage: strings.TrimSpace(req.Stage), DocOnly: req.DocOnly,
-		SoloEvidence: req.SoloEvidence.normalize(),
-		LinearOrder:  normalizeQueueIDList(req.LinearOrder),
-		TrainID:      strings.TrimSpace(req.TrainID),
-		RepoRef:      req.RepoRef.normalize(),
+		SoloEvidence:      req.SoloEvidence.normalize(),
+		LinearOrder:       normalizeQueueIDList(req.LinearOrder),
+		TrainID:           strings.TrimSpace(req.TrainID),
+		RepoRef:           req.RepoRef.normalize(),
+		FallbackExecutors: append([]queueSource(nil), req.FallbackExecutors...),
 	}
 	if queueStageRequiresEvidence(it.Stage) && it.SoloEvidence != nil && it.SoloEvidence.VerifiedAt == nil {
 		now := c.now()
@@ -542,6 +560,9 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 	if err := it.validateStageEvidence(); err != nil {
 		return queueEnqueueResponse{}, http.StatusBadRequest, err
 	}
+	if err := validateQueueFallbackExecutors(it.Executor, it.FallbackExecutors); err != nil {
+		return queueEnqueueResponse{}, http.StatusBadRequest, err
+	}
 
 	views := c.views()
 	c.mu.Lock()
@@ -550,8 +571,20 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 	if ok {
 		return dup, http.StatusOK, nil
 	}
+	var (
+		fallbackSelectedIdx    int
+		fallbackEvents         []queueFallbackEvent
+		fallbackAllUnavailable bool
+	)
 	if it.Executor != nil {
-		if code, err := c.checkEnqueueTarget(it); err != nil {
+		if it.hasFallback() {
+			var code int
+			var err error
+			fallbackSelectedIdx, fallbackEvents, fallbackAllUnavailable, code, err = c.selectEnqueueFallbackTarget(it, views)
+			if err != nil {
+				return queueEnqueueResponse{}, code, err
+			}
+		} else if code, err := c.checkEnqueueTarget(it); err != nil {
 			return queueEnqueueResponse{}, code, err
 		}
 		if c.views != nil {
@@ -563,6 +596,33 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 	defer c.mu.Unlock()
 	if dup, ok := c.duplicateLocked(req.IdempotencyKey, views); ok {
 		return dup, http.StatusOK, nil
+	}
+	if fallbackAllUnavailable {
+		orig := *it.Executor
+		it.PrimaryExecutor = &orig
+		c.prepareLocked(it)
+		it.FallbackHistory = fallbackEvents
+		alert := formatFallbackExhaustedAlert(it, fallbackEvents)
+		it.FallbackAlert = alert
+		failed := c.failedItem(it, alert)
+		if err := c.commitLocked("fallback exhausted at enqueue", failed); err != nil {
+			slog.Error("queue fallback exhaustion not persisted", "error", err)
+			return queueEnqueueResponse{}, http.StatusServiceUnavailable, errors.New("queue state not persisted")
+		}
+		slog.Error("queue cron fallback exhausted at enqueue", "item_id", failed.ID, "alert", alert)
+		c.emitFallbackAlertLocked(failed, alert, nil, failed.Visible != nil && failed.Visible.Mute)
+		return c.enqueueResponseLocked(failed, views), http.StatusCreated, nil
+	}
+	var enqueueSwitchAlert string
+	var enqueueSwitchTarget queueSource
+	if it.hasFallback() && fallbackSelectedIdx > 0 {
+		orig := *it.Executor
+		it.PrimaryExecutor = &orig
+		target := it.FallbackExecutors[fallbackSelectedIdx-1]
+		it.assign(&target)
+		it.FallbackIndex = fallbackSelectedIdx
+		it.FallbackHistory = fallbackEvents
+		enqueueSwitchTarget = target
 	}
 	if it.Executor != nil {
 		lane := c.laneOrderLocked(it.lane())
@@ -583,6 +643,13 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		}
 	}
 	c.prepareLocked(it)
+	if it.hasFallback() && fallbackSelectedIdx > 0 {
+		orig := *it.PrimaryExecutor
+		firstEv := it.FallbackHistory[0]
+		enqueueSwitchAlert = formatFallbackSwitchAlert(it, orig, enqueueSwitchTarget, firstEv.Reason, firstEv.Detail)
+		it.FallbackAlert = enqueueSwitchAlert
+		it.note(c.now(), queueStatusQueued, fmt.Sprintf("fallback %s -> %s (%s)", queueTargetLabel(orig), queueTargetLabel(enqueueSwitchTarget), firstEv.Reason))
+	}
 	if err := c.validateWaitsLocked(it.ID, it.WaitsOn); err != nil {
 		return queueEnqueueResponse{}, http.StatusBadRequest, err
 	}
@@ -625,6 +692,15 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 	if err != nil {
 		slog.Error("queue enqueue not persisted", "error", err)
 		return queueEnqueueResponse{}, http.StatusServiceUnavailable, errors.New("queue state not persisted")
+	}
+	if enqueueSwitchAlert != "" {
+		slog.Warn("queue cron fallback switched at enqueue",
+			"item_id", it.ID,
+			"from", queueTargetLabel(*it.PrimaryExecutor),
+			"to", queueTargetLabel(enqueueSwitchTarget),
+			"alert", enqueueSwitchAlert,
+		)
+		c.emitFallbackAlertLocked(it, enqueueSwitchAlert, []queueSource{enqueueSwitchTarget}, it.Visible != nil && it.Visible.Mute)
 	}
 	c.signal()
 	return c.enqueueResponseLocked(it, views), http.StatusCreated, nil
@@ -1023,6 +1099,13 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 		if reason == "" {
 			reason = "executor_failed"
 		}
+		if it.hasFallback() {
+			var handled bool
+			handled, err = c.failOrFallbackLocked(it, views, reason, firstNonEmpty(body.Tail, reason), body.Tail, body.ReplyMessageID)
+			if handled {
+				break
+			}
+		}
 		next := c.failedItem(it, reason)
 		next.Tail, next.ReplyMessageID = finalReplyTail(body.Tail), body.ReplyMessageID
 		err = c.finishLocked(next, reason)
@@ -1078,7 +1161,7 @@ func (c *queueCenter) step(ctx context.Context) {
 		if !it.hasDispatchedTurn() {
 			continue
 		}
-		if c.checkRunningLocked(it, views[it.Instance], now) {
+		if c.checkRunningLocked(it, views[it.Instance], views, now) {
 			continue
 		}
 		if c.updateStallLocked(it, views, now) {
@@ -1111,12 +1194,35 @@ func (c *queueCenter) step(ctx context.Context) {
 		busy[lane] = true
 		view := views[it.Instance]
 		if !view.Reachable {
+			for _, head := range c.laneOrderLocked(lane) {
+				if c.queueItemDispatchableLocked(head) && head.hasFallback() {
+					if _, err := c.failOrFallbackLocked(head, views, queueReasonExecutorUnavail, "executor unreachable", "", ""); err != nil {
+						slog.Error("queue fallback on unreachable lane not persisted", "item_id", head.ID, "error", err)
+					}
+				}
+			}
 			continue
 		}
 		if halted, err := c.halt(it.SessionKey); err != nil || halted {
 			continue
 		}
-		if row, ok := view.session(it.Project, it.SessionKey); ok && row.State != "idle" {
+		if row, ok := view.session(it.Project, it.SessionKey); !ok {
+			switchedAny := false
+			for _, head := range c.laneOrderLocked(lane) {
+				if c.queueItemDispatchableLocked(head) && head.hasFallback() {
+					switched, err := c.failOrFallbackLocked(head, views, "session_not_found", errQueueSessionNotFound.Error(), "", "")
+					if err != nil {
+						slog.Error("queue fallback on missing session not persisted", "item_id", head.ID, "error", err)
+					}
+					if switched {
+						switchedAny = true
+					}
+				}
+			}
+			if switchedAny {
+				continue
+			}
+		} else if row.State != "idle" {
 			continue
 		}
 		for _, head := range c.laneOrderLocked(lane) {
@@ -1192,18 +1298,31 @@ func (c *queueCenter) staleDispatchedTurnReasonLocked(it *queueItem, view queueV
 	return ""
 }
 
-func (c *queueCenter) checkRunningLocked(it *queueItem, view queueView, now time.Time) bool {
+func (c *queueCenter) checkRunningLocked(it *queueItem, view queueView, views map[string]queueView, now time.Time) bool {
 	resumable := c.resumeAfterRestart && (it.Kind == queueKindOrder || it.Kind == queueKindCompletion)
 	if resumable && queueExecutionRestarted(it, view) {
 		return c.resumeRestartLocked(it)
 	}
 	reason := c.staleDispatchedTurnReasonLocked(it, view, now)
+	if reason == "" {
+		return false
+	}
+	if it.hasFallback() {
+		handled, err := c.failOrFallbackLocked(it, views, reason, reason, "", "")
+		if err != nil {
+			slog.Error("queue fallback after running failure not persisted", "item_id", it.ID, "error", err)
+			return false
+		}
+		if handled {
+			return true
+		}
+	}
 	if reason == "lost-finish: executor unreachable" && resumable {
 		next := c.failedItem(it, reason)
 		next.CheckRestart = true
 		return c.persistFailedItemLocked(next, reason)
 	}
-	return reason != "" && c.persistFailureLocked(it, reason)
+	return c.persistFailureLocked(it, reason)
 }
 
 func (c *queueCenter) persistFailureLocked(it *queueItem, reason string) bool {
@@ -1245,6 +1364,11 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 		}
 	}
 	report, status, err := c.startTurn(ctx, snapshot.Instance, req)
+	var views map[string]queueView
+	if err != nil && snapshot.hasFallback() && c.views != nil &&
+		(status == http.StatusNotFound || status == http.StatusBadRequest || status == http.StatusServiceUnavailable) {
+		views = c.views()
+	}
 
 	c.mu.Lock()
 	it := c.items[snapshot.ID]
@@ -1301,7 +1425,24 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 			slog.Error("queue requeue not persisted", "item_id", it.ID, "error", err)
 		}
 	case status == http.StatusNotFound || status == http.StatusBadRequest:
+		if it.hasFallback() {
+			handled, fbErr := c.failOrFallbackLocked(it, views, fmt.Sprintf("rejected by executor: %v", err), err.Error(), "", "")
+			if fbErr != nil {
+				slog.Error("queue fallback after executor rejection not persisted", "item_id", it.ID, "error", fbErr)
+			}
+			if handled {
+				break
+			}
+		}
 		c.persistFailureLocked(it, fmt.Sprintf("rejected by executor: %v", err))
+	case status == http.StatusServiceUnavailable && it.hasFallback():
+		handled, fbErr := c.failOrFallbackLocked(it, views, queueReasonExecutorUnavail, err.Error(), "", "")
+		if fbErr != nil {
+			slog.Error("queue fallback after 503 not persisted", "item_id", it.ID, "error", fbErr)
+		}
+		if !handled {
+			slog.Warn("queue dispatch pending retry", "item_id", it.ID, "status", status, "error", err)
+		}
 	default:
 		// Unknown outcomes are retried with the same attempt until the
 		// dispatch deadline. The execution endpoint deduplicates the request.

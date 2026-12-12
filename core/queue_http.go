@@ -372,6 +372,18 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 			slog.Warn("queue restart limit notice not delivered", "item_id", itemID, "error", err)
 		}
 	}
+	center.notifyFallback = func(target queueSource, text string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), queueHTTPTimeout)
+		defer cancel()
+		if target.Instance == cfg.Instance {
+			return s.postSessionNotice(ctx, target.Project, target.SessionKey, text)
+		}
+		peer := remotes[target.Instance]
+		if peer == nil {
+			return errors.New("instance not found")
+		}
+		return peer.postSessionNotice(ctx, target, text)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/fleet", func(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
@@ -443,6 +455,7 @@ func (s *APIServer) StartQueueExecutor(cfg QueueExecutorConfig) error {
 		queueJSONMaybeGzip(w, r, s.queueSessions(cfg.Instance))
 	})
 	mux.HandleFunc("POST /x/sessions/restart-limit", s.handleRestartLimit)
+	mux.HandleFunc("POST /x/sessions/notice", s.handleSessionNotice)
 	mux.HandleFunc("POST /x/sessions/stop", func(w http.ResponseWriter, r *http.Request) {
 		var req queueSessionStopRequest
 		if !decodeQueueJSON(w, r, &req) {

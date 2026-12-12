@@ -5212,14 +5212,32 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		return e.renderOutgoingContentForWorkspace(state.platform, content, workspaceDir)
 	}
 	var turnSendsFailed atomic.Bool
+	var turnBotNotInChatErr atomic.Value
+	recordTurnSendErr := func(err error) {
+		if err != nil {
+			turnSendsFailed.Store(true)
+			if isFeishuBotNotInChatError(err) {
+				turnBotNotInChatErr.Store(err.Error())
+			}
+		}
+	}
+	defer func() {
+		if queueTurn != nil {
+			if botErr, _ := turnBotNotInChatErr.Load().(string); botErr != "" {
+				queueTurn.finish(queueReportFailed, queueReasonBotNotInChat, botErr)
+			}
+		}
+	}()
 	unconfirmedPreviewSegment := false
 	sendWorkspace := func(p Platform, replyCtx any, content string) {
 		if err := e.sendWithErrorForWorkspace(p, replyCtx, content, workspaceDir); err != nil {
-			turnSendsFailed.Store(true)
+			recordTurnSendErr(err)
 		}
 	}
 	sendWorkspaceWithError := func(p Platform, replyCtx any, content string) error {
-		return e.sendWithErrorForWorkspace(p, replyCtx, content, workspaceDir)
+		err := e.sendWithErrorForWorkspace(p, replyCtx, content, workspaceDir)
+		recordTurnSendErr(err)
+		return err
 	}
 
 	// Streaming card: aggregate entire turn into a single updatable card.
@@ -6352,6 +6370,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						if err := updater.UpdateMessage(e.ctx, cardMessageID, finalCard); err != nil {
 							slog.Debug("rich card: final update failed, falling back to send", "platform", p.Name(), "error", err)
 							if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
+								recordTurnSendErr(err)
 								slog.Error("failed to send rich card reply", "error", err)
 								return
 							}
@@ -6359,6 +6378,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 				} else {
 					if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
+						recordTurnSendErr(err)
 						slog.Error("failed to send rich card reply", "error", err)
 						return
 					}
@@ -6367,6 +6387,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					overflowBody := resolveRichCardMarkdown(overflow, true)
 					overflowCard := richCardSupporter.BuildRichCard(CardStatusDone, "", nil, overflowBody, false, richStatusFooter)
 					if err := p.Send(e.ctx, replyCtx, overflowCard); err != nil {
+						recordTurnSendErr(err)
 						slog.Error("failed to send overflow rich card", "error", err)
 						return
 					}
@@ -6440,9 +6461,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					deliveryErr = e.ctx.Err()
 				}
 			}
+			if deliveryErr != nil {
+				recordTurnSendErr(deliveryErr)
+			}
 			safeRotation := deliveryErr == nil && !turnSendsFailed.Load() && !unconfirmedPreviewSegment
 			if queueTurn != nil {
-				if safeRotation {
+				if botErr, _ := turnBotNotInChatErr.Load().(string); botErr != "" {
+					queueTurn.finish(queueReportFailed, queueReasonBotNotInChat, botErr)
+				} else if safeRotation {
 					queueTurn.finish("done", "", baseResponse)
 				} else {
 					// The agent finished the turn; only the platform acknowledgement
@@ -6716,7 +6742,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if event.Error != nil {
 				errMsg := event.Error.Error()
 				if queueTurn != nil {
-					queueTurn.finish(queueReportFailed, "agent_error", errMsg)
+					reason := "agent_error"
+					if isFeishuBotNotInChatText(errMsg) {
+						reason = queueReasonBotNotInChat
+					} else if isQuotaOrRateLimitText(errMsg) {
+						reason = queueReasonQuotaExceeded
+					}
+					queueTurn.finish(queueReportFailed, reason, errMsg)
 				}
 				slog.Error("agent error", "error", event.Error)
 				e.hooks.Emit(HookEvent{
