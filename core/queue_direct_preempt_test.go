@@ -751,4 +751,318 @@ func TestQueueDirectPreemptRebaseGuards(t *testing.T) {
 			t.Fatalf("expected direct preempt cleared on fallback lane switch, got %+v", got)
 		}
 	})
+
+	t.Run("enqueue fallback switch clears direct preempt and does not preempt backup lane", func(t *testing.T) {
+		e := newQCEnv(t, t.TempDir())
+		ctx := context.Background()
+		now := e.c.now()
+		started := now.Add(-10 * time.Second)
+		e.c.views = func() map[string]queueView {
+			cur := e.c.now()
+			return map[string]queueView{
+				qcLocal: {Known: true, Reachable: false, UnreachableSince: &started},
+				"backup": {
+					Known:     true,
+					Reachable: true,
+					FetchedAt: &cur,
+					Sessions: []queueSession{{
+						Project:       qcProject,
+						SessionKey:    qcKey,
+						State:         "busy",
+						TurnSource:    "timer",
+						TurnStartedAt: &started,
+						LastEventAt:   &started,
+					}},
+				},
+			}
+		}
+		preemptCalls := 0
+		e.c.stopSession = func(_ context.Context, _ string, req queueSessionStopRequest) error {
+			if req.Preempt {
+				preemptCalls++
+			}
+			return nil
+		}
+		res, code, err := e.c.enqueue(queueEnqueueRequest{
+			IdempotencyKey:    "cron:enq-fb-preempt:20261212T1800",
+			Title:             "fallback enqueue preempt",
+			Line:              "L1",
+			Owner:             "o1",
+			RegisteredBy:      "b1",
+			Prompt:            "run patrol",
+			Preempt:           true,
+			Executor:          &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
+			FallbackExecutors: []queueSource{{Instance: "backup", Project: qcProject, SessionKey: qcKey}},
+		})
+		if code != http.StatusCreated || err != nil {
+			t.Fatalf("enqueue = HTTP %d %v", code, err)
+		}
+		got := e.c.lookup(res.ID)
+		if got.Instance != "backup" || got.Preempt || got.PreemptTurnStartedAt != nil || got.PreemptAttempts != 0 {
+			t.Fatalf("expected direct preempt cleared on enqueue fallback switch, got %+v", got)
+		}
+		e.c.step(ctx)
+		if preemptCalls != 0 {
+			t.Fatalf("fallback-switched item preempted backup lane: calls=%d", preemptCalls)
+		}
+	})
+
+	t.Run("busyCronPrefix and halted fallback group block direct preempt", func(t *testing.T) {
+		ctx := context.Background()
+		// (a) Same cron prefix already running on backup blocks direct preempt on primary.
+		e1 := newQCEnv(t, t.TempDir())
+		started := e1.c.now().Add(-10 * time.Second)
+		e1.c.views = func() map[string]queueView {
+			cur := e1.c.now()
+			return map[string]queueView{
+				qcLocal: {
+					Known:     true,
+					Reachable: true,
+					FetchedAt: &cur,
+					Sessions: []queueSession{{
+						Project:       qcProject,
+						SessionKey:    qcKey,
+						State:         "busy",
+						TurnSource:    "timer",
+						TurnStartedAt: &started,
+						LastEventAt:   &started,
+					}},
+				},
+				"backup": {
+					Known:     true,
+					Reachable: true,
+					FetchedAt: &cur,
+					Sessions:  []queueSession{{Project: qcProject, SessionKey: qcKey, State: "idle"}},
+				},
+			}
+		}
+		preemptCalls := 0
+		e1.c.stopSession = func(_ context.Context, _ string, req queueSessionStopRequest) error {
+			if req.Preempt {
+				preemptCalls++
+			}
+			return nil
+		}
+		// Start first cron run on backup.
+		r1, code, err := e1.c.enqueue(queueEnqueueRequest{
+			IdempotencyKey: "cron:shared-job:20261212T1700",
+			Title:          "running on backup",
+			Line:           "L1",
+			Owner:          "o1",
+			RegisteredBy:   "b1",
+			Prompt:         "run 1",
+			Executor:       &queueSource{Instance: "backup", Project: qcProject, SessionKey: qcKey},
+		})
+		if code != http.StatusCreated || err != nil {
+			t.Fatalf("enqueue r1 = HTTP %d %v", code, err)
+		}
+		e1.c.step(ctx)
+		if e1.status(r1.ID) != queueStatusRunning {
+			t.Fatalf("r1 not running: %s", e1.status(r1.ID))
+		}
+		// Enqueue second cron run on primary with Preempt=true.
+		if _, code, err := e1.c.enqueue(queueEnqueueRequest{
+			IdempotencyKey: "cron:shared-job:20261212T1730",
+			Title:          "queued on primary",
+			Line:           "L1",
+			Owner:          "o1",
+			RegisteredBy:   "b1",
+			Prompt:         "run 2",
+			Preempt:        true,
+			Executor:       &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
+		}); code != http.StatusCreated || err != nil {
+			t.Fatalf("enqueue r2 = HTTP %d %v", code, err)
+		}
+		e1.c.step(ctx)
+		if preemptCalls != 0 {
+			t.Fatalf("busyCronPrefix item preempted primary timer: calls=%d", preemptCalls)
+		}
+
+		// (b) Halted fallback group blocks direct preempt even if target lane row is not marked Halted.
+		e2 := newQCEnv(t, t.TempDir())
+		started2 := e2.c.now().Add(-10 * time.Second)
+		e2.rows[qcProject+"\x00"+qcKey] = queueSession{
+			Project:       qcProject,
+			SessionKey:    qcKey,
+			State:         "busy",
+			TurnSource:    "timer",
+			TurnStartedAt: &started2,
+			LastEventAt:   &started2,
+		}
+		e2.c.views = func() map[string]queueView {
+			cur := e2.c.now()
+			return map[string]queueView{
+				qcLocal: {
+					Known:     true,
+					Reachable: true,
+					FetchedAt: &cur,
+					Sessions:  []queueSession{e2.rows[qcProject+"\x00"+qcKey]},
+				},
+				"backup": {
+					Known:     true,
+					Reachable: true,
+					FetchedAt: &cur,
+					Sessions:  []queueSession{{Project: qcProject, SessionKey: qcKey, State: "idle"}},
+				},
+			}
+		}
+		e2.c.halt = func(string) (bool, error) { return true, nil }
+		preemptCalls2 := 0
+		e2.c.stopSession = func(_ context.Context, _ string, req queueSessionStopRequest) error {
+			if req.Preempt {
+				preemptCalls2++
+			}
+			return nil
+		}
+		itHalted := &queueItem{
+			ID:                "q_halted_preempt",
+			IdempotencyKey:    "cron:halted-job:20261212T1800",
+			Kind:              queueKindOrder,
+			Status:            queueStatusQueued,
+			Priority:          "P1",
+			Preempt:           true,
+			PrimaryExecutor:   &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
+			FallbackExecutors: []queueSource{{Instance: "backup", Project: qcProject, SessionKey: qcKey}},
+		}
+		itHalted.assign(itHalted.PrimaryExecutor)
+		e2.c.mu.Lock()
+		e2.c.items[itHalted.ID] = itHalted
+		e2.c.mu.Unlock()
+		e2.c.step(ctx)
+		if preemptCalls2 != 0 {
+			t.Fatalf("halted fallback group item preempted background turn: calls=%d", preemptCalls2)
+		}
+	})
+
+	t.Run("accepted direct preempt hands back to stall after grace if turn remains stuck", func(t *testing.T) {
+		e := newQCEnv(t, t.TempDir())
+		ctx := context.Background()
+		old := e.clock
+		e.rows[qcProject+"\x00"+qcKey] = queueSession{
+			Project: qcProject, SessionKey: qcKey,
+			State: "busy", TurnSource: "timer", TurnStartedAt: &old, LastEventAt: &old,
+		}
+		var preemptCalls, stallStopCalls int
+		e.c.stopSession = func(_ context.Context, _ string, req queueSessionStopRequest) error {
+			if req.Preempt {
+				preemptCalls++
+				return nil // accepted, yet turn stays stuck busy
+			}
+			stallStopCalls++
+			e.idle(qcProject, qcKey)
+			return nil
+		}
+		e.mustEnqueue("preempt-accepted-stuck", func(req *queueEnqueueRequest) { req.Preempt = true })
+		e.c.step(ctx)
+		if preemptCalls != 1 || stallStopCalls != 0 {
+			t.Fatalf("after accepted preempt: preempt=%d stall=%d", preemptCalls, stallStopCalls)
+		}
+		// Advance past grace + stopAfter while session remains stuck with same TurnStartedAt.
+		e.advance(e.c.stopAfter + e.c.tick + time.Second)
+		e.c.step(ctx)
+		if preemptCalls != 1 || stallStopCalls != 1 {
+			t.Fatalf("accepted direct preempt permanently shielded stall: preempt=%d stall=%d", preemptCalls, stallStopCalls)
+		}
+	})
+
+	t.Run("stopSession preempt teardown timeout returns 504 and error", func(t *testing.T) {
+		e, _, a := qxEnv(t)
+		sess := e.sessions.GetOrCreateActive(directPreemptTestKey)
+		if !sess.TryLock() {
+			t.Fatal("failed to lock test session")
+		}
+		defer sess.Unlock()
+		started := time.Now().UTC().Add(-time.Second)
+		sess.setQueueTurn(started, "timer", "", 0)
+		iKey := e.interactiveKeyForSessionKey(directPreemptTestKey)
+		agentSess, err := a.StartSession(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := &interactiveState{agentSession: agentSess, logicalSessionID: sess.ID, stopCh: make(chan struct{})}
+		e.interactiveMu.Lock()
+		e.interactiveStates[iKey] = state
+		e.interactiveMu.Unlock()
+
+		api := &APIServer{engines: map[string]*Engine{"test": e}}
+		exec := newQueueExecutor(api, context.Background(), nil)
+		exec.halt = func(string) (bool, error) { return false, nil }
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		code, err := exec.stopSession(ctx, queueSessionStopRequest{
+			Project:       "test",
+			SessionKey:    directPreemptTestKey,
+			TurnStartedAt: started,
+			Preempt:       true,
+		})
+		if code != http.StatusGatewayTimeout || err == nil {
+			t.Fatalf("stopSession teardown timeout = HTTP %d %v, want 504 + error", code, err)
+		}
+	})
+
+	t.Run("enqueue without executor 400, patch lane switch clears preempt, stopSession 423 and 409", func(t *testing.T) {
+		e := newQCEnv(t, t.TempDir())
+		if _, code, err := e.c.enqueue(queueEnqueueRequest{
+			IdempotencyKey: "preempt-no-exec",
+			Title:          "no exec",
+			Line:           "L1",
+			Owner:          "o1",
+			RegisteredBy:   "b1",
+			Prompt:         "run",
+			Preempt:        true,
+		}); code != http.StatusBadRequest || err == nil {
+			t.Fatalf("enqueue Preempt without executor = HTTP %d %v, want 400", code, err)
+		}
+
+		// Patch changing lane clears Preempt fields.
+		now := e.c.now()
+		started := now.Add(-5 * time.Second)
+		e.rows[qcProject+"\x00"+qcKey] = queueSession{
+			Project: qcProject, SessionKey: qcKey, State: "busy",
+			TurnSource: "timer", TurnStartedAt: &started, LastEventAt: &started,
+		}
+		e.c.views = func() map[string]queueView {
+			cur := e.c.now()
+			return map[string]queueView{
+				qcLocal: {
+					Known:     true,
+					Reachable: true,
+					FetchedAt: &cur,
+					Sessions: []queueSession{
+						e.rows[qcProject+"\x00"+qcKey],
+						{Project: qcProject, SessionKey: "feishu:oc_other:ou_u", State: "idle"},
+					},
+				},
+			}
+		}
+		id := e.mustEnqueue("preempt-patch-lane", func(req *queueEnqueueRequest) { req.Preempt = true })
+		if got := e.c.lookup(id); !got.Preempt || got.PreemptTurnStartedAt == nil {
+			t.Fatalf("expected targeted preempt before patch: %+v", got)
+		}
+		newExec, _ := json.Marshal(queueSource{Instance: qcLocal, Project: qcProject, SessionKey: "feishu:oc_other:ou_u"})
+		patched, code, err := e.c.patch(id, queuePatchRequest{Executor: newExec})
+		if code != http.StatusOK || err != nil {
+			t.Fatalf("patch lane switch = HTTP %d %v", code, err)
+		}
+		if patched.Preempt || patched.PreemptTurnStartedAt != nil || patched.PreemptAttempts != 0 {
+			t.Fatalf("patch lane switch did not clear direct preempt: %+v", patched)
+		}
+
+		// stopSession: idle returns 409, halted group returns 423.
+		eng, _, _ := qxEnv(t)
+		api := &APIServer{engines: map[string]*Engine{"test": eng}}
+		exec := newQueueExecutor(api, context.Background(), nil)
+		exec.halt = func(string) (bool, error) { return false, nil }
+		if code, err := exec.stopSession(context.Background(), queueSessionStopRequest{
+			Project: "test", SessionKey: directPreemptTestKey, TurnStartedAt: time.Now().UTC(), Preempt: true,
+		}); code != http.StatusConflict || !errors.Is(err, errQueueTurnChanged) {
+			t.Fatalf("stopSession on idle session = HTTP %d %v, want 409 errQueueTurnChanged", code, err)
+		}
+		exec.halt = func(string) (bool, error) { return true, nil }
+		if code, err := exec.stopSession(context.Background(), queueSessionStopRequest{
+			Project: "test", SessionKey: directPreemptTestKey, TurnStartedAt: time.Now().UTC(), Preempt: true,
+		}); code != http.StatusLocked || err == nil {
+			t.Fatalf("stopSession on halted group = HTTP %d %v, want 423", code, err)
+		}
+	})
 }

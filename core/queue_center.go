@@ -631,10 +631,14 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 	var enqueueSwitchAlert string
 	var enqueueSwitchTarget queueSource
 	if it.hasFallback() && fallbackSelectedIdx > 0 {
+		origLane := it.lane()
 		orig := *it.Executor
 		it.PrimaryExecutor = &orig
 		target := it.FallbackExecutors[fallbackSelectedIdx-1]
 		it.assign(&target)
+		if it.lane() != origLane {
+			it.clearDirectPreempt()
+		}
 		it.FallbackIndex = fallbackSelectedIdx
 		it.FallbackHistory = fallbackEvents
 		enqueueSwitchTarget = target
@@ -1257,7 +1261,7 @@ func (c *queueCenter) step(ctx context.Context) {
 			continue
 		}
 		if row, ok := view.session(it.Project, it.SessionKey); ok && row.State != "idle" {
-			if stop, matched := c.claimDirectPreemptLocked(it.Instance, lane, row, now); matched {
+			if stop, matched := c.claimDirectPreemptLocked(it.Instance, lane, row, now, busyCronPrefix); matched {
 				preempting[lane] = true
 				if stop.request.Preempt {
 					directStops = append(directStops, stop)

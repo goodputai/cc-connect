@@ -231,6 +231,9 @@ func (x *queueExecutor) stopSession(ctx context.Context, req queueSessionStopReq
 			select {
 			case <-done:
 			case <-ctx.Done():
+				slog.Warn("queue session stop timed out waiting for teardown", "project", req.Project,
+					"session_key", req.SessionKey, "turn_started_at", req.TurnStartedAt, "error", ctx.Err())
+				return http.StatusGatewayTimeout, fmt.Errorf("wait for preempted session stop: %w", ctx.Err())
 			}
 		}
 	}
