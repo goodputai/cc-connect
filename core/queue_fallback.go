@@ -561,6 +561,9 @@ func (c *queueCenter) failOrFallbackLocked(it *queueItem, views map[string]queue
 		next.FallbackHistory = append(next.FallbackHistory, skipped...)
 		next.FallbackIndex = idx
 		next.assign(&to)
+		if next.lane() != it.lane() {
+			next.clearDirectPreempt()
+		}
 		next.Status = queueStatusQueued
 		next.Result = ""
 		next.FinishedAt = nil

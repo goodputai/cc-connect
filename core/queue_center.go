@@ -1023,6 +1023,9 @@ func (c *queueCenter) laneBusyLocked(target *queueSource, views map[string]queue
 		return false, ""
 	}
 	lane := target.Instance + "\x00" + target.Project + "\x00" + target.SessionKey
+	if c.directPreempts[lane].inFlight {
+		return true, "direct turn preempt in progress"
+	}
 	now := c.now()
 	view := views[target.Instance]
 	for _, other := range c.items {

@@ -669,3 +669,86 @@ func TestQueueDirectPreemptMissingFieldsBadRequestMessage(t *testing.T) {
 		t.Fatalf("unexpected preempt 400 error: %v", err)
 	}
 }
+
+func TestQueueDirectPreemptRebaseGuards(t *testing.T) {
+	t.Run("inflight direct preempt blocks new_session enqueue until finished", func(t *testing.T) {
+		e := newQCEnv(t, t.TempDir())
+		lane := qcLocal + "\x00" + qcProject + "\x00" + qcKey
+		e.rows[qcProject+"\x00"+qcKey] = queueSession{Project: qcProject, SessionKey: qcKey, State: "idle"}
+		e.c.mu.Lock()
+		e.c.directPreempts[lane] = queueDirectPreempt{startedAt: e.c.now(), inFlight: true}
+		e.c.mu.Unlock()
+
+		_, code, err := e.c.enqueue(queueEnqueueRequest{
+			IdempotencyKey: "new-session-during-direct-preempt",
+			Title:          "blocked new session",
+			Line:           "L1",
+			Owner:          "o1",
+			RegisteredBy:   "b1",
+			Prompt:         "run fresh",
+			NewSession:     true,
+			Executor:       &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
+		})
+		if code != http.StatusConflict || err == nil {
+			t.Fatalf("new_session during inflight direct preempt = HTTP %d %v, want 409", code, err)
+		}
+
+		e.c.mu.Lock()
+		delete(e.c.directPreempts, lane)
+		e.c.mu.Unlock()
+		if _, code, err := e.c.enqueue(queueEnqueueRequest{
+			IdempotencyKey: "new-session-after-direct-preempt",
+			Title:          "admitted new session",
+			Line:           "L1",
+			Owner:          "o1",
+			RegisteredBy:   "b1",
+			Prompt:         "run fresh",
+			NewSession:     true,
+			Executor:       &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
+		}); code != http.StatusCreated || err != nil {
+			t.Fatalf("new_session after direct preempt cleared = HTTP %d %v, want 201", code, err)
+		}
+	})
+
+	t.Run("fallback executor switch clears stale direct preempt state", func(t *testing.T) {
+		e := newQCEnv(t, t.TempDir())
+		target := queueSource{Instance: "backup", Project: qcProject, SessionKey: qcKey}
+		now := e.c.now()
+		started := now.Add(-time.Minute)
+		it := &queueItem{
+			ID:                   "q_fb_preempt",
+			IdempotencyKey:       "cron:fb-preempt:20261212T1800",
+			Kind:                 queueKindOrder,
+			Status:               queueStatusRunning,
+			Preempt:              true,
+			PreemptTurnStartedAt: &started,
+			PreemptAttempts:      1,
+			PreemptAttemptedAt:   &now,
+			PrimaryExecutor:      &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
+			FallbackExecutors:    []queueSource{target},
+			DispatchedAt:         &started,
+			StartedAt:            &started,
+		}
+		it.assign(it.PrimaryExecutor)
+		e.c.mu.Lock()
+		e.c.items[it.ID] = it
+		views := map[string]queueView{
+			qcLocal: {Known: true, Reachable: false},
+			"backup": {
+				Known:     true,
+				Reachable: true,
+				FetchedAt: &now,
+				Sessions:  []queueSession{{Project: qcProject, SessionKey: qcKey, State: "idle"}},
+			},
+		}
+		handled, err := e.c.failOrFallbackLocked(it, views, "lost-finish: executor unreachable", "offline", "", "")
+		got := e.c.items[it.ID].clone()
+		e.c.mu.Unlock()
+		if err != nil || !handled {
+			t.Fatalf("failOrFallbackLocked = handled=%t err=%v, want handled=true nil", handled, err)
+		}
+		if got.Instance != "backup" || got.Preempt || got.PreemptTurnStartedAt != nil || got.PreemptAttempts != 0 {
+			t.Fatalf("expected direct preempt cleared on fallback lane switch, got %+v", got)
+		}
+	})
+}
