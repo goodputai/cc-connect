@@ -19,27 +19,90 @@ import (
 	"github.com/robfig/cron/v3"
 )
 
+// CronTarget identifies an executor target (instance, project, session_key)
+// used for queue-dispatched cron primary or fallback routing.
+type CronTarget struct {
+	Instance   string `json:"instance"`
+	Project    string `json:"project"`
+	SessionKey string `json:"session_key"`
+}
+
+// ParseCronTarget parses a CronTarget from JSON object or
+// "instance|project|session_key" / "instance/project/session_key".
+func ParseCronTarget(raw string) (CronTarget, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return CronTarget{}, fmt.Errorf("cron target is empty")
+	}
+	if strings.HasPrefix(s, "{") {
+		var t CronTarget
+		if err := json.Unmarshal([]byte(s), &t); err != nil {
+			return CronTarget{}, fmt.Errorf("invalid cron target JSON: %w", err)
+		}
+		t = normalizeCronTarget(t)
+		if err := validateCronTarget(t, "target"); err != nil {
+			return CronTarget{}, err
+		}
+		return t, nil
+	}
+	sep := "/"
+	if strings.Contains(s, "|") {
+		sep = "|"
+	}
+	parts := strings.SplitN(s, sep, 3)
+	if len(parts) != 3 {
+		return CronTarget{}, fmt.Errorf("invalid cron target %q (want instance/project/session_key or instance|project|session_key)", raw)
+	}
+	t := CronTarget{
+		Instance:   strings.TrimSpace(parts[0]),
+		Project:    strings.TrimSpace(parts[1]),
+		SessionKey: strings.TrimSpace(parts[2]),
+	}
+	if err := validateCronTarget(t, "target"); err != nil {
+		return CronTarget{}, err
+	}
+	return t, nil
+}
+
+func normalizeCronTarget(t CronTarget) CronTarget {
+	return CronTarget{
+		Instance:   strings.TrimSpace(t.Instance),
+		Project:    strings.TrimSpace(t.Project),
+		SessionKey: strings.TrimSpace(t.SessionKey),
+	}
+}
+
+func validateCronTarget(t CronTarget, label string) error {
+	if strings.TrimSpace(t.Instance) == "" || strings.TrimSpace(t.Project) == "" || strings.TrimSpace(t.SessionKey) == "" {
+		return fmt.Errorf("%s requires non-empty instance, project and session_key", label)
+	}
+	return nil
+}
+
 // CronJob represents a persisted scheduled task.
 type CronJob struct {
-	ID                 string    `json:"id"`
-	Project            string    `json:"project"`
-	SessionKey         string    `json:"session_key"`
-	CronExpr           string    `json:"cron_expr"`
-	Prompt             string    `json:"prompt"`
-	Exec               string    `json:"exec,omitempty"`     // shell command; mutually exclusive with Prompt
-	WorkDir            string    `json:"work_dir,omitempty"` // working directory for exec; empty = agent work_dir
-	Description        string    `json:"description"`
-	Enabled            bool      `json:"enabled"`
-	Silent             *bool     `json:"silent,omitempty"` // suppress start notification; nil = use global default
-	Mute               bool      `json:"mute,omitempty"`   // suppress ALL messages (start + result); job runs silently
-	QueueDispatch      bool      `json:"queue_dispatch,omitempty"`
-	QueueBoardSnapshot string    `json:"queue_board_snapshot,omitempty"`
-	SessionMode        string    `json:"session_mode,omitempty"` // "" or "reuse" = share active session; "new_per_run" = fresh session each run
-	Mode               string    `json:"mode,omitempty"`         // permission mode override for this job; "" = use project default
-	TimeoutMins        *int      `json:"timeout_mins,omitempty"` // nil = default 30m wait; 0 = no limit; >0 = minutes
-	CreatedAt          time.Time `json:"created_at"`
-	LastRun            time.Time `json:"last_run,omitempty"`
-	LastError          string    `json:"last_error,omitempty"`
+	ID                 string       `json:"id"`
+	Project            string       `json:"project"`
+	SessionKey         string       `json:"session_key"`
+	CronExpr           string       `json:"cron_expr"`
+	Prompt             string       `json:"prompt"`
+	Exec               string       `json:"exec,omitempty"`     // shell command; mutually exclusive with Prompt
+	WorkDir            string       `json:"work_dir,omitempty"` // working directory for exec; empty = agent work_dir
+	Description        string       `json:"description"`
+	Enabled            bool         `json:"enabled"`
+	Silent             *bool        `json:"silent,omitempty"` // suppress start notification; nil = use global default
+	Mute               bool         `json:"mute,omitempty"`   // suppress ALL messages (start + result); job runs silently
+	QueueDispatch      bool         `json:"queue_dispatch,omitempty"`
+	QueueBoardSnapshot string       `json:"queue_board_snapshot,omitempty"`
+	PrimaryExecutor    *CronTarget  `json:"primary_executor,omitempty"`
+	FallbackExecutors  []CronTarget `json:"fallback_executors,omitempty"`
+	FallbackKey        string       `json:"fallback_key,omitempty"`
+	SessionMode        string       `json:"session_mode,omitempty"` // "" or "reuse" = share active session; "new_per_run" = fresh session each run
+	Mode               string       `json:"mode,omitempty"`         // permission mode override for this job; "" = use project default
+	TimeoutMins        *int         `json:"timeout_mins,omitempty"` // nil = default 30m wait; 0 = no limit; >0 = minutes
+	CreatedAt          time.Time    `json:"created_at"`
+	LastRun            time.Time    `json:"last_run,omitempty"`
+	LastError          string       `json:"last_error,omitempty"`
 }
 
 // IsShellJob returns true if the job runs a shell command directly.
@@ -115,6 +178,27 @@ func validateCronJob(j *CronJob) error {
 	return validateCronQueue(j)
 }
 
+func (j *CronJob) clone() *CronJob {
+	if j == nil {
+		return nil
+	}
+	cp := *j
+	if j.Silent != nil {
+		v := *j.Silent
+		cp.Silent = &v
+	}
+	if j.PrimaryExecutor != nil {
+		p := *j.PrimaryExecutor
+		cp.PrimaryExecutor = &p
+	}
+	if len(j.FallbackExecutors) > 0 {
+		cp.FallbackExecutors = append([]CronTarget(nil), j.FallbackExecutors...)
+	} else {
+		cp.FallbackExecutors = nil
+	}
+	return &cp
+}
+
 func validateCronQueue(job *CronJob) error {
 	if !validQueueBoard(job.QueueBoardSnapshot) {
 		return fmt.Errorf("queue_board_snapshot must be A, B or DH")
@@ -122,8 +206,46 @@ func validateCronQueue(job *CronJob) error {
 	if job.QueueBoardSnapshot != "" && !job.QueueDispatch {
 		return fmt.Errorf("queue_board_snapshot requires queue_dispatch=true")
 	}
+	hasFallbackCfg := job.PrimaryExecutor != nil || len(job.FallbackExecutors) > 0 || strings.TrimSpace(job.FallbackKey) != ""
+	if hasFallbackCfg && !job.QueueDispatch {
+		return fmt.Errorf("primary_executor, fallback_executors and fallback_key require queue_dispatch=true")
+	}
 	if job.QueueDispatch && (job.IsShellJob() || strings.TrimSpace(job.Prompt) == "") {
 		return fmt.Errorf("queue_dispatch requires a prompt job")
+	}
+	if key := strings.TrimSpace(job.FallbackKey); key != "" {
+		if strings.ContainsAny(key, ": \t\r\n") {
+			return fmt.Errorf("fallback_key %q must not contain ':' or whitespace", key)
+		}
+	}
+	job.FallbackKey = strings.TrimSpace(job.FallbackKey)
+	if job.PrimaryExecutor != nil {
+		norm := normalizeCronTarget(*job.PrimaryExecutor)
+		job.PrimaryExecutor = &norm
+		if err := validateCronTarget(norm, "primary_executor"); err != nil {
+			return err
+		}
+	}
+	if len(job.FallbackExecutors) > 0 {
+		seen := make([]CronTarget, 0, len(job.FallbackExecutors)+1)
+		if job.PrimaryExecutor != nil {
+			seen = append(seen, *job.PrimaryExecutor)
+		}
+		normalized := make([]CronTarget, len(job.FallbackExecutors))
+		for i, raw := range job.FallbackExecutors {
+			fb := normalizeCronTarget(raw)
+			if err := validateCronTarget(fb, fmt.Sprintf("fallback_executors[%d]", i)); err != nil {
+				return err
+			}
+			for _, prev := range seen {
+				if prev == fb {
+					return fmt.Errorf("fallback_executors[%d] duplicates an earlier target (%s/%s)", i, fb.Instance, fb.Project)
+				}
+			}
+			normalized[i] = fb
+			seen = append(seen, fb)
+		}
+		job.FallbackExecutors = normalized
 	}
 	return nil
 }
@@ -167,7 +289,7 @@ func (s *CronStore) save() error {
 func (s *CronStore) Add(job *CronJob) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.jobs = append(s.jobs, job)
+	s.jobs = append(s.jobs, job.clone())
 	return s.save()
 }
 
@@ -254,7 +376,9 @@ func (s *CronStore) List() []*CronJob {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]*CronJob, len(s.jobs))
-	copy(out, s.jobs)
+	for i, j := range s.jobs {
+		out[i] = j.clone()
+	}
 	return out
 }
 
@@ -264,7 +388,7 @@ func (s *CronStore) ListByProject(project string) []*CronJob {
 	var out []*CronJob
 	for _, j := range s.jobs {
 		if j.Project == project {
-			out = append(out, j)
+			out = append(out, j.clone())
 		}
 	}
 	return out
@@ -276,7 +400,7 @@ func (s *CronStore) ListBySessionKey(sessionKey string) []*CronJob {
 	var out []*CronJob
 	for _, j := range s.jobs {
 		if j.SessionKey == sessionKey {
-			out = append(out, j)
+			out = append(out, j.clone())
 		}
 	}
 	return out
@@ -287,8 +411,7 @@ func (s *CronStore) Get(id string) *CronJob {
 	defer s.mu.Unlock()
 	for _, j := range s.jobs {
 		if j.ID == id {
-			copy := *j
-			return &copy
+			return j.clone()
 		}
 	}
 	return nil
@@ -307,25 +430,25 @@ func (s *CronStore) updateFields(id string, fields map[string]any, checks ...fun
 		if job.ID != id {
 			continue
 		}
-		next := *job
+		next := job.clone()
 		for field, value := range fields {
 			switch field {
 			case "id", "created_at", "last_run", "last_error":
 				return fmt.Errorf("cron field %q is read-only", field)
 			}
-			if err := updateJobField(&next, field, value); err != nil {
+			if err := updateJobField(next, field, value); err != nil {
 				return err
 			}
 		}
-		if err := validateCronQueue(&next); err != nil {
+		if err := validateCronQueue(next); err != nil {
 			return err
 		}
 		for _, check := range checks {
-			if err := check(&next); err != nil {
+			if err := check(next); err != nil {
 				return err
 			}
 		}
-		s.jobs[index] = &next
+		s.jobs[index] = next
 		if err := s.save(); err != nil {
 			s.jobs[index] = job
 			return fmt.Errorf("persist cron change: %w", err)
@@ -396,6 +519,93 @@ func updateJobField(job *CronJob, field string, value any) error {
 	case "queue_board_snapshot":
 		if v, ok := value.(string); ok {
 			job.QueueBoardSnapshot = v
+			return nil
+		}
+	case "fallback_key":
+		if v, ok := value.(string); ok {
+			job.FallbackKey = strings.TrimSpace(v)
+			return nil
+		}
+	case "primary_executor":
+		if value == nil {
+			job.PrimaryExecutor = nil
+			return nil
+		}
+		switch v := value.(type) {
+		case string:
+			if strings.TrimSpace(v) == "" {
+				job.PrimaryExecutor = nil
+				return nil
+			}
+			t, err := ParseCronTarget(v)
+			if err != nil {
+				return err
+			}
+			job.PrimaryExecutor = &t
+			return nil
+		case *CronTarget:
+			job.PrimaryExecutor = v
+			return nil
+		case CronTarget:
+			t := v
+			job.PrimaryExecutor = &t
+			return nil
+		default:
+			raw, err := json.Marshal(v)
+			if err != nil {
+				return err
+			}
+			var t CronTarget
+			if err := json.Unmarshal(raw, &t); err != nil {
+				return err
+			}
+			job.PrimaryExecutor = &t
+			return nil
+		}
+	case "fallback_executors":
+		if value == nil {
+			job.FallbackExecutors = nil
+			return nil
+		}
+		switch v := value.(type) {
+		case string:
+			s := strings.TrimSpace(v)
+			if s == "" {
+				job.FallbackExecutors = nil
+				return nil
+			}
+			if strings.HasPrefix(s, "[") {
+				var list []CronTarget
+				if err := json.Unmarshal([]byte(s), &list); err != nil {
+					return err
+				}
+				job.FallbackExecutors = list
+				return nil
+			}
+			parts := strings.Split(s, ",")
+			list := make([]CronTarget, 0, len(parts))
+			for _, part := range parts {
+				t, err := ParseCronTarget(part)
+				if err != nil {
+					return err
+				}
+				list = append(list, t)
+			}
+			job.FallbackExecutors = list
+			return nil
+		case []CronTarget:
+			job.FallbackExecutors = append([]CronTarget(nil), v...)
+			return nil
+		default:
+			raw, err := json.Marshal(v)
+			if err != nil {
+				return err
+			}
+			var list []CronTarget
+			if err := json.Unmarshal(raw, &list); err != nil {
+				return err
+			}
+			job.FallbackExecutors = list
 			return nil
 		}
 	case "session_mode":
@@ -623,7 +833,8 @@ func (cs *CronScheduler) UpdateJob(id string, field string, value any) error {
 		}
 	}
 
-	if field == "queue_dispatch" || field == "queue_board_snapshot" {
+	switch field {
+	case "queue_dispatch", "queue_board_snapshot", "primary_executor", "fallback_executors", "fallback_key":
 		return cs.store.updateFields(id, map[string]any{field: value})
 	}
 
@@ -719,8 +930,7 @@ func (cs *CronScheduler) RunJobNow(id string) error {
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrCronProjectNotFound, job.Project)
 	}
-	snapshot := *job
-	go cs.runJob(&snapshot, true)
+	go cs.runJob(job.clone(), true)
 	return nil
 }
 

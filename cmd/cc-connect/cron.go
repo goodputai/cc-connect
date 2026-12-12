@@ -11,6 +11,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/chenhg5/cc-connect/core"
 )
 
 func runCron(args []string) {
@@ -57,7 +59,9 @@ func closeCronResponseBody(body io.Closer) {
 }
 
 func runCronAdd(args []string) {
-	var project, sessionKey, cronExpr, prompt, execCmd, desc, dataDir, sessionMode, boardSnapshot string
+	var project, sessionKey, cronExpr, prompt, execCmd, desc, dataDir, sessionMode, boardSnapshot, fallbackKey string
+	var primaryExecutor *core.CronTarget
+	var fallbackExecutors []core.CronTarget
 	var timeoutMins *int
 	var silent, mute, queueDispatch bool
 
@@ -127,6 +131,37 @@ func runCronAdd(args []string) {
 			}
 			i++
 			boardSnapshot = args[i]
+		case "--primary-executor":
+			if i+1 == len(args) || strings.HasPrefix(args[i+1], "--") {
+				fmt.Fprintln(os.Stderr, "Error: --primary-executor requires instance/project/session_key")
+				os.Exit(1)
+			}
+			i++
+			target, err := core.ParseCronTarget(args[i])
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: invalid --primary-executor: %v\n", err)
+				os.Exit(1)
+			}
+			primaryExecutor = &target
+		case "--fallback-executor":
+			if i+1 == len(args) || strings.HasPrefix(args[i+1], "--") {
+				fmt.Fprintln(os.Stderr, "Error: --fallback-executor requires instance/project/session_key")
+				os.Exit(1)
+			}
+			i++
+			target, err := core.ParseCronTarget(args[i])
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: invalid --fallback-executor: %v\n", err)
+				os.Exit(1)
+			}
+			fallbackExecutors = append(fallbackExecutors, target)
+		case "--fallback-key":
+			if i+1 == len(args) || strings.HasPrefix(args[i+1], "--") {
+				fmt.Fprintln(os.Stderr, "Error: --fallback-key requires a key")
+				os.Exit(1)
+			}
+			i++
+			fallbackKey = args[i]
 		case "--help", "-h":
 			printCronAddUsage()
 			return
@@ -188,6 +223,15 @@ func runCronAdd(args []string) {
 	}
 	if boardSnapshot != "" {
 		body["queue_board_snapshot"] = boardSnapshot
+	}
+	if primaryExecutor != nil {
+		body["primary_executor"] = primaryExecutor
+	}
+	if len(fallbackExecutors) > 0 {
+		body["fallback_executors"] = fallbackExecutors
+	}
+	if fallbackKey != "" {
+		body["fallback_key"] = fallbackKey
 	}
 	if sessionMode != "" {
 		body["session_mode"] = sessionMode
@@ -314,6 +358,9 @@ func runCronList(args []string) {
 			display += " [queue]"
 			if board, _ := j["queue_board_snapshot"].(string); board != "" {
 				display += " [snapshot " + board + "]"
+			}
+			if fallbacks, ok := j["fallback_executors"].([]any); ok && len(fallbacks) > 0 {
+				display += fmt.Sprintf(" [fallback:%d]", len(fallbacks))
 			}
 		}
 		fmt.Printf("  %s %s  %s  %s\n", enabled, id, expr, display)
@@ -481,8 +528,12 @@ func runCronInfo(args []string) {
 			switch field {
 			case "queue_dispatch":
 				val, ok = false, true
-			case "queue_board_snapshot":
+			case "queue_board_snapshot", "fallback_key":
 				val, ok = "", true
+			case "primary_executor":
+				val, ok = nil, true
+			case "fallback_executors":
+				val, ok = []any{}, true
 			}
 		}
 		if !ok {
@@ -510,6 +561,15 @@ func runCronInfo(args []string) {
 		os.Exit(1)
 	}
 	fmt.Println(prettyJSON.String())
+}
+
+func cronEditAllowsEmpty(field string) bool {
+	switch field {
+	case "queue_board_snapshot", "primary_executor", "fallback_executors", "fallback_key":
+		return true
+	default:
+		return false
+	}
 }
 
 func runCronEdit(args []string) {
@@ -549,7 +609,7 @@ func runCronEdit(args []string) {
 		fmt.Fprintln(os.Stderr, "Run 'cc-connect cron edit --help' for usage.")
 		os.Exit(1)
 	}
-	if !hasValue || (valueStr == "" && field != "queue_board_snapshot") {
+	if !hasValue || (valueStr == "" && !cronEditAllowsEmpty(field)) {
 		fmt.Fprintln(os.Stderr, "Error: value is required")
 		fmt.Fprintln(os.Stderr, "Run 'cc-connect cron edit --help' for usage.")
 		os.Exit(1)
@@ -667,6 +727,9 @@ Options:
       --mute                 Suppress all chat messages
       --queue-dispatch       Enqueue the prompt in the center queue
       --queue-board-snapshot <A|B|DH>  Include the board when dispatch starts
+      --primary-executor <instance/project/session_key>  Override primary executor target
+      --fallback-executor <instance/project/session_key> Ordered fallback executor (repeatable)
+      --fallback-key <key>   Shared idempotency key for mirror cron jobs across hosts
       --data-dir <path>      Data directory (default: ~/.cc-connect)
   -h, --help                 Show this help
 
@@ -706,6 +769,9 @@ Editable Fields (string):
   description   Short description
   session_mode  reuse or new_per_run
   queue_board_snapshot  A, B, DH, or an empty string to clear
+  primary_executor      instance/project/session_key (or empty string to clear)
+  fallback_executors    comma-separated instance/project/session_key or JSON array (empty to clear)
+  fallback_key          shared idempotency key for mirror cron jobs (empty to clear)
 
 Editable Fields (bool: true/false):
   enabled       Enable or disable the task

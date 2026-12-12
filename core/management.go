@@ -1589,9 +1589,9 @@ func (m *ManagementServer) handleCronByID(w http.ResponseWriter, r *http.Request
 		}
 		// Validate related routing and queue fields together before committing
 		// any field of this edit, regardless of the order of the JSON keys.
-		grouped := make(map[string]any, 4)
+		grouped := make(map[string]any, 7)
 		bindingChanged := false
-		for _, field := range []string{"project", "session_key", "queue_dispatch", "queue_board_snapshot"} {
+		for _, field := range []string{"project", "session_key", "queue_dispatch", "queue_board_snapshot", "primary_executor", "fallback_executors", "fallback_key"} {
 			if value, ok := updates[field]; ok {
 				grouped[field] = value
 				delete(updates, field)
