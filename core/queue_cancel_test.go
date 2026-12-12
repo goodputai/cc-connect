@@ -410,6 +410,9 @@ func TestQueueCancelHoldsLaneUntilStopSettles(t *testing.T) {
 				it.CancelStopPending || it.StopRecheckAfter != nil || it.LastError != "") {
 				t.Fatalf("stop already pending was treated as a failure: %+v", it)
 			}
+			if outcome == "exhausted" && (it.CancelStopPending || it.StopRecheckAfter != nil || it.TakeoverStopFailures != takeoverStopRetryLimit || it.LastError == "") {
+				t.Fatalf("exhausted cancel stop retained pending state or lost error audit: %+v", it)
+			}
 			if it.Status != queueStatusCancelled || takeoverStopNeeded(it) {
 				t.Fatalf("stop did not settle: %+v", it)
 			}
@@ -839,6 +842,191 @@ func TestQueueCancelRebaseGuards(t *testing.T) {
 			Executor:       &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
 		}); code != http.StatusCreated || err != nil {
 			t.Fatalf("new_session enqueue after cancel release = HTTP %d %v, want 201", code, err)
+		}
+	})
+
+	t.Run("cancel on stale unreachable or dispatch_failed turn converges immediately without CancelStopPending", func(t *testing.T) {
+		ctx := context.Background()
+		// Unreachable past grace: cancel must reconcile stale immediately.
+		e1 := newQCEnv(t, t.TempDir())
+		id1 := e1.mustEnqueue("stale-unreach-cancel")
+		e1.c.step(ctx)
+		unreachSince := e1.c.now()
+		e1.c.views = func() map[string]queueView {
+			return map[string]queueView{
+				qcLocal: {Known: true, Reachable: false, UnreachableSince: &unreachSince},
+			}
+		}
+		e1.advance(queueExecutorGrace + time.Second)
+		got1, code, err := e1.c.cancel(id1, "host dead")
+		if code != http.StatusOK || err != nil || got1.Status != queueStatusCancelled ||
+			got1.CancelStopPending || got1.DispatchedAt != nil || got1.TurnID != "" || got1.Attempt != "" {
+			t.Fatalf("cancel stale unreachable = HTTP %d %v %+v", code, err, got1)
+		}
+
+		// dispatch_failed past timeout: cancel must reconcile stale immediately.
+		e2 := newQCEnv(t, t.TempDir())
+		id2 := e2.mustEnqueue("stale-dispatch-cancel")
+		e2.c.step(ctx)
+		e2.c.mu.Lock()
+		stuck := e2.c.items[id2].clone()
+		stuck.StartedAt = nil
+		if err := e2.c.commitLocked("simulate lost start report", stuck); err != nil {
+			e2.c.mu.Unlock()
+			t.Fatal(err)
+		}
+		e2.c.mu.Unlock()
+		e2.advance(e2.c.dispatchTimeout + time.Second)
+		got2, code, err := e2.c.cancel(id2, "dispatch timed out")
+		if code != http.StatusOK || err != nil || got2.Status != queueStatusCancelled ||
+			got2.CancelStopPending || got2.DispatchedAt != nil || got2.TurnID != "" || got2.Attempt != "" {
+			t.Fatalf("cancel stale dispatch_failed = HTTP %d %v %+v", code, err, got2)
+		}
+	})
+
+	t.Run("cancel stop pending converges when executor becomes unreachable or removed past grace and unblocks cron fallback", func(t *testing.T) {
+		for _, mode := range []string{"unreachable", "removed"} {
+			t.Run(mode, func(t *testing.T) {
+				ctx := context.Background()
+				e := newQCEnv(t, t.TempDir())
+				// Register both primary (qcLocal) and backup in fleet before enqueue.
+				primaryOnline := true
+				var unreachSince time.Time
+				e.c.views = func() map[string]queueView {
+					now := e.c.now()
+					out := map[string]queueView{
+						"backup": {
+							Known:     true,
+							Reachable: true,
+							FetchedAt: &now,
+							Sessions:  []queueSession{{Project: qcProject, SessionKey: qcKey, State: "idle"}},
+						},
+					}
+					if primaryOnline {
+						out[qcLocal] = queueView{
+							Known:     true,
+							Reachable: true,
+							FetchedAt: &now,
+							Sessions:  []queueSession{{Project: qcProject, SessionKey: qcKey, State: "idle"}},
+						}
+					} else if mode == "unreachable" {
+						out[qcLocal] = queueView{Known: true, Reachable: false, UnreachableSince: &unreachSince}
+					}
+					return out
+				}
+				// Enqueue a cron item on primary (qcLocal) and start it.
+				it1, code, err := e.c.enqueue(queueEnqueueRequest{
+					IdempotencyKey: "cron:patrol:20261212T1700",
+					Title:          "patrol 1",
+					Line:           "L1",
+					Owner:          "o1",
+					RegisteredBy:   "b1",
+					Prompt:         "run patrol 1",
+					Executor:       &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
+				})
+				if code != http.StatusCreated || err != nil {
+					t.Fatalf("enqueue cron 1 = HTTP %d %v", code, err)
+				}
+				e.c.step(ctx)
+				if e.status(it1.ID) != queueStatusRunning {
+					t.Fatalf("cron 1 not running: %s", e.status(it1.ID))
+				}
+
+				// Cancel while executor is still online -> enters CancelStopPending.
+				cancelled, code, err := e.c.cancel(it1.ID, "operator cancelled cron 1")
+				if code != http.StatusOK || err != nil || !cancelled.CancelStopPending {
+					t.Fatalf("cancel cron 1 = HTTP %d %v pending=%t", code, err, cancelled.CancelStopPending)
+				}
+
+				// Next cron occurrence targets healthy backup instance with the same cron prefix.
+				it2, code, err := e.c.enqueue(queueEnqueueRequest{
+					IdempotencyKey: "cron:patrol:20261212T1730",
+					Title:          "patrol 2",
+					Line:           "L1",
+					Owner:          "o1",
+					RegisteredBy:   "b1",
+					Prompt:         "run patrol 2",
+					Executor:       &queueSource{Instance: "backup", Project: qcProject, SessionKey: qcKey},
+				})
+				if code != http.StatusCreated || err != nil {
+					t.Fatalf("enqueue cron 2 = HTTP %d %v", code, err)
+				}
+
+				// Primary now goes unreachable or is removed from fleet; backup stays reachable and idle.
+				unreachSince = e.c.now()
+				primaryOnline = false
+
+				// Before grace: CancelStopPending must still hold busyCronPrefix and block cron 2.
+				e.advance(queueExecutorGrace - time.Second)
+				e.c.step(ctx)
+				if got := e.c.lookup(it1.ID); !got.CancelStopPending || e.status(it2.ID) != queueStatusQueued {
+					t.Fatalf("released before grace (%s): pending=%t cron2=%s", mode, got.CancelStopPending, e.status(it2.ID))
+				}
+
+				// Past grace: step() converges CancelStopPending and dispatches cron 2 on backup.
+				e.advance(2 * time.Second)
+				e.c.step(ctx)
+				if got := e.c.lookup(it1.ID); got.CancelStopPending || got.StopRecheckAfter != nil || got.Status != queueStatusCancelled {
+					t.Fatalf("did not converge past grace (%s): %+v", mode, got)
+				}
+				if e.status(it2.ID) != queueStatusRunning {
+					t.Fatalf("cron 2 was not unblocked on backup after grace (%s): %s", mode, e.status(it2.ID))
+				}
+			})
+		}
+	})
+
+	t.Run("manual stop cancels fallback-enabled running item terminally without switching fallback", func(t *testing.T) {
+		ctx := context.Background()
+		e := newQCEnv(t, t.TempDir())
+		primary := queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey}
+		backup := queueSource{Instance: "backup", Project: qcProject, SessionKey: qcKey}
+		e.c.views = func() map[string]queueView {
+			now := e.c.now()
+			return map[string]queueView{
+				qcLocal: {
+					Known:     true,
+					Reachable: true,
+					FetchedAt: &now,
+					Sessions:  []queueSession{{Project: qcProject, SessionKey: qcKey, State: "idle"}},
+				},
+				"backup": {
+					Known:     true,
+					Reachable: true,
+					FetchedAt: &now,
+					Sessions:  []queueSession{{Project: qcProject, SessionKey: qcKey, State: "idle"}},
+				},
+			}
+		}
+		it, code, err := e.c.enqueue(queueEnqueueRequest{
+			IdempotencyKey:    "cron:manual-stop-fb:20261212T1800",
+			Title:             "fallback patrol",
+			Line:              "L1",
+			Owner:             "o1",
+			RegisteredBy:      "b1",
+			Prompt:            "run patrol",
+			Executor:          &primary,
+			FallbackExecutors: []queueSource{backup},
+		})
+		if code != http.StatusCreated || err != nil {
+			t.Fatalf("enqueue fallback item = HTTP %d %v", code, err)
+		}
+		e.c.step(ctx)
+		active := e.c.lookup(it.ID)
+		if active.Status != queueStatusRunning {
+			t.Fatalf("fallback item not running: %s", active.Status)
+		}
+		if _, err := e.c.report(it.ID, "finished", queueTurnReport{
+			Status:  queueReportFailed,
+			Reason:  queueReasonManualStop,
+			Attempt: active.Attempt,
+			TurnID:  active.TurnID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got := e.c.lookup(it.ID)
+		if got.Status != queueStatusCancelled || got.Instance != qcLocal || got.FallbackIndex != 0 || len(got.FallbackHistory) != 0 {
+			t.Fatalf("manual stop on fallback item switched or failed to cancel terminally: %+v", got)
 		}
 	})
 }

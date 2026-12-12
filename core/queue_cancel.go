@@ -62,8 +62,38 @@ func (c *queueCenter) deferCancelledStopRecheckLocked(it *queueItem, now time.Ti
 }
 
 func (c *queueCenter) reconcileCancelledStopViewLocked(it *queueItem, view queueView, now time.Time) *queueItem {
-	if !it.CancelStopPending || !takeoverStopNeeded(it) || c.inflight[it.ID] || c.takeoverStops[it.ID] ||
-		(it.TurnID != "" && it.TakeoverStopFailures == 0) {
+	if !it.CancelStopPending || !takeoverStopNeeded(it) || c.inflight[it.ID] || c.takeoverStops[it.ID] {
+		return it
+	}
+	if !view.Reachable {
+		var reason string
+		if view.UnreachableSince != nil && now.Sub(*view.UnreachableSince) >= queueExecutorGrace {
+			reason = "cancelled turn executor unreachable past grace"
+		} else if !view.Known {
+			ref := it.FinishedAt
+			if ref == nil {
+				ref = it.StartedAt
+			}
+			if ref == nil {
+				ref = it.DispatchedAt
+			}
+			if ref != nil && now.Sub(*ref) >= queueExecutorGrace {
+				reason = "cancelled turn executor unknown past grace"
+			}
+		}
+		if reason == "" {
+			return it
+		}
+		next := it.clone()
+		next.CancelStopPending, next.StopRecheckAfter = false, nil
+		next.note(now, next.Status, reason)
+		if err := c.commitLocked(reason, next); err != nil {
+			slog.Warn("queue cancelled turn unreachable convergence not persisted", "item_id", it.ID, "error", err)
+			return it
+		}
+		return next
+	}
+	if it.TurnID != "" && it.TakeoverStopFailures == 0 {
 		return it
 	}
 	if it.StopRecheckAfter == nil {

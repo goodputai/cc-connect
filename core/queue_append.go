@@ -415,13 +415,11 @@ func (c *queueCenter) stopSupersededTurn(ctx context.Context, instance string, r
 		next.PreemptStopAttempt, next.PreemptStopTurnID = "", ""
 	} else {
 		next.TakeoverStopFailures++
-		if next.CancelStopPending {
-			next.StopRecheckAfter = c.nextCancelledStopRecheck(c.now())
-		}
 		note = fmt.Sprintf("%s failed (%d/%d): %v", action, next.TakeoverStopFailures, takeoverStopRetryLimit, err)
 		if next.TakeoverStopFailures == takeoverStopRetryLimit {
 			note += ", retry limit reached"
 			if next.CancelStopPending {
+				next.CancelStopPending, next.StopRecheckAfter = false, nil
 				next.LastError = note
 			} else {
 				next.LastError = takeoverStopLimitError
@@ -429,6 +427,8 @@ func (c *queueCenter) stopSupersededTurn(ctx context.Context, instance string, r
 					wakes = append(wakes, c.prepareWakeLocked(next, next.Source, ":takeover-stop-failed:"+req.Attempt, nil))
 				}
 			}
+		} else if next.CancelStopPending {
+			next.StopRecheckAfter = c.nextCancelledStopRecheck(c.now())
 		}
 	}
 	next.note(c.now(), next.Status, note)
