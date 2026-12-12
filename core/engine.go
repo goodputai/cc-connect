@@ -6620,6 +6620,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						break
 					}
 				}
+				if q, ok := state.agentSession.(DeferredMessageSender); ok && q.PendingMidTurnMessages() > 0 {
+					session.protectQueueTurnWithHumanInput()
+				}
 				remainingQueue := len(state.pendingMessages)
 				state.platform = queued.platform
 				state.replyCtx = queued.replyCtx
@@ -6666,6 +6669,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				queuedPrompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
 
 				state.mu.Lock()
+				if state.stopped || state.directPreempted || session.isDirectPreempted() {
+					state.mu.Unlock()
+					return
+				}
 				as := state.agentSession // capture under lock to avoid race with cleanup
 				state.mu.Unlock()
 				turnBackend = as
@@ -7111,6 +7118,9 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 				break
 			}
 		}
+		if q, ok := state.agentSession.(DeferredMessageSender); ok && q.PendingMidTurnMessages() > 0 {
+			session.protectQueueTurnWithHumanInput()
+		}
 		cancelIdle := state.agentSessionIdleCancel
 		state.agentSessionIdleCancel = nil
 		state.agentSessionIdleToken = 0
@@ -7133,7 +7143,11 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 
 		state.mu.Lock()
 		as := state.agentSession // capture under lock to avoid race with cleanup (mirrors #1436)
+		stopped := state.stopped || state.directPreempted || session.isDirectPreempted()
 		state.mu.Unlock()
+		if stopped {
+			continue
+		}
 		if as == nil || !as.Alive() {
 			e.send(queued.platform, queued.replyCtx, fmt.Sprintf(e.i18n.T(MsgError), "agent session ended"))
 			e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent session ended"))
@@ -7147,6 +7161,13 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		// locked (every later message/cron/timer then sees "is busy").
 		e.stopUnsolicitedReader(state)
 		e.drainAgentEvents(state, session, sessions, sessionKey)
+
+		state.mu.Lock()
+		stopped = state.stopped || state.directPreempted || session.isDirectPreempted()
+		state.mu.Unlock()
+		if stopped {
+			continue
+		}
 
 		session.AddHistory("user", queued.content)
 
@@ -7282,14 +7303,15 @@ func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
 		return
 	}
 	state.mu.Lock()
-	if state.stopped {
+	as := state.agentSession
+	if state.stopped || as == nil {
 		state.mu.Unlock()
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsNoSession))
 		return
 	}
 	session.protectQueueTurnWithHumanInput()
 	state.mu.Unlock()
-	if err := state.agentSession.Send(text, "", nil, nil); err != nil {
+	if err := as.Send(text, "", nil, nil); err != nil {
 		slog.Error("ps: send failed", "error", err)
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsSendFailed))
 		return

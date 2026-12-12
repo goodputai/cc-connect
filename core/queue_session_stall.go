@@ -209,6 +209,9 @@ func (x *queueExecutor) stopSession(ctx context.Context, req queueSessionStopReq
 					return false // preserve human input already queued in engine pendingMessages
 				}
 			}
+			if q, ok := state.agentSession.(DeferredMessageSender); ok && q.PendingMidTurnMessages() > 0 {
+				return false // preserve human input queued in backend deferred FIFO
+			}
 			turnDone = make(chan struct{})
 			backendClosed = make(chan struct{})
 			session.directPreemptDone = turnDone
