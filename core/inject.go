@@ -66,6 +66,9 @@ func (e *Engine) InjectToBusySession(sessionKey, prompt string) (string, error) 
 		return "", errQueueStalled
 	}
 	status, err := injectIntoStateLocked(state, prompt, "", nil, nil)
+	if err == nil && status == InjectInjected {
+		session.protectQueueTurnWithHumanInput()
+	}
 	state.mu.Unlock()
 	if err != nil || status != InjectInjected {
 		return status, err

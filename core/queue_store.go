@@ -40,7 +40,7 @@ func (c *queueCenter) writeItem(it *queueItem) error {
 
 func (c *queueCenter) commitLocked(note string, items ...*queueItem) error {
 	for _, it := range items {
-		if it.Status != queueStatusQueued || it.Executor == nil {
+		if it.Executor == nil || (it.Status != queueStatusQueued && (it.Status != queueStatusRunning || it.StartedAt != nil)) {
 			it.clearDirectPreempt()
 		}
 		it.Revision++
