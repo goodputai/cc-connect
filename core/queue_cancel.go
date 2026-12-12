@@ -25,7 +25,9 @@ func (c *queueCenter) markCancelled(it *queueItem, reason string) string {
 func (c *queueCenter) prepareCancelledStop(it, previous *queueItem) {
 	if previous.PreemptStopAttempt != "" {
 		it.Attempt, it.TurnID = previous.PreemptStopAttempt, previous.PreemptStopTurnID
-	} else if previous.Status != queueStatusRunning || previous.DispatchedAt == nil || previous.Attempt == "" {
+	} else if !previous.hasDispatchedTurn() || previous.Attempt == "" {
+		it.DispatchedAt, it.ExecutionStartedAt = nil, nil
+		it.TurnID, it.Attempt = "", ""
 		return
 	}
 	it.CancelStopPending = true

@@ -1009,6 +1009,9 @@ func (c *queueCenter) laneBusyLocked(target *queueSource, views map[string]queue
 		if c.inflight[other.ID] || c.takeoverStops[other.ID] {
 			return true, "turn start/stop in progress for " + other.ID
 		}
+		if other.CancelStopPending && takeoverStopNeeded(other) {
+			return true, "cancelling item " + other.ID
+		}
 		if other.hasDispatchedTurn() {
 			if stale := c.staleDispatchedTurnReasonLocked(other, view, now); stale != "" {
 				return true, "stale running item " + other.ID + " (" + stale + ")"
