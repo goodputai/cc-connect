@@ -224,6 +224,7 @@ func (f *queueFleet) probeCron(ctx context.Context, targets []queueSource) map[s
 // responses directly. Normal dispatch also needs to see the recovered peers.
 func (f *queueFleet) refresh(ctx context.Context, peers []*queueRemote) []queueFleetNode {
 	next := make([]queueFleetNode, len(peers))
+	interrupted := make([]bool, len(peers))
 	var wg sync.WaitGroup
 	for i, peer := range peers {
 		wg.Go(func() {
@@ -232,6 +233,10 @@ func (f *queueFleet) refresh(ctx context.Context, peers []*queueRemote) []queueF
 			sent := time.Now()
 			sessions, boot, err := peer.fetchSessions(ctx)
 			if err != nil {
+				// Attribute the deadline to this request, not a slower sibling.
+				// A normal client timeout with a live caller is an offline signal.
+				interrupted[i] = errors.Is(err, context.Canceled) ||
+					(ctx.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded))
 				failedAt := time.Now()
 				var status queueSessionHTTPError
 				rejected := errors.As(err, &status) && status < 500 && status != http.StatusRequestTimeout
@@ -248,13 +253,13 @@ func (f *queueFleet) refresh(ctx context.Context, peers []*queueRemote) []queueF
 		previous := f.nodes[node.Instance]
 		// A periodic poll started before a fresh probe can finish after it.
 		if node.requestedAt.Before(previous.requestedAt) {
+			previous.Sessions = append([]queueSession(nil), previous.Sessions...)
 			next[i] = previous
 			continue
 		}
-		// A slow sibling can exhaust the shared budget after this peer
-		// succeeded. Publish the success, but never mark an instance offline
-		// just because a caller cancelled or shortened its request.
-		if ctx.Err() == context.Canceled || (ctx.Err() != nil && !node.Reachable) {
+		// Explicit cancellation invalidates the batch. A deadline only
+		// invalidates requests actually cut short by that deadline.
+		if ctx.Err() == context.Canceled || interrupted[i] {
 			continue
 		}
 		if !node.Reachable {
@@ -468,8 +473,9 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 	if err != nil {
 		return err
 	}
-	go fleet.run(ctx)
-	go center.run(ctx)
+	s.queueCenter = center
+	s.queueWG.Go(func() { fleet.run(ctx) })
+	s.queueWG.Go(func() { center.run(ctx) })
 	return nil
 }
 

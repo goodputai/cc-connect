@@ -22,10 +22,14 @@ func defaultCronRetry() cronRetryPolicy {
 }
 
 func parseCronRetry(backoff, window string) (cronRetryPolicy, error) {
+	backoff, window = strings.TrimSpace(backoff), strings.TrimSpace(window)
 	p := defaultCronRetry()
 	if window != "" {
 		d, err := time.ParseDuration(window)
-		if err != nil || d <= 0 || d > 5*time.Minute {
+		if err != nil {
+			return p, fmt.Errorf("queue_center.cron_retry_window: %w", err)
+		}
+		if d <= 0 || d > 5*time.Minute {
 			return p, errors.New("queue_center.cron_retry_window must be positive and at most 5m")
 		}
 		p.window = d
@@ -37,7 +41,10 @@ func parseCronRetry(backoff, window string) (cronRetryPolicy, error) {
 		p.backoff = nil
 		for _, raw := range strings.Split(backoff, ",") {
 			d, err := time.ParseDuration(strings.TrimSpace(raw))
-			if err != nil || d <= 0 || len(p.backoff) >= 8 {
+			if err != nil {
+				return p, fmt.Errorf("queue_center.cron_retry_backoff: %w", err)
+			}
+			if d <= 0 || len(p.backoff) >= 8 {
 				return p, errors.New("queue_center.cron_retry_backoff must be off or 1-8 positive durations")
 			}
 			p.backoff = append(p.backoff, d)
@@ -138,7 +145,7 @@ func (c *queueCenter) claimCronProbeLocked(ctx context.Context, it *queueItem, n
 		if ctx.Err() != nil || current == nil || current.CronRetry != state || !c.queueItemPendingLocked(current) {
 			return
 		}
-		if err := c.applyCronProbeLocked(current, views, now); err != nil {
+		if err := c.applyCronProbeLocked(current, views, halted, haltErr); err != nil {
 			slog.Error("queue cron probe not persisted", "item_id", it.ID, "error", err)
 		}
 	}
@@ -167,13 +174,30 @@ func cronProbeSummary(targets []queueSource, views map[string]queueView) string 
 	return strings.Join(summary, ", ")
 }
 
-func (c *queueCenter) applyCronProbeLocked(it *queueItem, views map[string]queueView, sent time.Time) error {
+func (c *queueCenter) applyCronProbeLocked(it *queueItem, views map[string]queueView, halted bool, haltErr error) error {
 	next := it.clone()
 	state := *it.CronRetry
 	now := c.now()
 	targets := it.fallbackCandidates()
+	// failedItem clears Executor. Preserve the original route even if the
+	// very first probe aborts or all targets remain offline.
+	if next.PrimaryExecutor == nil && len(targets) > 0 {
+		primary := targets[0]
+		next.PrimaryExecutor = &primary
+	}
+	abort := func(detail string) error {
+		next.FallbackAlert = "fallback aborted: " + detail
+		return c.finishLocked(c.failedItem(next, next.FallbackAlert), next.FallbackAlert)
+	}
+	// A failed preflight skipped the probe. Never reinterpret it as
+	// exhaustion by reading a potentially changed stop marker again.
+	if haltErr != nil {
+		return abort("cannot check group stop marker")
+	}
+	if halted {
+		return abort("group is stopped")
+	}
 	var events []queueFallbackEvent
-	var reason string
 	if views != nil {
 		state.Attempts++
 		// All I/O is complete. Re-check stop markers and prefer the primary
@@ -183,12 +207,11 @@ func (c *queueCenter) applyCronProbeLocked(it *queueItem, views map[string]queue
 		next.note(now, next.Status, fmt.Sprintf("cron probe #%d elapsed=%s %s", state.Attempts, now.Sub(state.StartedAt).Round(time.Millisecond), cronProbeSummary(targets, views)))
 		switch {
 		case err != nil:
-			reason = "fallback aborted: " + err.Error()
+			return abort(err.Error())
 		case idx >= 0:
 			target := targets[idx]
 			state.NextAt = time.Time{}
 			next.CronRetry = &state
-			next.PrimaryExecutor = &targets[0]
 			next.assign(&target)
 			next.FallbackIndex = idx
 			// All prior skips are pre-dispatch offline observations. Replace
@@ -208,22 +231,18 @@ func (c *queueCenter) applyCronProbeLocked(it *queueItem, views map[string]queue
 			c.signal()
 			return nil
 		case allCronTargetsOffline(targets, views) && state.Attempts < len(c.cronRetry.backoff) && now.Before(state.Deadline):
-			state.NextAt = sent.Add(c.cronRetry.backoff[state.Attempts])
+			state.NextAt = now.Add(c.cronRetry.backoff[state.Attempts])
 			next.CronRetry = &state
 			return c.commitLocked("cron probe offline", next)
 		}
-	} else if halted, err := c.isItemGroupHalted(it); err != nil || halted {
-		reason = "fallback aborted: group stopped or stop marker unavailable"
 	}
-	if reason == "" {
-		if len(events) == 0 {
-			for _, target := range targets {
-				events = append(events, queueFallbackEvent{At: now, From: target, Reason: queueReasonExecutorUnavail})
-			}
+	if len(events) == 0 {
+		for _, target := range targets {
+			events = append(events, queueFallbackEvent{At: now, From: target, Reason: queueReasonExecutorUnavail})
 		}
-		next.FallbackHistory = events
-		reason = formatFallbackExhaustedAlert(next, next.FallbackHistory)
 	}
+	next.FallbackHistory = events
+	reason := formatFallbackExhaustedAlert(next, next.FallbackHistory)
 	alert := fmt.Sprintf("%s (cron probes=%d elapsed=%s)", reason, state.Attempts, now.Sub(state.StartedAt).Round(time.Millisecond))
 	next.FallbackAlert = alert
 	next = c.failedItem(next, alert)

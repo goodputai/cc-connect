@@ -637,7 +637,7 @@ func (c *queueCenter) reachableAlertTargetsLocked(it *queueItem, views map[strin
 			continue
 		}
 		if view, ok := views[cand.Instance]; ok && view.Reachable {
-			if _, hasSession := view.session(cand.Project, cand.SessionKey); hasSession {
+			if row, hasSession := view.session(cand.Project, cand.SessionKey); hasSession && !row.Halted {
 				out = append(out, cand)
 			}
 		}

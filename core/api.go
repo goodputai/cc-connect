@@ -30,6 +30,8 @@ type APIServer struct {
 	queueHTTP   *http.Server
 	queueCancel context.CancelFunc
 	queueTurns  *queueExecutor
+	queueCenter *queueCenter
+	queueWG     sync.WaitGroup
 	mux         *http.ServeMux
 	engines     map[string]*Engine // project name → engine
 	cron        *CronScheduler
@@ -203,6 +205,8 @@ func (s *APIServer) Stop() {
 			slog.Debug("queue HTTP server close failed", "error", err)
 		}
 	}
+	// The center joins its own outstanding cron probes before returning.
+	s.queueWG.Wait()
 	if s.server != nil {
 		if err := s.server.Close(); err != nil && err != http.ErrServerClosed {
 			slog.Debug("api server close failed", "error", err)

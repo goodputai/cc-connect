@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -121,6 +122,7 @@ func TestCronRetryExhaustionAndIdempotency(t *testing.T) {
 	}
 	it := e.c.lookup(id)
 	if it.Executor != nil || it.CronRetry != nil || it.Status != queueStatusQueued || len(it.FallbackHistory) != 2 ||
+		it.PrimaryExecutor == nil || it.PrimaryExecutor.Instance != "ser7" || len(it.fallbackCandidates()) != 2 ||
 		!strings.Contains(it.LastError, "probes=4 elapsed=41s") || !strings.Contains(it.FallbackAlert, "定时任务全链路失败") {
 		t.Fatalf("missing terminal evidence: %+v", it)
 	}
@@ -204,7 +206,8 @@ func TestCronRetryGuards(t *testing.T) {
 		e.advance(3 * time.Second)
 		e.c.step(t.Context())
 		it := e.c.lookup(id)
-		if it.Executor != nil || it.CronRetry != nil || !strings.Contains(it.LastError, "stopped") || len(e.sentInstances()) != 0 {
+		if it.Executor != nil || it.CronRetry != nil || !strings.Contains(it.LastError, "stopped") || len(e.sentInstances()) != 0 ||
+			it.PrimaryExecutor == nil || len(e.notes) != 0 || len(e.alerts) != 0 {
 			t.Fatalf("halt ignored: %+v", it)
 		}
 	})
@@ -498,5 +501,287 @@ func TestCronRetryHTTPAckAndCenterShutdown(t *testing.T) {
 	}
 	if it := e.c.lookup(res.ID); !it.waitingForProbe() || it.CronRetry.Attempts != 0 || len(e.sentInstances()) != 0 || len(e.notes) > 0 {
 		t.Fatalf("shutdown lost retry: %+v", it)
+	}
+}
+
+func TestCronRetryRemoteHaltIsSilent(t *testing.T) {
+	e := newFBEnv(t)
+	res, _, err := e.c.enqueue(cronFallbackReq(retryKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.setReachable("ser7", false)
+	e.setReachable("n239", false)
+	e.c.step(t.Context())
+	if it := e.c.lookup(res.ID); !it.waitingForProbe() || it.PrimaryExecutor == nil {
+		t.Fatalf("queued loss did not schedule probe: %+v", it)
+	}
+	e.setReachable("ser7", true)
+	views := e.c.views()
+	views["ser7"].Sessions[0].Halted = true
+	e.c.probeCron = func(context.Context, []queueSource) map[string]queueView { return views }
+	e.advance(3 * time.Second)
+	e.c.step(t.Context())
+	it := e.c.lookup(res.ID)
+	if it.Executor != nil || it.CronRetry != nil || it.PrimaryExecutor == nil ||
+		!strings.Contains(it.FallbackAlert, "stopped") || it.LastError != it.FallbackAlert ||
+		len(e.notes) != 0 || len(e.alerts) != 0 || len(e.sentInstances()) != 0 {
+		t.Errorf("halted session must abort silently: error=%q notes=%v alerts=%v", it.LastError, e.notes, e.alerts)
+	}
+	e.c.mu.Lock()
+	targets := e.c.reachableAlertTargetsLocked(it, views)
+	e.c.mu.Unlock()
+	if len(targets) != 0 {
+		t.Errorf("halted target eligible for notifications: %v", targets)
+	}
+}
+
+func TestCronRetryHaltCheckFailureIsFinal(t *testing.T) {
+	e := offlineCron(t)
+	id := enqueueOfflineCron(t, e)
+	e.advance(3 * time.Second)
+	// Claim directly so unrelated lane checks in step cannot consume the error.
+	e.c.mu.Lock()
+	probe := e.c.claimCronProbeLocked(t.Context(), e.c.items[id], e.c.now())
+	e.c.mu.Unlock()
+	if probe == nil {
+		t.Fatal("missing claim")
+	}
+	checks := 0
+	e.c.halt = func(string) (bool, error) {
+		checks++
+		if checks == 1 {
+			return false, errors.New("temporary stop marker error")
+		}
+		return false, nil
+	}
+	e.c.probeCron = func(context.Context, []queueSource) map[string]queueView {
+		t.Fatal("unsafe to probe after a halt check error")
+		return nil
+	}
+	probe()
+	it := e.c.lookup(id)
+	if checks != 1 || it.Executor != nil || it.PrimaryExecutor == nil || it.CronRetry != nil ||
+		!strings.Contains(it.LastError, "cannot check group stop marker") || it.FallbackAlert != it.LastError ||
+		strings.Contains(it.LastError, "probes=0") || len(e.notes) != 0 || len(e.alerts) != 0 {
+		t.Fatalf("halt check was reinterpreted as exhaustion: checks=%d error=%q notes=%v alerts=%v", checks, it.LastError, e.notes, e.alerts)
+	}
+}
+
+func TestCronRetryReceiptIsolation(t *testing.T) {
+	for _, action := range []string{"done", "superseded"} {
+		t.Run(action, func(t *testing.T) {
+			e := offlineCron(t)
+			id := enqueueOfflineCron(t, e)
+			e.setReachable("ser7", true)
+			req := cronFallbackReq("ordinary-order")
+			req.FallbackExecutors = nil
+			req.Prompt = "unrelated work"
+			res, _, err := e.c.enqueue(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.c.step(t.Context())
+			active := e.c.lookup(res.ID)
+			pending := e.c.lookup(id)
+			if active.StartedAt == nil || !pending.waitingForProbe() {
+				t.Fatal("expected active order alongside waiting cron")
+			}
+			if len(active.DispatchQueue) != 0 || strings.Contains(active.DispatchBody, id) {
+				t.Errorf("waiting cron leaked into ordinary dispatch: %+v", active.DispatchQueue)
+			}
+			outcome := queueTurnAction{ID: id, Action: action, Reason: "claimed by sibling"}
+			if action == "superseded" {
+				outcome.By = active.ID
+			}
+			receipt := queueTurnReceipt{Items: []queueTurnAction{outcome}}
+			// Even an old dispatcher offering this exact revision must be
+			// rejected by the receipt validator, independent of filtering.
+			legacy := active.clone()
+			legacy.DispatchQueue = []queueBrief{{ID: id, Revision: pending.Revision}}
+			e.c.mu.Lock()
+			_, err = e.c.applyQueueReceiptLocked(legacy, legacy.clone(), receipt)
+			e.c.mu.Unlock()
+			if err == nil || !strings.Contains(err.Error(), "unavailable") {
+				t.Errorf("accepted legacy receipt: %v", err)
+			}
+			_, err = e.c.report(active.ID, "finished", queueTurnReport{TurnID: active.TurnID, Attempt: active.Attempt, Status: queueReportDone, Tail: "ordinary order finished", QueueReceipt: &receipt})
+			if err != nil {
+				t.Fatal(err)
+			}
+			finished := e.c.lookup(res.ID)
+			after := e.c.lookup(id)
+			if finished.Status != queueStatusDone || !strings.Contains(finished.History[len(finished.History)-1].Note, "queue receipt rejected") ||
+				!after.waitingForProbe() || after.Revision != pending.Revision || after.Status != queueStatusQueued || after.SupersededBy != "" {
+				t.Fatalf("receipt affected cron: status=%s revision=%d superseded=%q", after.Status, after.Revision, after.SupersededBy)
+			}
+		})
+	}
+}
+
+func TestCronRetryBackoffAfterSlowProbe(t *testing.T) {
+	e := offlineCron(t)
+	id := enqueueOfflineCron(t, e)
+	calls := 0
+	e.c.probeCron = func(context.Context, []queueSource) map[string]queueView {
+		calls++
+		e.advance(5 * time.Second)
+		return e.c.views()
+	}
+	e.advance(3 * time.Second)
+	e.c.step(t.Context())
+	it := e.c.lookup(id)
+	if !it.waitingForProbe() || it.CronRetry.NextAt.Sub(e.clock) != 6*time.Second {
+		t.Fatalf("probe time consumed the next delay: now=%s state=%+v", e.clock, it.CronRetry)
+	}
+	e.advance(6*time.Second - time.Millisecond)
+	e.c.step(t.Context())
+	if calls != 1 {
+		t.Fatal("second probe fired early")
+	}
+	e.advance(time.Millisecond)
+	e.c.step(t.Context())
+	if calls != 2 {
+		t.Fatal("second probe not scheduled")
+	}
+}
+
+func TestCronRetrySlowPeerKeepsFastRejection(t *testing.T) {
+	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusForbidden) }))
+	defer fast.Close()
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	defer slow.Close()
+	fleet := queueFleet{nodes: map[string]queueFleetNode{
+		"fast": {Instance: "fast", Reachable: true, Sessions: []queueSession{{State: "idle"}}},
+		"slow": {Instance: "slow", Reachable: true},
+	}, peers: []*queueRemote{
+		{name: "fast", url: fast.URL, client: fast.Client()},
+		{name: "slow", url: slow.URL, client: slow.Client()},
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancel()
+	results := fleet.probeCron(ctx, []queueSource{{Instance: "fast"}, {Instance: "slow"}})
+	nodes := fleet.snapshot()
+	if ctx.Err() != context.DeadlineExceeded || !results["fast"].probeRejected || nodes[0].Reachable || !nodes[0].probeRejected ||
+		len(nodes[0].Sessions) != 0 || nodes[0].unreachableSince == nil || !nodes[1].Reachable {
+		t.Fatalf("shared deadline corrupted per-peer results: %+v", nodes)
+	}
+}
+
+func TestCronRetryConfigWhitespaceAndWrappedErrors(t *testing.T) {
+	p, err := parseCronRetry(" off ", " 55s ")
+	if err != nil || len(p.backoff) != 0 {
+		t.Fatalf("off with whitespace: %+v, %v", p, err)
+	}
+	p, err = parseCronRetry(" 1s, 2s ", " 10s ")
+	if err != nil || len(p.backoff) != 2 || p.window != 10*time.Second {
+		t.Fatalf("trimmed policy: %+v, %v", p, err)
+	}
+	for _, tc := range [][2]string{{"bad", ""}, {"", "bad"}} {
+		_, err := parseCronRetry(tc[0], tc[1])
+		if errors.Unwrap(err) == nil {
+			t.Errorf("lost duration parse error for %v: %v", tc, err)
+		}
+	}
+}
+
+func TestCronRetryStaleRefreshCopiesSessions(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("[]")) }))
+	defer s.Close()
+	fleet := queueFleet{nodes: map[string]queueFleetNode{
+		"peer": {Instance: "peer", Reachable: true, requestedAt: time.Now().Add(time.Hour), Sessions: []queueSession{{State: "idle"}}},
+	}, peers: []*queueRemote{{name: "peer", url: s.URL, client: s.Client()}}}
+	result := fleet.refresh(t.Context(), fleet.peers)
+	result[0].Sessions[0].State = "busy"
+	if fleet.snapshot()[0].Sessions[0].State != "idle" {
+		t.Fatal("stale refresh returned a mutable alias into the fleet cache")
+	}
+}
+
+func TestCronRetryAPIServerStopWaitsForProbe(t *testing.T) {
+	var calls atomic.Int32
+	inFlight, cancelled := make(chan struct{}), make(chan struct{})
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n <= 2 {
+			// First periodic poll marks both peers offline.
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if n == 3 {
+			close(inFlight)
+		}
+		<-r.Context().Done()
+		if n == 3 {
+			close(cancelled)
+		}
+	}))
+	defer peer.Close()
+	s := &APIServer{}
+	s.Stop() // queue disabled
+	cfg := QueueCenterConfig{Instance: "center", Address: "127.0.0.1:0", CronRetryBackoff: "20ms,50ms", CronRetryWindow: "10s",
+		Peers: []QueuePeerConfig{{Name: "ser7", URL: peer.URL}, {Name: "n239", URL: peer.URL}}}
+	if err := s.StartQueueCenter(cfg, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop() // repeat after explicit shutdown
+	c := s.queueCenter
+	req := cronFallbackReq(retryKey)
+	deadline := time.Now().Add(3 * time.Second)
+	for !allCronTargetsOffline([]queueSource{*req.Executor, req.FallbackExecutors[0]}, c.views()) {
+		if time.Now().After(deadline) {
+			t.Fatal("initial fleet poll did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	res, _, err := c.enqueue(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	it := c.lookup(res.ID)
+	if !it.waitingForProbe() || it.CronRetry.Deadline.Sub(it.CronRetry.StartedAt) != 10*time.Second ||
+		it.CronRetry.NextAt.Sub(it.CronRetry.StartedAt) != 20*time.Millisecond {
+		t.Fatalf("configuration not applied: %+v", it.CronRetry)
+	}
+	// Wake the real scheduler at the configured due time, ahead of the
+	// periodic poll. Do not replace the probe, transport or shutdown hook.
+	time.Sleep(time.Until(it.CronRetry.NextAt))
+	c.signal()
+	select {
+	case <-inFlight:
+	case <-time.After(3 * time.Second):
+		t.Fatal("probe never reached peer")
+	}
+	// Hold the worker at its final lock acquisition after HTTP cancellation.
+	// Waiting just for the socket to close cannot satisfy this assertion.
+	c.mu.Lock()
+	if c.cronProbes[res.ID] == nil {
+		c.mu.Unlock()
+		t.Fatal("expected an in-flight retry")
+	}
+	stopped := make(chan struct{})
+	go func() { s.Stop(); close(stopped) }()
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		c.mu.Unlock()
+		t.Fatal("Stop did not cancel HTTP probe")
+	}
+	select {
+	case <-stopped:
+		c.mu.Unlock()
+		t.Fatal("Stop returned before probe cleanup")
+	case <-time.After(50 * time.Millisecond):
+	}
+	c.mu.Unlock()
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not join the center")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.cronProbes) != 0 || c.items[res.ID].Revision != it.Revision {
+		t.Fatal("unfinished probe or state mutation on shutdown")
 	}
 }
