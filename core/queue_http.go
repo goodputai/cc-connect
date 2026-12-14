@@ -35,6 +35,7 @@ type QueuePeerConfig struct {
 type QueueCenterConfig struct {
 	Address, Instance                                 string
 	Peers                                             []QueuePeerConfig
+	CronRetryBackoff, CronRetryWindow                 string
 	StallAfter, StopAfter                             string
 	StallNotifySession                                string
 	DisableRestartResume                              bool
@@ -70,6 +71,8 @@ type queueFleetNode struct {
 	Sessions         []queueSession `json:"sessions"`
 	processStartedAt time.Time
 	unreachableSince *time.Time
+	requestedAt      time.Time
+	probeRejected    bool
 }
 
 type queueRemote struct {
@@ -93,6 +96,12 @@ func newQueueRemote(cfg QueuePeerConfig) (*queueRemote, error) {
 	return &queueRemote{cfg.Name, strings.TrimRight(target.String(), "/"), client}, nil
 }
 
+type queueSessionHTTPError int
+
+func (e queueSessionHTTPError) Error() string {
+	return fmt.Sprintf("executor session lookup returned HTTP %d", int(e))
+}
+
 func (p *queueRemote) fetchSessions(ctx context.Context) ([]queueSession, time.Time, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.url+"/x/sessions", nil)
 	if err != nil {
@@ -104,7 +113,7 @@ func (p *queueRemote) fetchSessions(ctx context.Context) ([]queueSession, time.T
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, time.Time{}, fmt.Errorf("executor session lookup returned HTTP %d", res.StatusCode)
+		return nil, time.Time{}, queueSessionHTTPError(res.StatusCode)
 	}
 	var sessions []queueSession
 	if err := json.NewDecoder(res.Body).Decode(&sessions); err != nil {
@@ -185,9 +194,38 @@ type queueFleet struct {
 }
 
 func (f *queueFleet) poll(ctx context.Context) {
-	next := make([]queueFleetNode, len(f.peers))
+	f.refresh(ctx, f.peers)
+}
+
+func (node queueFleetNode) view() queueView {
+	return queueView{Known: true, Reachable: node.Reachable, FetchedAt: node.FetchedAt, Sessions: node.Sessions,
+		UnreachableSince: node.unreachableSince, ProcessStartedAt: node.processStartedAt, probeRejected: node.probeRejected}
+}
+
+func (f *queueFleet) probeCron(ctx context.Context, targets []queueSource) map[string]queueView {
+	wanted := make(map[string]bool, len(targets))
+	for _, target := range targets {
+		wanted[target.Instance] = true
+	}
+	var peers []*queueRemote
+	for _, peer := range f.peers {
+		if wanted[peer.name] {
+			peers = append(peers, peer)
+		}
+	}
+	views := make(map[string]queueView, len(peers))
+	for _, node := range f.refresh(ctx, peers) {
+		views[node.Instance] = node.view()
+	}
+	return views
+}
+
+// Refresh only the requested peers, once per instance. The retry uses these
+// responses directly. Normal dispatch also needs to see the recovered peers.
+func (f *queueFleet) refresh(ctx context.Context, peers []*queueRemote) []queueFleetNode {
+	next := make([]queueFleetNode, len(peers))
 	var wg sync.WaitGroup
-	for i, peer := range f.peers {
+	for i, peer := range peers {
 		wg.Go(func() {
 			// fetched_at is when the request was sent, so a snapshot is never
 			// newer than the executor state it describes.
@@ -195,18 +233,31 @@ func (f *queueFleet) poll(ctx context.Context) {
 			sessions, boot, err := peer.fetchSessions(ctx)
 			if err != nil {
 				failedAt := time.Now()
-				next[i] = queueFleetNode{Instance: peer.name, Sessions: []queueSession{}, unreachableSince: &failedAt}
+				var status queueSessionHTTPError
+				rejected := errors.As(err, &status) && status < 500 && status != http.StatusRequestTimeout
+				next[i] = queueFleetNode{Instance: peer.name, Sessions: []queueSession{}, requestedAt: sent, unreachableSince: &failedAt, probeRejected: rejected}
 				return
 			}
-			next[i] = queueFleetNode{Instance: peer.name, Reachable: true, FetchedAt: &sent, Sessions: sessions, processStartedAt: boot}
+			next[i] = queueFleetNode{Instance: peer.name, Reachable: true, requestedAt: sent, FetchedAt: &sent, Sessions: sessions, processStartedAt: boot}
 		})
 	}
 	wg.Wait()
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for _, node := range next {
+	for i, node := range next {
+		previous := f.nodes[node.Instance]
+		// A periodic poll started before a fresh probe can finish after it.
+		if node.requestedAt.Before(previous.requestedAt) {
+			next[i] = previous
+			continue
+		}
+		// A slow sibling can exhaust the shared budget after this peer
+		// succeeded. Publish the success, but never mark an instance offline
+		// just because a caller cancelled or shortened its request.
+		if ctx.Err() == context.Canceled || (ctx.Err() != nil && !node.Reachable) {
+			continue
+		}
 		if !node.Reachable {
-			previous := f.nodes[node.Instance]
 			node.FetchedAt = previous.FetchedAt
 			if previous.unreachableSince != nil {
 				node.unreachableSince = previous.unreachableSince
@@ -214,6 +265,7 @@ func (f *queueFleet) poll(ctx context.Context) {
 		}
 		f.nodes[node.Instance] = node
 	}
+	return next
 }
 
 func (f *queueFleet) run(ctx context.Context) {
@@ -281,10 +333,15 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 	if err != nil {
 		return err
 	}
+	retry, err := parseCronRetry(cfg.CronRetryBackoff, cfg.CronRetryWindow)
+	if err != nil {
+		return err
+	}
 	center, err := newQueueCenter(filepath.Join(dataDir, "queue"))
 	if err != nil {
 		return err
 	}
+	center.cronRetry, center.probeCron = retry, fleet.probeCron
 	center.stallAfter, center.stopAfter = stallAfter, stopAfter
 	center.stallNotifyInstance, center.stallNotifySession = cfg.Instance, cfg.StallNotifySession
 	center.resumeAfterRestart = !cfg.DisableRestartResume
@@ -312,7 +369,7 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 		now := time.Now()
 		views := map[string]queueView{cfg.Instance: {Known: true, Reachable: true, FetchedAt: &now, Sessions: s.queueSessions(cfg.Instance), ProcessStartedAt: processStartedAt}}
 		for _, node := range fleet.snapshot() {
-			views[node.Instance] = queueView{Known: true, Reachable: node.Reachable, FetchedAt: node.FetchedAt, Sessions: node.Sessions, UnreachableSince: node.unreachableSince, ProcessStartedAt: node.processStartedAt}
+			views[node.Instance] = node.view()
 		}
 		return views
 	}

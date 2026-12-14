@@ -40,6 +40,9 @@ func (c *queueCenter) writeItem(it *queueItem) error {
 
 func (c *queueCenter) commitLocked(note string, items ...*queueItem) error {
 	for _, it := range items {
+		if it.Status != queueStatusQueued || it.Executor == nil {
+			it.CronRetry = nil
+		}
 		it.Revision++
 	}
 	event := queueStoreEvent{At: c.now(), Note: note, Changes: items}
@@ -51,6 +54,9 @@ func (c *queueCenter) commitLocked(note string, items ...*queueItem) error {
 		return err
 	}
 	for _, it := range items {
+		if cancel := c.cronProbes[it.ID]; cancel != nil && !it.waitingForProbe() {
+			cancel()
+		}
 		c.indexEvent(event, it)
 		c.indexItem(it)
 		if err := c.writeItem(it); err != nil {

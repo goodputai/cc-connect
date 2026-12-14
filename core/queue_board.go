@@ -480,6 +480,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		if next.Status != queueStatusQueued {
 			return conflict("only pending items can be reassigned")
 		}
+		next.CronRetry = nil
 		next.assign(executor)
 		if executor == nil || next.lane() != it.lane() {
 			next.clearCompletionPreempt()

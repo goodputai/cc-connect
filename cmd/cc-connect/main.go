@@ -1427,6 +1427,7 @@ func startQueueHTTP(api *core.APIServer, cfg *config.Config) error {
 		}
 		return api.StartQueueCenter(core.QueueCenterConfig{
 			Address: center.Address, Instance: center.Instance, Peers: peers,
+			CronRetryBackoff: center.CronRetryBackoff, CronRetryWindow: center.CronRetryWindow,
 			StallAfter: center.StallAfter, StopAfter: center.StopAfter,
 			StallNotifySession: center.StallNotifySession, DisableRestartResume: center.DisableRestartResume,
 			DisableAppend: center.DisableAppend, DisableQueueBrief: center.DisableQueueBrief, DisableTakeover: center.DisableTakeover,

@@ -410,6 +410,10 @@ level = "info" # debug, info, warn, error
 # startup default.
 #
 # [queue_center]
+# When every cron target is offline before dispatch, refresh their sessions
+# asynchronously. One delay per probe (up to 8), or "off" to fail immediately.
+# cron_retry_backoff = "3s,6s,12s,20s"
+# cron_retry_window = "55s" # includes probes, checked on the center tick
 # disable_append = false
 # disable_queue_brief = false
 # disable_takeover = false

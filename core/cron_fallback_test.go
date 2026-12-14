@@ -398,8 +398,9 @@ func TestCronFallbackAllExecutorsFailVisibleAlert(t *testing.T) {
 		}
 	})
 
-	t.Run("all_offline_at_enqueue_reports_error_to_cron", func(t *testing.T) {
+	t.Run("retry_disabled_all_offline_at_enqueue_reports_error_to_cron", func(t *testing.T) {
 		e := newFBEnv(t)
+		e.c.cronRetry = cronRetryPolicy{}
 		e.setReachable("ser7", false)
 		e.setReachable("n239", false)
 
