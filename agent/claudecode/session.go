@@ -1144,8 +1144,12 @@ func (cs *claudeSession) setPermissionMode(mode string) {
 func (cs *claudeSession) BeginTemporaryMode(mode string) (func(), bool) {
 	cs.modeMu.Lock()
 	defer cs.modeMu.Unlock()
+	normalized := normalizePermissionMode(mode)
+	if normalized == "default" && !strings.EqualFold(strings.TrimSpace(mode), "default") {
+		return nil, false
+	}
 	previous := cs.permissionModeValue()
-	if !cs.setLiveModeLocked(mode) {
+	if !cs.setLiveModeLocked(normalized) {
 		return nil, false
 	}
 	cs.restoreMode = &previous

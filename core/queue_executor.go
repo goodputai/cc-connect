@@ -346,6 +346,12 @@ func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManag
 		active.UnlockWithoutUpdate()
 		return nil, http.StatusConflict, errors.New("active session changed")
 	}
+	// An ambiguous rotation outbox cannot consume a new main turn.
+	// Do not advertise a queue whose first input must be refused.
+	if first := active.FirstInput(); first != nil && first.State != "pending" && first.State != "accepted" {
+		active.UnlockWithoutUpdate()
+		return nil, http.StatusConflict, errors.New("session rotation receipt is uncertain")
+	}
 	if !e.queueBindingMatchesLocked(req.SessionKey, expectedWorkspace, binding) || (expectedWorkspace == "" && manager != e.sessions) {
 		active.UnlockWithoutUpdate()
 		return nil, http.StatusConflict, errors.New("session workspace changed")

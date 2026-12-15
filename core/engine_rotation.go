@@ -490,6 +490,11 @@ func (e *Engine) processRotationFailureQueue(state *interactiveState, session *S
 	}
 	q := state.pendingMessages[0]
 	state.pendingMessages = state.pendingMessages[1:]
+	if state.rotationRecovery && state.agentSession == nil {
+		// A concurrent /goal clear must still see a cold queue while the
+		// head is between dequeue and startInteractiveStateWith.
+		state.placeholder = true
+	}
 	state.rotationRecovery = false
 	agent := state.agent
 	workspace := state.workspaceDir
@@ -541,7 +546,7 @@ func (e *Engine) releaseRotationReservation(session *Session, sm *SessionManager
 		hasQueue = owned && len(state.pendingMessages) > 0
 		// A card-only placeholder must remain a valid queue for late arrivals.
 		if owned && !pending && !hasQueue && state.placeholder && state.agentSession == nil &&
-			state.deleteMode == nil && state.pendingProviderAdd == nil {
+			!state.toolLimitStopped && state.deleteMode == nil && state.pendingProviderAdd == nil {
 			delete(e.interactiveStates, key)
 		}
 		state.mu.Unlock()
@@ -585,13 +590,18 @@ func (e *Engine) releaseRotationReservation(session *Session, sm *SessionManager
 }
 
 func (e *Engine) beginRotationLifecycle(route string) func() {
+	release := e.trackRotationLifecycle(route)
+	e.cancelScheduledRotation(e.interactiveKeyForSessionKey(route), "manual lifecycle command")
+	return release
+}
+
+func (e *Engine) trackRotationLifecycle(route string) func() {
 	e.rotationMu.Lock()
 	if e.rotationLifecycle == nil {
 		e.rotationLifecycle = make(map[string]int)
 	}
 	e.rotationLifecycle[route]++
 	e.rotationMu.Unlock()
-	e.cancelScheduledRotation(e.interactiveKeyForSessionKey(route), "manual lifecycle command")
 	return func() { e.rotationMu.Lock(); e.rotationLifecycle[route]--; e.rotationMu.Unlock() }
 }
 

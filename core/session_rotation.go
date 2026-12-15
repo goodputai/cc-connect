@@ -217,12 +217,16 @@ func (sm *SessionManager) FinishRotation(request, status, reason string) error {
 }
 
 func (sm *SessionManager) CancelRotations(key, reason string) error {
+	return sm.cancelRotationsForSource(key, "", reason)
+}
+
+func (sm *SessionManager) cancelRotationsForSource(key, source, reason string) error {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	snap := sm.snapshotLocked()
 	changed := false
 	for _, op := range snap.Rotations {
-		if op.SessionKey == key && op.Status == "SCHEDULED" {
+		if op.SessionKey == key && (source == "" || op.SourceID == source) && op.Status == "SCHEDULED" {
 			op.Status = "CANCELLED"
 			op.Error = reason
 			changed = true

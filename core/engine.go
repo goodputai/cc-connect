@@ -4119,6 +4119,9 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	session.setQueueTurn(turnStart, msg.UserID, msg.queueItemID, stallAfter)
 	if first := session.FirstInput(); first != nil && first.State != "accepted" {
 		if first.State != "pending" {
+			if msg.queuePlaceholder != nil {
+				e.cleanupInteractiveState(interactiveKey, msg.queuePlaceholder)
+			}
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRotationUncertain))
 			return
 		}
@@ -4141,7 +4144,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	}
 	var state *interactiveState
 	if run == nil || !run.cancelled.Load() {
-		opts := interactiveStartOptions{Expected: msg.rotationState, Placeholder: msg.queuePlaceholder}
+		opts := interactiveStartOptions{Expected: msg.rotationState, Placeholder: msg.queuePlaceholder, DeferSessionID: msg.fromPendingQueue && msg.ModeOverride != ""}
 		state = e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey, opts)
 	}
 	if run != nil {
@@ -4186,6 +4189,18 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 				}
 			}
 		}()
+	}
+
+	if backend != nil && msg.fromPendingQueue && msg.ModeOverride != "" && msg.queuePlaceholder != state {
+		e.interactiveMu.Lock()
+		owned := !e.drainCanceled() && e.interactiveStates[interactiveKey] == state && !state.isStopped() && sessions.LookupActive(ccSessionKey) == session
+		if owned {
+			publishSessionID(session, sessions, backend, agent.Name())
+		}
+		e.interactiveMu.Unlock()
+		if !owned {
+			return fmt.Errorf("session %q is busy", msg.SessionKey)
+		}
 	}
 
 	// A dequeued placeholder can lose ownership during startup. Only an
@@ -4299,6 +4314,9 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 
 	if first := session.FirstInput(); first != nil && first.State == "pending" {
 		if err := sessions.SetFirstInputState(session, "in_flight"); err != nil {
+			if msg.queuePlaceholder != nil {
+				e.cleanupInteractiveState(interactiveKey, state)
+			}
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
 			return
 		}
@@ -4587,13 +4605,34 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 	existing.mu.Unlock()
 }
 
-// When agentOverride is non-nil it is used instead of e.agent to start the session.
-// ccSessionKey, when non-empty, is used for CC_SESSION_KEY env injection; otherwise sessionKey is used.
+// Publish the backend ID only once the turn can use the session.
+func publishSessionID(session *Session, sessions *SessionManager, agentSession AgentSession, agentName string) {
+	if newID := agentSession.CurrentSessionID(); newID != "" {
+		// Track the latest session ID Claude reports. Each --resume forks a new
+		// session_id, so the stored ID must follow the live process or a later
+		// resume (after /stop or /model) would target a stale node and lose
+		// context. Session naming binds only on first assignment to avoid
+		// polluting sessionNames with every forked ID.
+		wasEmpty := session.GetAgentSessionID() == ""
+		if session.GetAgentSessionID() != newID {
+			session.SetAgentSessionID(newID, agentName)
+			if wasEmpty {
+				pendingName := session.GetName()
+				if pendingName != "" && pendingName != "session" && pendingName != "default" {
+					sessions.SetSessionName(newID, pendingName)
+				}
+			}
+			sessions.Save()
+		}
+	}
+}
+
 type interactiveStartOptions struct {
-	Placeholder *interactiveState
-	Expected    *interactiveState
-	GoalQuery   bool
-	ResumeOnly  bool // preserve the expected placeholder and saved ID if recovery fails
+	DeferSessionID bool // a queued mode must be accepted before publishing a cold backend ID
+	Placeholder    *interactiveState
+	Expected       *interactiveState
+	GoalQuery      bool
+	ResumeOnly     bool // preserve the expected placeholder and saved ID if recovery fails
 }
 
 // Goal queries preserve the saved ID; rotation starts can require a specific state generation.
@@ -4759,8 +4798,10 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 			}
 			slog.Warn("session ID does not belong to this project, clearing it",
 				"session_key", sessionKey, "invalid_session_id", startSessionID)
-			session.SetAgentSessionID("", agent.Name())
-			sessions.Save()
+			if !options.DeferSessionID {
+				session.SetAgentSessionID("", agent.Name())
+				sessions.Save()
+			}
 			startSessionID = ""
 		}
 	}
@@ -4793,8 +4834,10 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 				"error", err, "elapsed", startElapsed)
 			// Clear the stale session ID so CompareAndSetAgentSessionID can
 			// write the new ID, matching the relay fallback at line 12640.
-			session.SetAgentSessionID("", agent.Name())
-			sessions.Save()
+			if !options.DeferSessionID {
+				session.SetAgentSessionID("", agent.Name())
+				sessions.Save()
+			}
 			startAt = time.Now()
 			if drainCanceled() {
 				return nil, nil
@@ -4843,23 +4886,8 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 		}
 	}
 
-	if newID := agentSession.CurrentSessionID(); newID != "" {
-		// Track the latest session ID Claude reports. Each --resume forks a new
-		// session_id, so the stored ID must follow the live process or a later
-		// resume (after /stop or /model) would target a stale node and lose
-		// context. Session naming binds only on first assignment to avoid
-		// polluting sessionNames with every forked ID.
-		wasEmpty := session.GetAgentSessionID() == ""
-		if session.GetAgentSessionID() != newID {
-			session.SetAgentSessionID(newID, agent.Name())
-			if wasEmpty {
-				pendingName := session.GetName()
-				if pendingName != "" && pendingName != "session" && pendingName != "default" {
-					sessions.SetSessionName(newID, pendingName)
-				}
-			}
-			sessions.Save()
-		}
+	if !options.DeferSessionID {
+		publishSessionID(session, sessions, agentSession, agent.Name())
 	}
 
 	newState := &interactiveState{
@@ -7445,13 +7473,17 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 		// Checked every iteration: a queued turn below can lose its agent process
 		// (external kill), which retains the queue for a --resume'd process.
-		state.mu.Lock()
-		recoverQueue := state.rotationRecovery && !state.stopped && len(state.pendingMessages) > 0
-		state.mu.Unlock()
-		if recoverQueue {
-			return e.processRotationFailureQueue(state, session, sessions, sessionKey)
-		}
 		e.rotationMu.Lock()
+		state.mu.Lock()
+		recovering := state.rotationRecovery && !state.stopped
+		state.mu.Unlock()
+		if recovering {
+			// A concurrent clear may empty the queue, and another arrival
+			// may refill it. Recheck under the same locks as the release.
+			e.rotationMu.Unlock()
+			e.releaseRotationReservation(session, sessions, sessionKey)
+			return true
+		}
 		if _, pending := sessions.PendingRotation(sessions.KeyForSession(session.ID), session.ID); pending && !rotationTried {
 			e.rotationMu.Unlock()
 			if e.finishScheduledRotation(state, session, sessions, sessionKey, state.workspaceDir, sessions.KeyForSession(session.ID)) {
@@ -11547,10 +11579,6 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 }
 
 func (e *Engine) cmdMode(p Platform, msg *Message, args []string, routes ...foregroundRoute) {
-	if len(args) > 0 {
-		done := e.beginRotationLifecycle(msg.SessionKey)
-		defer done()
-	}
 	route, ok := e.inputCommandRoute(p, msg, routes)
 	if !ok {
 		return
@@ -11608,7 +11636,7 @@ func (e *Engine) cmdMode(p Platform, msg *Message, args []string, routes ...fore
 		return
 	}
 
-	newMode, appliedLive, accepted := e.setInputMode(interactiveKey, switcher, args[0])
+	newMode, appliedLive, accepted := e.setInputMode(msg.SessionKey, interactiveKey, route.sessions, switcher, args[0])
 	if !accepted {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgTemporaryModeBusy))
 		return
@@ -11644,12 +11672,27 @@ func (e *Engine) modeUsageText(modes []PermissionModeInfo) string {
 
 // A card is an alternative to typing /mode. Neither path may clear a
 // replacement session's history if the old backend is slow to close.
-func (e *Engine) setInputMode(key string, switcher ModeSwitcher, target string) (string, bool, bool) {
+func (e *Engine) setInputMode(route, key string, sm *SessionManager, switcher ModeSwitcher, target string) (string, bool, bool) {
 	state, release := e.beginModeCommand(key)
 	if release == nil {
 		return "", false, false
 	}
 	defer release()
+	// A rejected command must not cancel a scheduled handoff. Use the
+	// original route for admission and the resolved manager for cancellation.
+	done := e.trackRotationLifecycle(route)
+	defer done()
+	if active := sm.LookupActive(route); active != nil {
+		e.rotationMu.Lock()
+		if e.rotationGeneration == nil {
+			e.rotationGeneration = make(map[string]uint64)
+		}
+		e.rotationGeneration[key]++
+		e.rotationMu.Unlock()
+		if err := sm.cancelRotationsForSource(route, active.ID, "manual lifecycle command"); err != nil {
+			slog.Error("cancel session rotation", "error", err)
+		}
+	}
 	switcher.SetMode(strings.ToLower(target))
 	mode := switcher.GetMode()
 	live := applyLiveModeChange(state, mode)
@@ -13897,25 +13940,23 @@ func workspaceFromInteractiveKey(interactiveKey, sessionKey string) string {
 }
 
 func (e *Engine) modeCardForRoute(sessionKey, args string) *Card {
-	agent, _, dir := e.sessionContextWithWorkspaceForKey(sessionKey)
+	agent, sm, dir := e.sessionContextWithWorkspaceForKey(sessionKey)
 	key := sessionKey
 	if dir != "" {
 		if e.sendWorkDirForSession(sessionKey) == "" {
 			if effective := e.resolveChannelWorkDir(dir, dir+":"+sessionKey); effective != dir {
-				resolved, _, err := e.getOrCreateWorkspaceAgent(effective)
+				resolved, resolvedSM, err := e.getOrCreateWorkspaceAgent(effective)
 				if err != nil {
 					return e.simpleCard(e.i18n.T(MsgCardTitleMode), "violet", e.i18n.Tf(MsgWsResolutionError, err))
 				}
-				agent, dir = resolved, effective
+				agent, sm, dir = resolved, resolvedSM, effective
 			}
 		}
 		key = dir + ":" + sessionKey
 	}
 	notice := ""
 	if switcher, ok := agent.(ModeSwitcher); ok && args != "" {
-		done := e.beginRotationLifecycle(sessionKey)
-		defer done()
-		if _, _, accepted := e.setInputMode(key, switcher, args); !accepted {
+		if _, _, accepted := e.setInputMode(sessionKey, key, sm, switcher, args); !accepted {
 			notice = e.i18n.T(MsgTemporaryModeBusy)
 		}
 	}

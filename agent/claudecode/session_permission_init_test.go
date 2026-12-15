@@ -108,3 +108,19 @@ func TestTemporaryModeSessionIsolation(t *testing.T) {
 		})
 	}
 }
+
+func TestTemporaryModeValidation(t *testing.T) {
+	cs := &claudeSession{}
+	cs.setPermissionMode("default")
+	for _, mode := range []string{"unknown-mode", "auto", "plan", ""} {
+		if restore, ok := cs.BeginTemporaryMode(mode); ok {
+			restore()
+			t.Errorf("unsupported mode %q accepted", mode)
+		}
+	}
+	restore, ok := cs.BeginTemporaryMode("dont-ask")
+	if !ok || cs.permissionModeValue() != "dontAsk" {
+		t.Fatalf("mode alias not normalized: %q", cs.permissionModeValue())
+	}
+	restore()
+}

@@ -70,3 +70,14 @@ func TestWorkspaceAgentOptions(t *testing.T) {
 		t.Fatalf("display_name = %q, want Copilot ACP", got)
 	}
 }
+
+func TestWorkspaceModeIsNotSessionMode(t *testing.T) {
+	for _, mode := range []string{"", "default"} {
+		a := &Agent{mode: mode}
+		a.reportModes(acpModesBlock{CurrentModeID: "temporary"})
+		opts := a.WorkspaceAgentOptions()
+		if got, ok := opts["mode"]; !ok || got != mode {
+			t.Fatalf("workspace inherited published mode, opts mode=%v want %q", got, mode)
+		}
+	}
+}

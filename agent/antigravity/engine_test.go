@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -122,6 +123,24 @@ func assertAgyClosed(t *testing.T, s *antigravitySession) {
 	}
 }
 
+// A subprocess can close done while its engine is still retiring the
+// stopped state. Resume only after the idle owner has released the key.
+func (h *agyEngineTest) waitIdleReaped(t *testing.T, key string, previous *antigravitySession) {
+	t.Helper()
+	assertAgyClosed(t, previous)
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for slices.Contains(h.engine.ActiveSessionKeys(), key) {
+		select {
+		case <-deadline.C:
+			t.Fatal("idle session still registered after process exit")
+		case <-tick.C:
+		}
+	}
+}
+
 func assertAgyResumed(t *testing.T, previous, next *antigravitySession) {
 	t.Helper()
 	id := previous.CurrentSessionID()
@@ -143,7 +162,7 @@ func TestAntigravityEngine_IdleReapsAndResumes(t *testing.T) {
 	h.message(key, "first turn")
 	first := h.started(t)
 	h.reply(t, "OK-1")
-	assertAgyClosed(t, first)
+	h.waitIdleReaped(t, key, first)
 	h.message(key, "more after idle")
 	second := h.started(t)
 	h.reply(t, "OK-1")
@@ -330,7 +349,7 @@ func TestAntigravityEngine_SignatureHistoryRecovery(t *testing.T) {
 	h.message(key, "Previous request with useful state")
 	first := h.started(t)
 	h.reply(t, "OK-1")
-	assertAgyClosed(t, first)
+	h.waitIdleReaped(t, key, first)
 
 	h.message(key, "GSIG-RECOVER current request")
 	poisoned := h.started(t)
@@ -359,7 +378,7 @@ func TestAntigravityEngine_SignatureHistoryRecovery(t *testing.T) {
 		t.Fatal("handoff duplicated the current request")
 	}
 
-	assertAgyClosed(t, fresh)
+	h.waitIdleReaped(t, key, fresh)
 	h.message(key, "continue after idle")
 	next := h.started(t)
 	h.reply(t, "OK-1")
@@ -381,7 +400,7 @@ func TestAntigravityEngine_SignatureRecoveryGuards(t *testing.T) {
 			h.message(key, "Warm up")
 			start := h.started(t)
 			h.reply(t, "OK-1")
-			assertAgyClosed(t, start)
+			h.waitIdleReaped(t, key, start)
 
 			h.message(key, tc.prompt)
 			rejected := h.started(t)

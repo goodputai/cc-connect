@@ -398,6 +398,9 @@ func TestQueueExecutorNewSessionDrainsTimersModeCommands(t *testing.T) {
 			qxEndPatrol(t, x, side, s, a)
 			timer := tfNext(t, a, "OVERRIDE")
 			p.clearSent()
+			if _, err := e.sessions.PrepareRotation(qxRoute, s.ID, "scheduled", "", "next"); err != nil {
+				t.Fatal(err)
+			}
 			if cmd == "card" {
 				card := e.handleCardNav("act:/mode default", qxRoute)
 				if !qxModeSelected(card, "acceptEdits") || !strings.Contains(card.RenderText(), e.i18n.T(MsgTemporaryModeBusy)) {
@@ -405,6 +408,12 @@ func TestQueueExecutorNewSessionDrainsTimersModeCommands(t *testing.T) {
 				}
 			} else {
 				tfSend(e, p.tfPlatform, "", cmd)
+			}
+			if _, ok := e.sessions.PendingRotation(qxRoute, s.ID); !ok {
+				t.Error("rejected command canceled rotation")
+			}
+			if err := e.sessions.CancelRotations(qxRoute, "test cleanup"); err != nil {
+				t.Fatal(err)
 			}
 			if ma.live.Load() != "dontAsk" || ma.GetMode() != "acceptEdits" || len(a.started) > 0 || tfSaw(p.tfPlatform, e.i18n.T(MsgPsSent)) || (cmd != "card" && len(p.getSent()) == 0) {
 				t.Errorf("command interfered with temporary mode: live=%v default=%s extra sends=%d replies=%q", ma.live.Load(), ma.GetMode(), len(a.started), p.getSent())
@@ -423,19 +432,29 @@ func TestQueueExecutorNewSessionDrainsTimersModeCommands(t *testing.T) {
 }
 
 func TestQueueExecutorNewSessionDrainsTimersModeNoTail(t *testing.T) {
-	e, p, a := qxEnv(t)
-	active := e.sessions.GetOrCreateActive(qxRoute)
-	var cold *tfSession
-	e.agent = &controllableAgent{startSessionFn: func(ctx context.Context, id string) (AgentSession, error) {
-		as, err := a.StartSession(ctx, id)
-		cold = as.(*tfSession)
-		return as, err
-	}}
-	x, side, _, _ := qxPatrol(t, e, a, qxRoute)
-	qxTimer(t, e, "NO-TAIL", "dontAsk")
-	qxEndPatrol(t, x, side, active, a)
-	if cold == nil || cold == side.s || cold.Alive() || qxPrimary(e) != nil || !tfSaw(p.tfPlatform, "dontAsk") {
-		t.Fatalf("unused mode backend leaked, replies=%q", p.getSent())
+	for _, saved := range []string{"", "saved"} {
+		t.Run("id_"+saved, func(t *testing.T) {
+			e, p, a := qxEnv(t)
+			active := e.sessions.GetOrCreateActive(qxRoute)
+			active.SetAgentSessionID(saved, "test")
+			e.sessions.Save()
+			var cold *tfSession
+			e.agent = &controllableAgent{startSessionFn: func(ctx context.Context, id string) (AgentSession, error) {
+				as, err := a.StartSession(ctx, id)
+				cold = as.(*tfSession)
+				return as, err
+			}}
+			x, side, _, _ := qxPatrol(t, e, a, qxRoute)
+			qxTimer(t, e, "NO-TAIL", "dontAsk")
+			qxEndPatrol(t, x, side, active, a)
+			if cold == nil || cold == side.s || cold.Alive() || qxPrimary(e) != nil || !tfSaw(p.tfPlatform, "dontAsk") {
+				t.Fatalf("unused mode backend leaked, replies=%q", p.getSent())
+			}
+			disk := NewSessionManager(e.sessions.StorePath()).LookupActive(qxRoute)
+			if active.GetAgentSessionID() != saved || disk.GetAgentSessionID() != saved {
+				t.Fatalf("unsent input changed session ID: memory=%q disk=%q want %q", active.GetAgentSessionID(), disk.GetAgentSessionID(), saved)
+			}
+		})
 	}
 }
 
@@ -748,5 +767,65 @@ func TestDrainPendingMessagesNewDuringTyping(t *testing.T) {
 	qxUntil(t, func() bool { return !s.Busy() })
 	if e.sessions.LookupActive(qxRoute) == s {
 		t.Fatal("expected a replacement session")
+	}
+}
+
+func TestQueueExecutorAcceptUncertainRotation(t *testing.T) {
+	for _, receipt := range []string{"in_flight", "uncertain"} {
+		t.Run(receipt, func(t *testing.T) {
+			e, _, a := qxEnv(t)
+			old := e.sessions.GetOrCreateActive(qxRoute)
+			op, err := e.sessions.PrepareRotation(qxRoute, old.ID, "roll", "", "handoff")
+			if err != nil {
+				t.Fatal(err)
+			}
+			fresh, err := e.sessions.CommitRotation(op)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := e.sessions.SetFirstInputState(fresh, receipt); err != nil {
+				t.Fatal(err)
+			}
+			e.sessions = NewSessionManager(e.sessions.StorePath())
+			active := e.sessions.LookupActive(qxRoute)
+			x := newQueueExecutor(&APIServer{engines: map[string]*Engine{"test": e}}, t.Context(), func(context.Context, string, string, queueTurnReport) error { return nil })
+			_, code, _ := x.accept(queueTurnRequest{ItemID: "side", Project: "test", SessionKey: qxRoute, NewSession: true, Prompt: "PATROL"})
+			if code == http.StatusAccepted {
+				tfNext(t, a, "PATROL").s.finish("DONE")
+				qxWaitReported(t, x)
+			}
+			if code != http.StatusConflict || active.Busy() || qxPrimary(e) != nil || active.FirstInput().State != receipt {
+				t.Fatalf("admitted ambiguous receipt %q, code=%d", receipt, code)
+			}
+		})
+	}
+}
+
+func TestDrainPendingMessagesRecoveryClear(t *testing.T) {
+	e, p, a := qxEnv(t)
+	s := e.sessions.GetOrCreateActive(qxRoute)
+	if !s.TryLock() {
+		t.Fatal("busy")
+	}
+	st := &interactiveState{platform: p, rotationRecovery: true, logicalSessionID: s.ID, agent: a, rotationRouteKey: qxRoute}
+	e.interactiveStates[qxRoute] = st
+	// Start the recovery consumer with a single goal. Block its ownership
+	// recheck so /goal clear removes the last item before dequeue.
+	goal := &qxQueuedGoalBackend{goalTestSession: &goalTestSession{queuingAgentSession: newQueuingSession("main")}}
+	e.agent = &qxGoalAgent{a, goal}
+	tfSend(e, p.tfPlatform, "", "/goal OLD")
+	e.rotationMu.Lock()
+	done := make(chan bool, 1)
+	go func() { done <- e.drainPendingMessages(st, s, e.sessions, qxRoute) }()
+	qxWaitCallers(t, "drainPendingMessages", 1)
+	tfSend(e, p.tfPlatform, "", "/goal clear")
+	e.rotationMu.Unlock()
+	if !<-done {
+		s.Unlock()
+		t.Fatal("recovery returned without closing the enqueue/unlock window")
+	}
+	qxUntil(t, func() bool { return !s.Busy() })
+	if len(a.started) != 0 {
+		t.Error("canceled recovery sent a goal")
 	}
 }
