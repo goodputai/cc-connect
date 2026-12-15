@@ -1262,6 +1262,10 @@ func (s *appServerSession) handleResponse(resp rpcResponseEnvelope) {
 	if started {
 		s.wakeTurn()
 		// Send or the deferred worker publishes work state outside delivery locks.
+	} else if req.start {
+		// A completed turn may already have woken a worker that then
+		// requeued its input behind this still-pending start request.
+		s.signalDeferredMessages()
 	}
 }
 
@@ -1347,10 +1351,10 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 			if notif.Turn.Error != nil {
 				msg = strings.TrimSpace(notif.Turn.Error.Message)
 			}
-			if msg == "" {
-				msg = "turn failed (no details)"
+			failure = core.ErrTurnFailedWithoutDetails
+			if msg != "" {
+				failure = errors.New(msg)
 			}
-			failure = errors.New(msg)
 		}
 		s.finishTurn(failure)
 
@@ -2070,6 +2074,39 @@ func (s *appServerSession) drainOverflow(stop <-chan struct{}, done chan<- struc
 	}
 }
 
+// DrainBufferedEvents is called by the sole consumer during resync.
+// A worker may hold a terminal event between removing it from overflow
+// and sending it to events. Keep receiving until both are quiescent.
+func (s *appServerSession) DrainBufferedEvents() []core.Event {
+	var events []core.Event
+	for {
+		s.eventMu.Lock()
+		done := s.deliveryDone
+		select {
+		case e, ok := <-s.events:
+			s.eventMu.Unlock()
+			if !ok {
+				return events
+			}
+			events = append(events, e)
+			continue
+		default:
+			s.eventMu.Unlock()
+		}
+		if done == nil {
+			return events
+		}
+		select {
+		case e, ok := <-s.events:
+			if !ok {
+				return events
+			}
+			events = append(events, e)
+		case <-done:
+		}
+	}
+}
+
 func (s *appServerSession) emitError(err error) {
 	if err == nil {
 		return
@@ -2126,7 +2163,7 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 	}
 
 	var resp rpcResponseEnvelope
-	err := s.writeJSONWithTimeout(method, payload, time.Until(deadline))
+	writeTimeout, err := s.writeJSONWithTimeout(method, payload, time.Until(deadline))
 	if err == nil {
 		timer := time.NewTimer(time.Until(deadline))
 		defer timer.Stop()
@@ -2142,14 +2179,14 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 		s.pendingMu.Lock()
 		_, unresolved := s.pending[id]
 		delete(s.pending, id)
-		if unresolved && start && s.cancel != nil {
+		if unresolved && (start || writeTimeout) && s.cancel != nil {
 			// Unknown turn ID after a lost response: never reuse this stream.
 			s.alive.Store(false)
 			s.cancel()
 		}
 		s.pendingMu.Unlock()
 		if unresolved {
-			if start {
+			if start || writeTimeout {
 				s.abortTransport()
 			}
 			return err
@@ -2168,7 +2205,7 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 	return nil
 }
 
-func (s *appServerSession) writeJSONWithTimeout(method string, v any, timeout time.Duration) error {
+func (s *appServerSession) writeJSONWithTimeout(method string, v any, timeout time.Duration) (bool, error) {
 	done := make(chan error, 1)
 	go func() {
 		done <- s.writeJSON(v)
@@ -2180,14 +2217,13 @@ func (s *appServerSession) writeJSONWithTimeout(method string, v any, timeout ti
 	ctxDone := s.contextDone()
 	select {
 	case err := <-done:
-		return err
+		return false, err
 	case <-ctxDone:
-		return s.contextErr()
+		return false, s.contextErr()
 	case <-timer.C:
-		err := fmt.Errorf("%s write timed out", method)
-		slog.Warn("codex app-server write timed out, closing session", "method", method, "timeout", timeout)
-		s.abortTransport()
-		return err
+		// The response may already be buffered even if Write has
+		// not returned. The caller arbitrates before aborting transport.
+		return true, fmt.Errorf("%s write timed out", method)
 	}
 }
 

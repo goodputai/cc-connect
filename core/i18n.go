@@ -174,6 +174,7 @@ const (
 	MsgToolResultFmtFailed       MsgKey = "tool_result_fmt_failed"
 	MsgExecutionStopped          MsgKey = "execution_stopped"
 	MsgFinalReplyComplete        MsgKey = "final_reply_complete"
+	MsgTurnFailedNoDetails       MsgKey = "turn_failed_no_details"
 	MsgTurnFailedNotice          MsgKey = "turn_failed_notice"
 	MsgSessionCancelled          MsgKey = "session_cancelled"
 	MsgNoExecution               MsgKey = "no_execution"
@@ -725,6 +726,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "failed",
 		LangJapanese:           "failed",
 		LangSpanish:            "fallido",
+	},
+	MsgTurnFailedNoDetails: {
+		LangEnglish:            "The turn failed without further details.",
+		LangChinese:            "本轮执行失败，未返回具体原因。",
+		LangTraditionalChinese: "本輪執行失敗，未回傳具體原因。",
+		LangJapanese:           "処理に失敗しました。詳細は返されませんでした。",
+		LangSpanish:            "El turno falló sin más detalles.",
 	},
 	MsgTurnFailedNotice: {
 		LangEnglish:            "This turn failed. See the error above.",

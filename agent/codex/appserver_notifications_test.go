@@ -262,3 +262,103 @@ func TestDeferredQueue_AttachmentWaitsDuringNativeSuccessor(t *testing.T) {
 		awaitDeferred(t, out, core.DeferredSent)
 	})
 }
+
+func TestAppServerSession_StartWinsDelayedWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		s := &appServerSession{ctx: ctx, cancel: cancel, events: make(chan core.Event, 1)}
+		s.threadID.Store("p")
+		s.alive.Store(true)
+		release := make(chan struct{})
+		defer close(release)
+		s.stdin = &steerRPCWriter{write: func([]byte) {
+			s.handleResponse(rpcResponseEnvelope{ID: int64(1), Result: json.RawMessage(`{"turn":{"id":"winner"}}`)})
+			<-release
+		}}
+		if err := s.requestWithTimeout("turn/start", nil, nil, time.Second); err != nil {
+			t.Fatal(err)
+		}
+		s.handleNotification("turn/completed", []byte(`{"threadId":"p","turn":{"id":"winner","status":"completed"}}`))
+		if !s.Alive() || ctx.Err() != nil || len(s.events) != 1 || !(<-s.events).Done {
+			t.Fatal("writer timeout aborted the response winner")
+		}
+	})
+}
+
+func TestAppServerSession_LateResponseReleasesAttachment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, r := newDeferredRPC(t)
+		s.currentTurn = ""
+		r.holdMethod = "turn/start"
+		r.holdStarted = make(chan struct{})
+		r.releaseReply = make(chan struct{})
+		done := make(chan error, 1)
+		go func() { done <- s.Send("first", "first", nil, nil) }()
+		<-r.holdStarted
+		startDeferredTurn(s, "sent-turn")
+		s.handleGoalUpdated(threadGoal{Objective: "original", Status: "complete"})
+		out := make(chan string, 1)
+		err := s.EnqueueMidTurn(core.DeferredMessage{Prompt: "read", MessageID: "attachment", Files: []core.FileAttachment{{FileName: "x", Data: []byte("x")}}, Notify: deferredNotify(out)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		s.completeTurn()
+		synctest.Wait()
+		if s.PendingMidTurnMessages() != 1 || len(out) != 0 {
+			t.Fatal("lost input before start acknowledgement")
+		}
+		r.holdMethod = ""
+		// The fixture normally returns one constant turn id. A real second
+		// request always gets a distinct ID.
+		s.stdin = &steerRPCWriter{write: func(b []byte) {
+			var req struct {
+				ID     int64
+				Method string
+			}
+			_ = json.Unmarshal(b, &req)
+			if req.Method != "turn/start" {
+				t.Errorf("unexpected RPC %q", req.Method)
+			}
+			s.handleResponse(rpcResponseEnvelope{ID: req.ID, Result: json.RawMessage(`{"turn":{"id":"second"}}`)})
+		}}
+		close(r.releaseReply)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		awaitDeferred(t, out, core.DeferredSent)
+		if s.PendingMidTurnMessages() != 0 || appServerCurrentTurn(s) != "second" {
+			t.Fatal("missing successor")
+		}
+	})
+}
+
+func TestAppServerSession_OverflowResync(t *testing.T) {
+	for _, closing := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			s := &appServerSession{ctx: ctx, cancel: cancel, events: make(chan core.Event, 1)}
+			defer s.Close()
+			s.emit(core.Event{Type: core.EventThinking})
+			s.emit(core.Event{Type: core.EventResult, Done: true})
+			s.emit(core.Event{Type: core.EventError, Done: true, Error: core.ErrTurnFailedWithoutDetails})
+			synctest.Wait()
+			if closing {
+				go s.Close()
+			}
+			old := s.DrainBufferedEvents()
+			if closing {
+				synctest.Wait()
+				return
+			}
+			if len(old) != 3 || old[1].Type != core.EventResult || old[2].Type != core.EventError {
+				t.Fatal(old)
+			}
+			s.emit(core.Event{Type: core.EventText, Content: "new"})
+			if next := <-s.events; next.Content != "new" {
+				t.Fatal(next)
+			}
+		})
+	}
+}
