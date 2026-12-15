@@ -46,7 +46,10 @@ Each user gets an independent session with full conversation context. Manage ses
 | `/reasoning [level]` | View or switch reasoning effort (Codex) |
 | `/mode [name]` | View or switch permission mode |
 | `/stop` | Stop current execution |
+| `/push` | Interrupt the current turn and process queued messages in order. An empty queue leaves the turn running. |
 | `/help` | Show available commands |
+
+If you get a queue confirmation while Gemini is working, send `/push` in the same chat. The bridge closes the old process, resumes its conversation when an ID is available, and sends each waiting message with its attachments. Use `/stop` to discard waiting messages instead. This command applies to the session queue only. Supplements via `/ps` and `/btw` are unavailable during handoff and queue processing. The `/push` command is unavailable during permission prompts, for ACP cancellation, and for agents with a native deferred inbox. It does not fetch pending central orders or batch inboxes. If the interrupted turn was a running central order, it is reported as failed with `interrupted_by_push`.
 
 During a session, the agent may request tool permissions. Reply **allow** / **deny** / **allow all**.
 

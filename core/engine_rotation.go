@@ -165,7 +165,8 @@ func (e *Engine) ScheduleRotation(req RotateRequest) (RotationOperation, error) 
 			return RotationOperation{}, err
 		}
 	}
-	unlockWork, workErr := e.rotationWorkGate(e.interactiveKeyForSessionKey(req.SessionKey), false)
+	key := e.interactiveKeyForSessionKey(req.SessionKey)
+	unlockWork, workErr := e.rotationWorkGate(key, false)
 	if workErr != nil {
 		return RotationOperation{}, workErr
 	}
@@ -176,7 +177,7 @@ func (e *Engine) ScheduleRotation(req RotateRequest) (RotationOperation, error) 
 		}
 	}()
 	e.rotationMu.Lock()
-	if e.rotationLifecycle[req.SessionKey] > 0 {
+	if e.rotationLifecycle[req.SessionKey] > 0 || e.pushInProgress(key, old) {
 		e.rotationMu.Unlock()
 		return RotationOperation{}, ErrRotationStale
 	}
@@ -197,7 +198,6 @@ func (e *Engine) ScheduleRotation(req RotateRequest) (RotationOperation, error) 
 	if !locked || nativeWaiting {
 		return op, nil
 	}
-	key := e.interactiveKeyForSessionKey(req.SessionKey)
 	return e.dispatchReservedRotation(old, sm, key, req.SessionKey, op, target)
 }
 
@@ -206,8 +206,16 @@ func (e *Engine) dispatchReservedRotation(old *Session, sm *SessionManager, key,
 	agent, _ := e.sessionContextForKey(route)
 	e.interactiveMu.Lock()
 	state := e.interactiveStates[key]
-	if state == nil {
-		state = &interactiveState{platform: target.platform, replyCtx: target.replyCtx, agent: agent, rotationRouteKey: route, logicalSessionID: old.ID}
+	if state == nil || state.replaceablePushSeal() {
+		// A completed /push cancellation retained only a reply route. The
+		// new reservation must accept arrivals and a failure wake-up.
+		next := &interactiveState{platform: target.platform, replyCtx: target.replyCtx, agent: agent, rotationRouteKey: route, logicalSessionID: old.ID}
+		if state != nil {
+			state.mu.Lock()
+			next.workspaceDir = state.workspaceDir
+			state.mu.Unlock()
+		}
+		state = next
 		e.interactiveStates[key] = state
 	}
 	e.interactiveMu.Unlock()
@@ -563,13 +571,19 @@ func (e *Engine) releaseRotationReservation(session *Session, sm *SessionManager
 }
 
 func (e *Engine) beginRotationLifecycle(route string) func() {
+	done := e.reserveRotationLifecycle(route)
+	e.cancelScheduledRotation(e.interactiveKeyForSessionKey(route), "manual lifecycle command")
+	return done
+}
+
+// A conditional recall must match the current turn before cancelling any switch.
+func (e *Engine) reserveRotationLifecycle(route string) func() {
 	e.rotationMu.Lock()
 	if e.rotationLifecycle == nil {
 		e.rotationLifecycle = make(map[string]int)
 	}
 	e.rotationLifecycle[route]++
 	e.rotationMu.Unlock()
-	e.cancelScheduledRotation(e.interactiveKeyForSessionKey(route), "manual lifecycle command")
 	return func() { e.rotationMu.Lock(); e.rotationLifecycle[route]--; e.rotationMu.Unlock() }
 }
 

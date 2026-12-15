@@ -79,6 +79,11 @@
         "should_escape": false
       },
       {
+        "command": "/push",
+        "description": "Interrupt this turn and process queued messages",
+        "should_escape": false
+      },
+      {
         "command": "/stop",
         "description": "Stop current execution",
         "should_escape": false

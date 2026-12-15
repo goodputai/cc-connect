@@ -474,6 +474,10 @@ func (gs *geminiSession) Alive() bool {
 }
 
 func (gs *geminiSession) Close() error {
+	return gs.closeWithin(8 * time.Second)
+}
+
+func (gs *geminiSession) closeWithin(timeout time.Duration) error {
 	gs.alive.Store(false)
 	gs.cancel()
 	done := make(chan struct{})
@@ -484,8 +488,9 @@ func (gs *geminiSession) Close() error {
 	select {
 	case <-done:
 		close(gs.events)
-	case <-time.After(8 * time.Second):
+	case <-time.After(timeout):
 		slog.Warn("geminiSession: close timed out, abandoning wg.Wait")
+		return fmt.Errorf("gemini: process did not exit within %v", timeout)
 	}
 	return nil
 }

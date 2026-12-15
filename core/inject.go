@@ -57,6 +57,10 @@ func (e *Engine) InjectToBusySession(sessionKey, prompt string) (string, error) 
 	}
 
 	state.mu.Lock()
+	if state.otherPushOwnerLocked(session) {
+		state.mu.Unlock()
+		return "", errPushConflict
+	}
 	if !foregroundBusy && !agentTurnRunning(state.agentSession) {
 		state.mu.Unlock()
 		return InjectIdle, nil
@@ -136,7 +140,7 @@ func (e *Engine) injectUserMessageForBusySession(p Platform, msg *Message, key s
 	state.mu.Lock()
 	e.interactiveMu.Unlock()
 	// Do not overtake inputs queued during startup or after a failed write.
-	if len(state.pendingMessages) > 0 {
+	if state.otherPushOwnerLocked(session) || len(state.pendingMessages) > 0 {
 		state.mu.Unlock()
 		return false
 	}

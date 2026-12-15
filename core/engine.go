@@ -571,12 +571,18 @@ type interactiveState struct {
 	directPreempted          bool
 	stopped                  bool
 	pending                  *pendingPermission
-	pendingMessages          []queuedMessage // messages queued while session was busy
-	goalControlMu            sync.Mutex      // serializes goal set/clear; acquired before mu
-	goalSeq                  uint64          // guarded by mu; invalidates queued goals on clear
-	midTurnReady             bool            // first input written; cleared before processing a terminal result
-	approveAll               bool            // when true, auto-approve all permission requests for this session
-	fromVoice                bool            // true if current turn originated from voice transcription
+	pendingMessages          []queuedMessage  // messages queued while session was busy
+	push                     chan pushRequest // current input only, guarded by mu
+	pushSealed               bool             // stopped route retained for explicit use only
+	pushOwner                *Session         // foreground reservation during handoff and drain
+	pushRecovery             bool             // backend detached for /push; queue belongs to foreground drain
+	psSending                int              // independent /ps writes in flight
+	pushDrain                bool             // adopted queue still holds the foreground session reservation
+	goalControlMu            sync.Mutex       // serializes goal set/clear; acquired before mu
+	goalSeq                  uint64           // guarded by mu; invalidates queued goals on clear
+	midTurnReady             bool             // first input written; cleared before processing a terminal result
+	approveAll               bool             // when true, auto-approve all permission requests for this session
+	fromVoice                bool             // true if current turn originated from voice transcription
 	sideText                 string
 	deleteMode               *deleteModeState
 	modelSwitch              *modelSwitchState
@@ -734,6 +740,7 @@ type pendingPermission struct {
 	CurrentQuestion int            // index of the question currently being asked
 	Resolved        chan struct{}  // closed when user responds
 	resolveOnce     sync.Once
+	responding      bool // guarded by interactiveState.mu
 }
 
 func (s *interactiveState) stopSignal() <-chan struct{} {
@@ -1910,7 +1917,7 @@ var ErrQueuedForBusySession = errors.New("session busy; prompt queued for the ru
 // prompts. It returns ErrQueuedForBusySession on success and the old
 // "is busy" error only when the queue itself refuses (dead agent, queue full).
 func (e *Engine) queueScheduledForBusySession(p Platform, msg *Message, session *Session, sessions *SessionManager, iKey string, agent Agent, workspaceDir string) error {
-	switch e.queueMessageForBusySessionResult(p, msg, iKey) {
+	switch e.queueMessageForBusySessionResult(p, msg, iKey, session) {
 	case busyQueueQueued:
 	case busyQueueDropped:
 		// Queue full (or stale): the prompt is NOT in the queue, so the
@@ -2612,7 +2619,7 @@ func (e *Engine) handleMessageRecall(p Platform, msg *Message) {
 	}
 
 	if sessionKey, ok := e.findCurrentMessageSession(messageID); ok {
-		if e.stopInteractiveSessionSilently(sessionKey) {
+		if e.stopRecalledMessage(sessionKey, nil, messageID) {
 			slog.Info("active message recalled; session stopped",
 				"platform", p.Name(),
 				"msg_id", messageID,
@@ -2657,13 +2664,9 @@ func (e *Engine) findCurrentMessageSession(messageID string) (string, bool) {
 
 func (e *Engine) removeQueuedMessageByID(messageID string) (string, bool) {
 	e.interactiveMu.Lock()
-	states := make(map[string]*interactiveState, len(e.interactiveStates))
+	defer e.interactiveMu.Unlock()
+	// Keep queue ownership stable across placeholder adoption.
 	for sessionKey, state := range e.interactiveStates {
-		states[sessionKey] = state
-	}
-	e.interactiveMu.Unlock()
-
-	for sessionKey, state := range states {
 		if state == nil {
 			continue
 		}
@@ -2846,7 +2849,7 @@ func (e *Engine) stopCurrentMessageIfRecalled(sessionKey string) bool {
 	if !recalled {
 		return false
 	}
-	if e.stopInteractiveSessionSilently(sessionKey) {
+	if e.stopRecalledMessage(sessionKey, state, messageID) {
 		slog.Info("active message recalled by fallback probe; session stopped",
 			"platform", platform.Name(),
 			"msg_id", messageID,
@@ -3041,6 +3044,11 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		// Unrecognized slash command — fall through to agent as normal message.
 	}
 
+	if e.pushConflict(interactiveKey, sessions.LookupActive(msg.SessionKey)) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPushConflict))
+		return
+	}
+
 	// Permission responses bypass the session lock.
 	// Must be after workspace resolution so interactiveKey is correct.
 	if e.handlePendingPermission(p, msg, content, interactiveKey) {
@@ -3125,6 +3133,10 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 	}
 
 	session := sessions.GetOrCreateActive(msg.SessionKey)
+	if e.pushConflict(interactiveKey, session) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPushConflict))
+		return
+	}
 	sessions.UpdateUserMeta(msg.SessionKey, msg.UserName, msg.ChatName)
 	// Ensure an interactiveState entry exists before taking the session lock.
 	// Without this, concurrent messages can observe the session as busy during
@@ -3143,7 +3155,7 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		}
 		// Session is busy — try to queue the message for the running turn
 		// so the agent processes it immediately after the current turn ends.
-		if e.queueMessageForBusySession(p, msg, interactiveKey) {
+		if e.queueMessageForBusySessionResult(p, msg, interactiveKey, session) != busyQueueRejected {
 			// Race guard: the drain loop in processInteractiveMessageWith may
 			// have just finished (session unlocked) between our TryLock failure
 			// and the queue append. Re-try TryLock — if it succeeds, no one is
@@ -3171,7 +3183,7 @@ sessionLocked:
 	// processor so messages arriving during session startup can be queued
 	// instead of dropped (issue #565). This is still needed after idle auto-
 	// reset because cleanupInteractiveState may remove the early placeholder.
-	e.ensureInteractiveStateForQueueing(interactiveKey, p, msg.ReplyCtx)
+	e.ensureReservedInput(interactiveKey, p, msg.ReplyCtx)
 	e.noteUserMessageAccepted(interactiveKey, msg.UserMessageTimeMs)
 	runMessageAccepted(msg)
 	slog.Debug("user message accepted for processing",
@@ -3276,7 +3288,7 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions 
 // the event loop sends it after the current turn's EventResult is received.
 // Returns true if the message was successfully queued, false otherwise.
 func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiveKey string) bool {
-	return e.queueMessageForBusySessionResult(p, msg, interactiveKey) != busyQueueRejected
+	return e.queueMessageForBusySessionResult(p, msg, interactiveKey, nil) != busyQueueRejected
 }
 
 // busyQueueResult distinguishes "appended to the queue" from "handled without
@@ -3291,7 +3303,7 @@ const (
 	busyQueueDropped
 )
 
-func (e *Engine) queueMessageForBusySessionResult(p Platform, msg *Message, interactiveKey string) busyQueueResult {
+func (e *Engine) queueMessageForBusySessionResult(p Platform, msg *Message, interactiveKey string, session *Session) busyQueueResult {
 	var humanSession *Session
 	if !isPreemptibleDirectTurnSource(msg.UserID) {
 		_, manager := e.sessionContextForKey(msg.SessionKey)
@@ -3308,11 +3320,17 @@ func (e *Engine) queueMessageForBusySessionResult(p Platform, msg *Message, inte
 	// queued message before adoptPendingFromPlaceholder sees it.
 	state.mu.Lock()
 	e.interactiveMu.Unlock()
+	if state.otherPushOwnerLocked(session) {
+		state.mu.Unlock()
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPushConflict))
+		return busyQueueDropped
+	}
 	defer state.mu.Unlock()
 
 	// Allow queueing when agentSession is nil (session is starting up,
-	// issue #565). Only reject if the session was established and died.
-	if state.agentSession != nil && !state.agentSession.Alive() {
+	// issue #565), except after a failed or cancelled handoff has sealed
+	// the detached placeholder. Live adapters keep their normal fallback.
+	if (state.agentSession == nil && state.stopped) || (state.agentSession != nil && !state.agentSession.Alive()) {
 		return busyQueueRejected
 	}
 
@@ -3386,7 +3404,17 @@ func (e *Engine) queueMessageForBusySessionResult(p Platform, msg *Message, inte
 func (e *Engine) ensureInteractiveStateForQueueing(key string, p Platform, replyCtx any) {
 	e.interactiveMu.Lock()
 	defer e.interactiveMu.Unlock()
-	if _, ok := e.interactiveStates[key]; !ok {
+	if e.interactiveStates[key] == nil {
+		e.interactiveStates[key] = &interactiveState{platform: p, replyCtx: replyCtx, eventsNeedResync: true}
+	}
+}
+
+// A prior /push may still have a sealed placeholder. Only the new owner
+// may replace it, never a concurrent arrival waiting to enqueue.
+func (e *Engine) ensureReservedInput(key string, p Platform, replyCtx any) {
+	e.interactiveMu.Lock()
+	defer e.interactiveMu.Unlock()
+	if state := e.interactiveStates[key]; state == nil || state.replaceablePushSeal() {
 		e.interactiveStates[key] = &interactiveState{
 			platform:         p,
 			replyCtx:         replyCtx,
@@ -3430,6 +3458,10 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 	var backend AgentSession
 	if hasState && state != nil {
 		state.mu.Lock()
+		if state.otherPushOwnerLocked(session) {
+			state.mu.Unlock()
+			return
+		}
 		if (state.logicalSessionID != "" && state.logicalSessionID != session.ID) ||
 			(state.logicalSessionID == "" && state.agentSession == nil && !state.stopped) {
 			skipState = true
@@ -3559,17 +3591,35 @@ func (e *Engine) handlePendingPermission(p Platform, msg *Message, content strin
 		return false
 	}
 found:
+	// Only a final answer owns the prompt. Invalid input and intermediate
+	// questions must not block a valid answer while sending a platform reply.
+	lower := strings.ToLower(strings.TrimSpace(content))
+	approveAll, allow, deny := isApproveAllResponse(lower), isAllowResponse(lower), isDenyResponse(lower)
+	// Empty question responses (including attachment-only messages) still
+	// go through ordinary message routing, even during a concurrent answer.
+	if len(pending.Questions) > 0 && lower == "" {
+		return msg.IsPermissionResponse
+	}
+	state.mu.Lock()
+	if state.pending != pending || pending.responding || state.stopped || state.agentSession == nil {
+		state.mu.Unlock()
+		if !msg.IsPermissionResponse {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionUnavailable))
+		}
+		return true
+	}
+	backend := state.agentSession
+	finish := func() {
+		state.mu.Lock()
+		if state.pending == pending {
+			state.pending = nil
+		}
+		state.mu.Unlock()
+		pending.resolve()
+	}
 
 	// AskUserQuestion: interpret user response as an answer, not a permission decision
 	if len(pending.Questions) > 0 {
-		// Reject empty or whitespace-only content: some platforms echo delivery
-		// receipts or read-notifications as zero-length messages, and they must
-		// not be accepted as answers — otherwise the tool gets empty answers
-		// within ~500ms before the user has a chance to respond (#1086).
-		if strings.TrimSpace(content) == "" {
-			return false
-		}
-
 		curIdx := pending.CurrentQuestion
 		q := pending.Questions[curIdx]
 		answer := e.resolveAskQuestionAnswer(q, content)
@@ -3582,15 +3632,23 @@ found:
 		// More questions remaining — advance to next and send new card
 		if curIdx+1 < len(pending.Questions) {
 			pending.CurrentQuestion = curIdx + 1
+			state.mu.Unlock()
 			e.reply(p, msg.ReplyCtx, fmt.Sprintf("✅ %s: **%s**", q.Question, answer))
-			e.sendAskQuestionPrompt(p, msg.ReplyCtx, pending.Questions, curIdx+1)
+			state.mu.Lock()
+			stillWaiting := state.pending == pending && !state.stopped && !pending.responding && pending.CurrentQuestion == curIdx+1
+			state.mu.Unlock()
+			if stillWaiting {
+				e.sendAskQuestionPrompt(p, msg.ReplyCtx, pending.Questions, curIdx+1)
+			}
 			return true
 		}
 
+		pending.responding = true
+		state.mu.Unlock()
 		// All questions answered — build response and resolve
 		updatedInput := buildAskQuestionResponse(pending.ToolInput, pending.Questions, pending.Answers)
 
-		if err := state.agentSession.RespondPermission(pending.RequestID, PermissionResult{
+		if err := backend.RespondPermission(pending.RequestID, PermissionResult{
 			Behavior:     "allow",
 			UpdatedInput: updatedInput,
 		}); err != nil {
@@ -3600,21 +3658,25 @@ found:
 			e.reply(p, msg.ReplyCtx, fmt.Sprintf("✅ %s: **%s**", q.Question, answer))
 		}
 
-		state.mu.Lock()
-		state.pending = nil
-		state.mu.Unlock()
-		pending.resolve()
+		finish()
 		return true
 	}
 
-	lower := strings.ToLower(strings.TrimSpace(content))
-
-	if isApproveAllResponse(lower) {
-		state.mu.Lock()
-		state.approveAll = true
+	if !approveAll && !allow && !deny {
 		state.mu.Unlock()
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionHint))
+		return true
+	}
+	// Keep pending published through RespondPermission. Duplicate callbacks
+	// cannot send a second answer or release the backend under the first one.
+	pending.responding = true
+	if approveAll {
+		state.approveAll = true
+	}
+	state.mu.Unlock()
 
-		if err := state.agentSession.RespondPermission(pending.RequestID, PermissionResult{
+	if approveAll {
+		if err := backend.RespondPermission(pending.RequestID, PermissionResult{
 			Behavior:     "allow",
 			UpdatedInput: pending.ToolInput,
 		}); err != nil {
@@ -3623,8 +3685,8 @@ found:
 		} else {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionApproveAll))
 		}
-	} else if isAllowResponse(lower) {
-		if err := state.agentSession.RespondPermission(pending.RequestID, PermissionResult{
+	} else if allow {
+		if err := backend.RespondPermission(pending.RequestID, PermissionResult{
 			Behavior:     "allow",
 			UpdatedInput: pending.ToolInput,
 		}); err != nil {
@@ -3633,23 +3695,17 @@ found:
 		} else {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionAllowed))
 		}
-	} else if isDenyResponse(lower) {
-		if err := state.agentSession.RespondPermission(pending.RequestID, PermissionResult{
+	} else {
+		if err := backend.RespondPermission(pending.RequestID, PermissionResult{
 			Behavior: "deny",
 			Message:  "User denied this tool use.",
 		}); err != nil {
 			slog.Error("failed to send deny response", "error", err)
 		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionDenied))
-	} else {
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionHint))
-		return true
 	}
 
-	state.mu.Lock()
-	state.pending = nil
-	state.mu.Unlock()
-	pending.resolve()
+	finish()
 
 	return true
 }
@@ -3912,6 +3968,10 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		return
 	}
 
+	if e.pushConflict(interactiveKey, session) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPushConflict))
+		return errPushConflict
+	}
 	turnStart := time.Now()
 	stallAfter := e.queueStallThreshold()
 	if msg.queueTurn != nil && msg.queueTurn.stallAfter > 0 {
@@ -3960,14 +4020,19 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		run.startMu.Lock()
 	}
 	var state *interactiveState
+	var startErr error
 	if run == nil || !run.cancelled.Load() {
-		state = e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey, interactiveStartOptions{Expected: msg.rotationState})
+		state, startErr = e.startInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey, interactiveStartOptions{Expected: msg.rotationState})
 	}
 	if run != nil {
 		if run.cancelled.Load() {
 			state = nil
 		}
 		run.startMu.Unlock()
+	}
+	if errors.Is(startErr, errPushConflict) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPushConflict))
+		return startErr
 	}
 	if state == nil {
 		if session.isDirectPreempted() {
@@ -4082,6 +4147,10 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 			return
 		}
 	}
+
+	state.mu.Lock()
+	state.push = make(chan pushRequest, 1)
+	state.mu.Unlock()
 
 	// Run Send concurrently with processInteractiveEvents. Some agents block inside
 	// Send until the prompt turn finishes (e.g. ACP session/prompt); they may emit
@@ -4345,6 +4414,7 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 // When agentOverride is non-nil it is used instead of e.agent to start the session.
 // ccSessionKey, when non-empty, is used for CC_SESSION_KEY env injection; otherwise sessionKey is used.
 type interactiveStartOptions struct {
+	Push       bool // resume only the /push placeholder, without a fallback after a rejected ID
 	Expected   *interactiveState
 	GoalQuery  bool
 	ResumeOnly bool // preserve the expected placeholder and saved ID if recovery fails
@@ -4356,7 +4426,10 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	if len(opts) > 0 {
 		options = opts[0]
 	}
-	state, _ := e.startInteractiveStateWith(sessionKey, p, replyCtx, session, sessions, agentOverride, ccSessionKey, options)
+	state, err := e.startInteractiveStateWith(sessionKey, p, replyCtx, session, sessions, agentOverride, ccSessionKey, options)
+	if errors.Is(err, errPushConflict) {
+		e.reply(p, replyCtx, e.i18n.T(MsgPushConflict))
+	}
 	return state
 }
 
@@ -4369,7 +4442,32 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 	}
 
 	state, ok := e.interactiveStates[sessionKey]
-	if options.ResumeOnly {
+	if state != nil {
+		state.mu.Lock()
+		reserved := state.otherPushOwnerLocked(session) || (state.pushRecovery && !options.Push)
+		state.mu.Unlock()
+		if reserved {
+			return nil, errPushConflict
+		}
+	}
+	if options.Push {
+		if state == nil || state != options.Expected || sessions.LookupActive(ccSessionKey) != session {
+			return nil, errors.New("queued session changed")
+		}
+		state.mu.Lock()
+		valid := state.pushRecovery && !state.stopped && state.agentSession == nil && state.logicalSessionID == session.ID
+		if valid && len(state.pendingMessages) == 0 {
+			state.mu.Unlock()
+			return state, nil // withdrawn before startup; drain will release or retry
+		}
+		if valid {
+			p, replyCtx = state.pendingMessages[0].platform, state.pendingMessages[0].replyCtx
+		}
+		state.mu.Unlock()
+		if !valid || e.ctx.Err() != nil {
+			return nil, errors.New("queued session stopped")
+		}
+	} else if options.ResumeOnly {
 		if state == nil || state != options.Expected {
 			return nil, errors.New("the stopped session is no longer active")
 		}
@@ -4389,16 +4487,28 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 		// wrong conversation context.
 		wantID := session.GetAgentSessionID()
 		currentID := state.agentSession.CurrentSessionID()
-		// Reuse only when the live process matches what the Session expects:
+		// Reuse only within the same logical session, and only when the
+		// live process matches what that session expects:
 		// - IDs match (same Claude session), or
 		// - the process has not reported an ID yet (startup; empty want is OK).
 		// If wantID is empty (/new, cleared session) but the process already has
 		// a concrete ID, reusing would keep --resume context — recycle (#238).
 		needRecycle := currentID != "" && (wantID == "" || wantID != currentID)
 		state.mu.Lock()
-		candidate := state.rotationCandidate && state.logicalSessionID == session.ID
+		previousID := state.logicalSessionID
+		candidate := state.rotationCandidate && previousID == session.ID
 		state.rotationCandidate = false
 		state.mu.Unlock()
+		// A failed Gemini invocation can leave a live adapter without a
+		// backend ID. Management may have selected a different logical
+		// session since then. Its results and /push must have a new owner.
+		differentSession := previousID != "" && previousID != session.ID
+		if differentSession {
+			if previous := sessions.FindByID(previousID); previous != nil && previous.Busy() {
+				return nil, errPushConflict
+			}
+			needRecycle = true
+		}
 		if candidate {
 			needRecycle = false
 		}
@@ -4416,7 +4526,15 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 		// Close synchronously to prevent race condition where old agent
 		// continues outputting while new agent starts (issue #327).
 		e.closeAgentSessionWithTimeout(sessionKey, state.agentSession)
-		delete(e.interactiveStates, sessionKey)
+		if differentSession {
+			// The prior owner is idle. Keep arrivals queued while the new
+			// owner was reserving the route, just as for a cold start.
+			waiting := &interactiveState{platform: p, replyCtx: replyCtx, eventsNeedResync: true}
+			adoptPendingFromPlaceholder(state, waiting)
+			e.interactiveStates[sessionKey] = waiting
+		} else {
+			delete(e.interactiveStates, sessionKey)
+		}
 		ok = false // prevent reading stale settings below
 	}
 
@@ -4448,7 +4566,7 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 
 	// Check if context is already canceled (e.g. during shutdown/restart)
 	if err := e.ctx.Err(); err != nil {
-		if options.ResumeOnly {
+		if options.ResumeOnly || options.Push {
 			return nil, err
 		}
 		slog.Debug("skipping session start: context canceled", "session_key", sessionKey)
@@ -4473,6 +4591,9 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 	// conversation happens to be "latest" in this workspace.
 	startSessionID := session.GetAgentSessionID()
 	if sessions.IsRetiredAgentID(startSessionID) {
+		if options.Push {
+			return nil, errors.New("queued session retired")
+		}
 		startSessionID = ""
 	}
 	if options.ResumeOnly && startSessionID == "" {
@@ -4485,7 +4606,7 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 	// resume a conversation that has nothing to do with this project.
 	if startSessionID != "" {
 		if validator, ok := agent.(SessionIDValidator); ok && !validator.ValidateSessionID(e.ctx, startSessionID) {
-			if options.ResumeOnly {
+			if options.ResumeOnly || options.Push {
 				return nil, errors.New("the agent could not validate the saved session")
 			}
 			if options.GoalQuery {
@@ -4510,7 +4631,7 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 	agentSession, err := agent.StartSession(startCtx, startSessionID)
 	startElapsed := time.Since(startAt)
 	if err != nil {
-		if options.ResumeOnly {
+		if options.ResumeOnly || options.Push {
 			return nil, fmt.Errorf("resume agent session: %w", err)
 		}
 		// If resume/continue failed, try a fresh session as fallback.
@@ -4584,6 +4705,14 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 		agent:            agent,
 		eventsNeedResync: true,
 	}
+	if options.Push {
+		state.mu.Lock()
+		newState.pushDrain = true
+		newState.pushOwner = session
+		newState.workspaceDir = state.workspaceDir
+		newState.lastCompletedUserMessageTimeMs = state.lastCompletedUserMessageTimeMs
+		state.mu.Unlock()
+	}
 	adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
 	state = newState
 	e.interactiveStates[sessionKey] = state
@@ -4628,6 +4757,7 @@ func (e *Engine) cleanupInteractiveState(sessionKey string, expected ...*interac
 	var agentSession AgentSession
 	if ok && state != nil {
 		state.mu.Lock()
+		e.sealPushLocked(sessionKey, state)
 		agentSession = state.agentSession
 		state.agentSession = nil
 		if state.agentSessionIdleCancel != nil {
@@ -4670,7 +4800,7 @@ func (e *Engine) cleanupInteractiveState(sessionKey string, expected ...*interac
 	e.interactiveMu.Lock()
 	// Re-check that the state hasn't been replaced during the close
 	currentState, currentOk := e.interactiveStates[sessionKey]
-	if currentOk && len(expected) > 0 && expected[0] != nil && currentState != expected[0] {
+	if currentOk && currentState != state {
 		// Another turn has replaced the state during our close — don't delete it.
 		e.interactiveMu.Unlock()
 		return
@@ -4790,10 +4920,10 @@ func (e *Engine) closeAgentSessionWithTimeout(sessionKey string, agentSession Ag
 
 const agentSessionCloseTimeout = 130 * time.Second
 
-func (e *Engine) closeAgentSessionWithReceipt(sessionKey string, agentSession AgentSession, finish func()) {
+func (e *Engine) closeAgentSessionWithReceipt(sessionKey string, agentSession AgentSession, finish func()) error {
 	if agentSession == nil {
 		finish()
-		return
+		return nil
 	}
 
 	// Allow enough time for the agent's own graceful shutdown sequence:
@@ -4805,21 +4935,23 @@ func (e *Engine) closeAgentSessionWithReceipt(sessionKey string, agentSession Ag
 	slog.Debug("cleanupInteractiveState: closing agent session", "session", sessionKey)
 	closeStart := time.Now()
 
-	done := make(chan struct{})
+	done := make(chan error, 1)
 	go func() {
-		agentSession.Close()
+		err := agentSession.Close()
 		finish()
-		close(done)
+		done <- err
 	}()
 
 	select {
-	case <-done:
+	case err := <-done:
 		if elapsed := time.Since(closeStart); elapsed >= slowAgentClose {
 			slog.Warn("slow agent session close", "elapsed", elapsed, "session", sessionKey)
 		}
+		return err
 	case <-time.After(agentSessionCloseTimeout):
 		slog.Error("agent session close timed out, abandoning",
 			"timeout", agentSessionCloseTimeout, "session", sessionKey)
+		return errors.New("agent session close timed out")
 	}
 }
 
@@ -5184,14 +5316,28 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	queueTurn := turn.queueTurn
 	inQueuedTurn := false
 	firstTurnCompleted := false
+	state.mu.Lock()
+	turnBackend, pushes := state.agentSession, state.push
+	stopped := state.stopped
+	state.mu.Unlock()
 	defer func() {
 		state.mu.Lock()
 		state.midTurnReady = false
+		state.push = nil
 		if !inQueuedTurn && !firstTurnCompleted && state.directPreempted && turnErr == nil {
 			turnErr = errDirectTurnPreempted
 		}
 		state.mu.Unlock()
 	}()
+	if stopped || turnBackend == nil {
+		if turn.restartMarker != "" && e.ctx.Err() == nil {
+			removeInterruptibleTurn(turn.restartMarker)
+		}
+		if stopTypingFn != nil {
+			stopTypingFn()
+		}
+		return
+	}
 	input := ""
 	for _, h := range session.GetHistory(1) {
 		if h.Role == "user" {
@@ -5254,8 +5400,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	if replyAgent == nil {
 		replyAgent = e.agent
 	}
+	initialPlatform, initialReply := state.platform, state.replyCtx
+	cardPlatform := initialPlatform
 	workspaceRenderer := func(content string) string {
-		return e.renderOutgoingContentForWorkspace(state.platform, content, workspaceDir)
+		return e.renderOutgoingContentForWorkspace(initialPlatform, content, workspaceDir)
 	}
 	var turnSendsFailed atomic.Bool
 	var turnBotNotInChatErr atomic.Value
@@ -5292,21 +5440,22 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var cardThinkingText string        // latest thinking text
 	var cardAnswerText strings.Builder // accumulated answer text
 
-	if scp, ok := state.platform.(StreamingCardPlatform); ok {
-		if sc, err := scp.CreateStreamingCard(e.ctx, state.replyCtx); err != nil {
+	if scp, ok := initialPlatform.(StreamingCardPlatform); ok {
+		if sc, err := scp.CreateStreamingCard(e.ctx, initialReply); err != nil {
 			slog.Warn("streaming card creation failed, falling back to normal messages", "error", err)
 		} else {
 			streamCard = sc
 			slog.Info("streaming card created for turn", "session", sessionKey)
 		}
 	}
-	sp := newStreamPreview(e.streamPreview, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
-	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
+	sp := newStreamPreview(e.streamPreview, initialPlatform, initialReply, e.ctx, workspaceRenderer)
+	cp := newCompactProgressWriter(e.ctx, initialPlatform, initialReply, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
 	state.mu.Unlock()
 
 	// A queued turn or a recovered attempt starts with fresh display state.
 	// The caller owns the logical turn and its tool-step budget.
 	resetPresentation := func(platform Platform, target any) {
+		cardPlatform = platform
 		textParts = nil
 		segmentStart = 0
 		silentHold = false
@@ -5345,7 +5494,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		if replyContent == "" {
 			replyContent = e.i18n.T(MsgStarting)
 		}
-		e.send(state.platform, state.replyCtx, replyContent)
+		e.send(initialPlatform, initialReply, replyContent)
 	}
 
 	// Idle timeout: resets on every received event (0 = disabled)
@@ -5373,14 +5522,52 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	rotationStallTimer := time.NewTimer(stallTimeout)
 	defer rotationStallTimer.Stop()
 
-	turnBackend := state.agentSession
 	events := turnBackend.Events()
 	stopCh := state.stopSignal()
 	for {
 		var event Event
 		var ok bool
+		var readyPush <-chan pushRequest
+		if pendingSend == nil {
+			readyPush = pushes
+		}
 
 		select {
+		case req := <-readyPush:
+			// Send has returned. In particular Close cannot race a CLI
+			// adapter registering its process with a WaitGroup.
+			if req.target != session || !e.detachForQueue(sessionKey, state, false, &pushTurn{
+				mailbox: pushes, backend: turnBackend, session: session, sessions: sessions,
+				agentName: replyAgent.Name(), resumeID: turnBackend.CurrentSessionID(),
+			}) {
+				e.reply(req.platform, req.replyCtx, e.i18n.T(MsgPushUnavailable))
+				continue
+			}
+			defer e.topicDeliveryFinished(state)
+			cp.Finalize(ProgressCardStateFailed)
+			sp.discard()
+			notice := e.i18n.T(MsgExecutionStopped)
+			if streamCard != nil && !streamCard.Failed() {
+				if err := streamCard.Finalize(e.ctx, notice); err != nil {
+					slog.Warn("push: finalize card", "error", err)
+				}
+			}
+			if rich, ok := cardPlatform.(RichCardSupporter); ok && cardMessageID != nil {
+				if updater, ok := cardPlatform.(MessageUpdater); ok {
+					card := rich.BuildRichCard(CardStatusError, notice, toolSteps, notice, false, "")
+					if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
+						slog.Warn("push: finalize progress", "error", err)
+					}
+				}
+			}
+			if queueTurn != nil {
+				queueTurn.finish(queueReportFailed, "interrupted_by_push", "")
+			}
+			turnEvent.end("interrupted_by_push", "")
+			if !inQueuedTurn {
+				turnErr = errors.New("interrupted by /push")
+			}
+			return
 		case <-stopCh:
 			sp.discard()
 			return
@@ -5446,7 +5633,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					stopTyping = nil
 				}
 				e.notifyDroppedQueuedMessages(state, err)
-				if state.agentSession == nil || !state.agentSession.Alive() {
+				if turnBackend == nil || !turnBackend.Alive() {
 					e.cleanupInteractiveState(sessionKey, state)
 				}
 				e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
@@ -5486,7 +5673,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		graceLoop:
 			for {
 				select {
-				case evt, ok := <-state.agentSession.Events():
+				case evt, ok := <-turnBackend.Events():
 					if !ok || (ok && evt.Done) {
 						// Agent exited cleanly; state is intact, resume will work.
 						slog.Info("agent exited gracefully after max_turn_time stop signal",
@@ -5600,7 +5787,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					})
 				}
 				if cardMessageID == nil {
-					card := buildResolvedRichCard(CardStatusThinking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+					card := buildResolvedRichCard(CardStatusThinking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 					if starter, ok := p.(PreviewStarter); ok {
 						handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 						if err != nil {
@@ -5610,7 +5797,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						}
 					}
 				} else if updater, ok := p.(MessageUpdater); ok {
-					card := buildResolvedRichCard(CardStatusThinking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+					card := buildResolvedRichCard(CardStatusThinking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 					if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 						slog.Debug("rich card: failed to update thinking card", "platform", p.Name(), "error", err)
 					}
@@ -5745,7 +5932,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					Summary: truncateIf(event.ToolInput, e.display.ToolMaxLen),
 				})
 				if cardMessageID == nil {
-					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 					if starter, ok := p.(PreviewStarter); ok {
 						handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 						if err != nil {
@@ -5755,7 +5942,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						}
 					}
 				} else if updater, ok := p.(MessageUpdater); ok {
-					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 					if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 						slog.Debug("rich card: failed to update tool card", "platform", p.Name(), "error", err)
 					}
@@ -5882,7 +6069,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if hasRichCard {
 						toolSteps = mergeRichToolResult(toolSteps, event, result, e.display.ToolMaxLen)
 						if cardMessageID == nil {
-							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 							if starter, ok := p.(PreviewStarter); ok {
 								handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 								if err != nil {
@@ -5892,7 +6079,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 								}
 							}
 						} else if updater, ok := p.(MessageUpdater); ok {
-							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 							if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 								slog.Debug("rich card: failed to update tool-result card", "platform", p.Name(), "error", err)
 							}
@@ -5951,7 +6138,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if len(textParts) == 0 {
 						if hasRichCard {
 							if cardMessageID == nil && !silentHold {
-								card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+								card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 								if starter, ok := p.(PreviewStarter); ok {
 									handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 									if err != nil {
@@ -5975,7 +6162,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							// here using the accumulated partialText so the card emerges
 							// with the post-prefix content already in body.
 							if cardMessageID == nil {
-								card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+								card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 								if starter, ok := p.(PreviewStarter); ok {
 									handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 									if err != nil {
@@ -6010,7 +6197,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 									}
 								}
 								if !streamed {
-									card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+									card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 									if updater, ok := p.(MessageUpdater); ok {
 										if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err == nil {
 											lastRichCardUpdate = time.Now()
@@ -6034,17 +6221,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 			}
 			if event.SessionID != "" {
-				wasEmpty := session.GetAgentSessionID() == ""
-				if session.GetAgentSessionID() != event.SessionID {
-					session.SetAgentSessionID(event.SessionID, e.agent.Name())
-					if wasEmpty {
-						pendingName := session.GetName()
-						if pendingName != "" && pendingName != "session" && pendingName != "default" {
-							sessions.SetSessionName(event.SessionID, pendingName)
-						}
-					}
-					sessions.Save()
-				}
+				e.rememberTurnSession(state, turnBackend, session, sessions, event.SessionID)
 			}
 
 		case EventPermissionRequest:
@@ -6067,7 +6244,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			if autoApprove && !isAskQuestion {
 				slog.Debug("auto-approving (approve-all)", "request_id", event.RequestID, "tool", event.ToolName)
-				_ = state.agentSession.RespondPermission(event.RequestID, PermissionResult{
+				_ = turnBackend.RespondPermission(event.RequestID, PermissionResult{
 					Behavior:     "allow",
 					UpdatedInput: event.ToolInputRaw,
 				})
@@ -6111,8 +6288,22 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				Resolved:     make(chan struct{}),
 			}
 			state.mu.Lock()
+			if state.stopped || state.agentSession != turnBackend {
+				state.mu.Unlock()
+				return
+			}
 			state.pending = pending
+			// Retire a request that arrived before this prompt won the race.
+			// Once pending is visible, requestPush rejects further requests.
+			var rejected pushRequest
+			select {
+			case rejected = <-pushes:
+			default:
+			}
 			state.mu.Unlock()
+			if rejected.platform != nil {
+				e.reply(rejected.platform, rejected.replyCtx, e.i18n.T(MsgPushUnavailable))
+			}
 
 			if isAskQuestion {
 				e.sendAskQuestionPrompt(p, replyCtx, event.Questions, 0)
@@ -6133,7 +6324,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				idleTimer.Stop()
 			}
 
-			<-pending.Resolved
+			select {
+			case <-pending.Resolved:
+			case <-stopCh:
+				return
+			case <-e.ctx.Done():
+				return
+			}
 			slog.Info("permission resolved", "request_id", event.RequestID)
 
 			// The stream preview was frozen+detached when this permission
@@ -6170,25 +6367,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			defer e.topicDeliveryFinished(state)
 			state.mu.Lock()
 			state.midTurnReady = false
+			state.push = nil
 			state.mu.Unlock()
 			cp.Finalize(ProgressCardStateCompleted)
-			// Use state.agentSession.CurrentSessionID() instead of event.SessionID.
+			// Use turnBackend.CurrentSessionID() instead of event.SessionID.
 			// event.SessionID may be empty in some cases, causing the agent_session_id
 			// to not be persisted to disk, breaking session resume on next startup.
-			if state != nil && state.agentSession != nil {
-				if currentID := state.agentSession.CurrentSessionID(); currentID != "" {
-					wasEmpty := session.GetAgentSessionID() == ""
-					if session.GetAgentSessionID() != currentID {
-						session.SetAgentSessionID(currentID, e.agent.Name())
-						if wasEmpty {
-							pendingName := session.GetName()
-							if pendingName != "" && pendingName != "session" && pendingName != "default" {
-								sessions.SetSessionName(currentID, pendingName)
-							}
-						}
-					}
-					sessions.Save()
+			if currentID := turnBackend.CurrentSessionID(); currentID != "" {
+				if !e.rememberTurnSession(state, turnBackend, session, sessions, currentID) {
+					return
 				}
+				sessions.Save()
 			}
 
 			// Mark clean exit so unsolicited reader preserves buffered events.
@@ -6286,7 +6475,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			var statusFooter string
 			var legacyStatusFooter string
 			if !isSilent {
-				footerContext := replyFooterContextText(replyFooterSessionContextUsage(state.agentSession), e.i18n)
+				footerContext := replyFooterContextText(replyFooterSessionContextUsage(turnBackend), e.i18n)
 				if e.showContextIndicator {
 					if sdkPlausible {
 						if text := contextIndicatorText(event.InputTokens); text != "" {
@@ -6296,9 +6485,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						footerContext = fmt.Sprintf("[ctx: ~%d%%]", selfPct)
 					}
 				}
-				if status := e.buildClaudeStatusLineFooter(replyAgent, state.agentSession, workspaceDir); status != "" {
+				if status := e.buildClaudeStatusLineFooter(replyAgent, turnBackend, workspaceDir); status != "" {
 					statusFooter = status
-				} else if footer := e.buildReplyFooter(replyAgent, state.agentSession, workspaceDir, footerContext); footer != "" {
+				} else if footer := e.buildReplyFooter(replyAgent, turnBackend, workspaceDir, footerContext); footer != "" {
 					statusFooter = footer
 					legacyStatusFooter = footer
 				}
@@ -6391,7 +6580,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						silentBody = strings.TrimRight(stripped, " \t\r\n")
 					}
 					if silentBody != "" || len(toolSteps) > 0 {
-						card := buildResolvedRichCard(CardStatusDone, "", toolSteps, silentBody, false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
+						card := buildResolvedRichCard(CardStatusDone, "", toolSteps, silentBody, false, e.composeRichStatusFooter(false, turnStart, e.agent, turnBackend, state.workspaceDir))
 						if updater, ok := p.(MessageUpdater); ok {
 							if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 								slog.Debug("rich card: failed to finalize card on silent reply", "platform", p.Name(), "error", err)
@@ -6412,7 +6601,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if splitter, ok := p.(MarkdownTableSplitter); ok {
 					parts = splitter.SplitMarkdownByTables(fullResponse, 5)
 				}
-				richStatusFooter := e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir)
+				richStatusFooter := e.composeRichStatusFooter(false, turnStart, e.agent, turnBackend, state.workspaceDir)
 				if legacyStatusFooter != "" {
 					richStatusFooter = formatElapsed(time.Since(turnStart), false, e.i18n.currentLang()) + "\n" + legacyStatusFooter
 				}
@@ -6597,6 +6786,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Check for queued messages — if present, continue the event loop
 			// for the next turn instead of returning.
 			state.mu.Lock()
+			if state.stopped {
+				state.mu.Unlock()
+				return
+			}
 			droppedStale := 0
 			for len(state.pendingMessages) > 0 && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
 				state.pendingMessages = state.pendingMessages[1:]
@@ -6674,13 +6867,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					return
 				}
 				as := state.agentSession // capture under lock to avoid race with cleanup
+				if as == nil {
+					state.mu.Unlock()
+					e.send(queued.platform, queued.replyCtx, e.i18n.T(MsgExecutionStopped))
+					return
+				}
+				state.queueTurn = nil
+				pushes = make(chan pushRequest, 1)
+				state.push = pushes
 				state.mu.Unlock()
 				turnBackend = as
-				events = nil
-				if as != nil {
-					events = as.Events()
-				}
-
+				events = as.Events()
 				queueTurn = nil
 
 				nextSend := make(chan error, 1)
@@ -6821,7 +7018,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.eventsNeedResync = true
 			state.mu.Unlock()
 			if hasRichCard && cardMessageID != nil {
-				errCard := buildResolvedRichCard(CardStatusError, "", toolSteps, partialText, false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
+				errCard := buildResolvedRichCard(CardStatusError, "", toolSteps, partialText, false, e.composeRichStatusFooter(false, turnStart, e.agent, turnBackend, state.workspaceDir))
 				if updater, ok := p.(MessageUpdater); ok {
 					if err := updater.UpdateMessage(e.ctx, cardMessageID, errCard); err != nil {
 						slog.Debug("rich card: failed to update error card", "platform", p.Name(), "error", err)
@@ -6862,7 +7059,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Only drop queued messages if the agent session is dead.
 			// Some agents (e.g. Codex) emit EventError for per-turn failures
 			// while keeping the session alive for subsequent turns.
-			if state.agentSession == nil || !state.agentSession.Alive() {
+			if turnBackend == nil || !turnBackend.Alive() {
 				e.notifyDroppedQueuedMessages(state, event.Error)
 			}
 			return
@@ -6998,6 +7195,10 @@ func mergeRichToolResult(steps []ToolStep, event Event, result string, maxLen in
 // detachSessionForResume closes the old backend and preserves queued user
 // messages so the next turn can resume with the persisted conversation ID.
 func (e *Engine) detachSessionForResume(sessionKey string, state *interactiveState, toolLimitStopped bool) bool {
+	return e.detachForQueue(sessionKey, state, toolLimitStopped, nil)
+}
+
+func (e *Engine) detachForQueue(sessionKey string, state *interactiveState, toolLimitStopped bool, push *pushTurn) bool {
 	e.interactiveMu.Lock()
 	if e.interactiveStates[sessionKey] != state {
 		e.interactiveMu.Unlock()
@@ -7010,8 +7211,34 @@ func (e *Engine) detachSessionForResume(sessionKey string, state *interactiveSta
 		return false
 	}
 	dead := state.agentSession
+	if push != nil {
+		if state.psSending != 0 || state.push != push.mailbox || dead != push.backend || state.pending != nil ||
+			state.logicalSessionID != push.session.ID || push.sessions.LookupActive(state.rotationRouteKey) != push.session {
+			state.mu.Unlock()
+			e.interactiveMu.Unlock()
+			return false
+		}
+		if id := push.resumeID; id != "" && id != ContinueSession && id != push.session.GetAgentSessionID() {
+			push.session.SetAgentSessionID(id, push.agentName)
+		}
+		state.pushOwner = push.session
+	}
+	// Further disconnects or tool limits during this drain must keep the
+	// original reservation. Do not recursively start an unowned foreground turn.
+	recoveringPush := push != nil || (state.pushDrain && state.pushOwner != nil)
+	if recoveringPush {
+		state.push = nil
+		state.pushRecovery = true
+		state.queueTurn = nil
+		// The owner is still busy, but an automatic stop carrying the
+		// interrupted input's timestamps must no longer match this queue.
+		state.pushOwner.setQueueTurn(time.Time{}, "", "", 0)
+		state.midTurnReady = false
+		state.currentMessageID = ""
+		state.rotationOutcome = rotationTurnOutcome{}
+	}
 	state.agentSession = nil
-	state.rotationRecovery = true
+	state.rotationRecovery = !recoveringPush
 	state.toolLimitStopped = toolLimitStopped
 	state.eventsNeedResync = true
 	if state.agentSessionIdleCancel != nil {
@@ -7028,6 +7255,16 @@ func (e *Engine) detachSessionForResume(sessionKey string, state *interactiveSta
 	if pending != nil {
 		pending.resolve()
 	}
+	if push != nil {
+		e.rotationMu.Lock()
+		if op, ok := push.sessions.PendingRotation(push.sessions.KeyForSession(push.session.ID), push.session.ID); ok {
+			if err := push.sessions.FinishRotation(op.RequestID, "CANCELLED", "interrupted by /push"); err != nil {
+				slog.Error("push: cancel pending handoff", "error", err)
+			}
+		}
+		e.rotationMu.Unlock()
+		push.sessions.Save()
+	}
 	if dead != nil {
 		// Explicit limits also apply to backends with a long graceful
 		// Close period. Reuse their force-stop capability when available.
@@ -7036,7 +7273,12 @@ func (e *Engine) detachSessionForResume(sessionKey string, state *interactiveSta
 				slog.Warn("force stop at tool step limit failed", "session_key", sessionKey, "error", err)
 			}
 		}
-		e.closeAgentSessionWithTimeout(sessionKey, dead)
+		if err := e.closeAgentSessionWithReceipt(sessionKey, dead, e.trackTopicClose(sessionKey)); err != nil && recoveringPush {
+			e.failPush(state, err)
+		}
+	}
+	if recoveringPush {
+		return true
 	}
 	slog.Warn("agent session closed; retaining queue for --resume",
 		"session_key", sessionKey, "queued", queued)
@@ -7064,6 +7306,8 @@ func (e *Engine) notifyDroppedQueuedMessages(state *interactiveState, reason err
 func (e *Engine) drainPendingMessages(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string) bool {
 	rotationTried := false
 	for {
+		previous := state
+		state = e.resumePush(state, session, sessions, sessionKey)
 		// Checked every iteration: a queued turn below can lose its agent process
 		// (external kill), which retains the queue for a --resume'd process.
 		state.mu.Lock()
@@ -7083,7 +7327,15 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			e.rotationMu.Lock()
 		}
 		state.mu.Lock()
-		if state.stopped || len(state.pendingMessages) == 0 {
+		if state.pushRecovery && !state.stopped && len(state.pendingMessages) > 0 {
+			state.mu.Unlock()
+			e.rotationMu.Unlock()
+			continue // arrived after resumePush observed an empty queue
+		}
+		if state.stopped {
+			state.pushDrain = false
+			state.pushRecovery = false
+			state.pushOwner = nil
 			session.Unlock()
 			state.mu.Unlock()
 			e.rotationMu.Unlock()
@@ -7101,6 +7353,26 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			)
 		}
 		if len(state.pendingMessages) == 0 {
+			if previous != state {
+				// The last input was withdrawn right after startup. This fresh
+				// backend has not received a prompt. Arm the normal idle path
+				// before releasing the reservation, then recheck for arrivals.
+				state.eventsNeedResync = false
+				state.mu.Unlock()
+				e.rotationMu.Unlock()
+				e.restartUnsolicitedReaderIfClean(state, session, sessions, sessionKey)
+				e.scheduleAgentSessionIdleClose(sessionKey, state)
+				continue
+			}
+			if state.pushRecovery {
+				// The last queued input was withdrawn during Close. An arrival
+				// delayed in recall detection can still win the orphan drain
+				// after Unlock. Give it the usual cold-start recovery path.
+				state.rotationRecovery = true
+			}
+			state.pushDrain = false
+			state.pushRecovery = false
+			state.pushOwner = nil
 			session.Unlock()
 			state.mu.Unlock()
 			e.rotationMu.Unlock()
@@ -7176,8 +7448,21 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			restartKey = sessionKey
 		}
 		marker := e.recordInterruptibleTurn(restartKey, started)
+		state.mu.Lock()
+		if state.stopped || state.directPreempted || session.isDirectPreempted() || state.agentSession != as {
+			state.mu.Unlock()
+			if marker != "" && e.ctx.Err() == nil {
+				removeInterruptibleTurn(marker)
+			}
+			e.send(queued.platform, queued.replyCtx, e.i18n.T(MsgExecutionStopped))
+			continue
+		}
+		session.setQueueTurn(started, queued.userID, "", e.queueStallThreshold())
+		state.push = make(chan pushRequest, 1)
+		state.mu.Unlock()
 		sendDone := make(chan error, 1)
-		go func() {
+		// Bind this send to its own state, even if a later /push replaces it.
+		go func(state *interactiveState) {
 			if as == nil {
 				sendDone <- fmt.Errorf("agent session became nil")
 				return
@@ -7187,7 +7472,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			} else {
 				sendDone <- sendForegroundMessage(state, as, prompt, queued.messageID, queued.images, queued.files)
 			}
-		}()
+		}(state)
 
 		var stopTyping func()
 		if ti, ok := queued.platform.(TypingIndicator); ok {
@@ -7254,6 +7539,7 @@ var builtinCommands = []struct {
 	{[]string{"goal"}, "goal"},
 	{[]string{"compress", "compact"}, "compress"},
 	{[]string{"stop"}, "stop"},
+	{[]string{"push"}, "push"},
 	{[]string{"cancel"}, "cancel"},
 	{[]string{"help"}, "help"},
 	{[]string{"version"}, "version"},
@@ -7286,37 +7572,47 @@ func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
 	}
 	iKey := e.interactiveKeyForSessionKey(msg.SessionKey)
 	e.interactiveMu.Lock()
-	state, ok := e.interactiveStates[iKey]
+	state := e.interactiveStates[iKey]
 	e.interactiveMu.Unlock()
-	if !ok || state == nil || state.agentSession == nil || !state.agentSession.Alive() {
+	if state == nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsNoSession))
 		return
 	}
-	// /ps is only meaningful as a supplement to a turn already in flight.
-	// When the session is idle, injecting via agentSession.Send bypasses the
-	// session lock and races with concurrent normal messages on the CLI's
-	// stdin, so reject instead.
 	_, sessions := e.sessionContextForKey(msg.SessionKey)
-	session := sessions.GetOrCreateActive(msg.SessionKey)
-	if !session.Busy() {
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsNoSession))
-		return
-	}
+	result := state.sendSupplement(sessions.GetOrCreateActive(msg.SessionKey), text)
+	e.reply(p, msg.ReplyCtx, e.i18n.T(result))
+}
+
+// /ps writes directly to the backend. Register before checking liveness so
+// /push cannot tear it down between Alive and Send. Never hold mu over I/O.
+func (state *interactiveState) sendSupplement(session *Session, text string) MsgKey {
 	state.mu.Lock()
-	as := state.agentSession
-	if state.stopped || as == nil {
+	if state.otherPushOwnerLocked(session) ||
+		(!state.stopped && (state.pushRecovery || state.pushDrain) && state.logicalSessionID == session.ID && session.Busy()) {
 		state.mu.Unlock()
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsNoSession))
-		return
+		return MsgPsDuringPush
+	}
+	backend := state.agentSession
+	if state.stopped || backend == nil {
+		state.mu.Unlock()
+		return MsgPsNoSession
+	}
+	state.psSending++
+	state.mu.Unlock()
+	defer func() {
+		state.mu.Lock()
+		state.psSending--
+		state.mu.Unlock()
+	}()
+	if !backend.Alive() || !session.Busy() {
+		return MsgPsNoSession
 	}
 	session.protectQueueTurnWithHumanInput()
-	state.mu.Unlock()
-	if err := as.Send(text, "", nil, nil); err != nil {
+	if err := backend.Send(text, "", nil, nil); err != nil {
 		slog.Error("ps: send failed", "error", err)
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsSendFailed))
-		return
+		return MsgPsSendFailed
 	}
-	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsSent))
+	return MsgPsSent
 }
 
 // ── /goal ──────────────────────────────────────────────────────
@@ -7473,6 +7769,10 @@ func (e *Engine) cmdGoal(p Platform, msg *Message, args []string) bool {
 			return true
 		}
 		state := e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agent, msg.SessionKey, interactiveStartOptions{GoalQuery: true})
+		if state == nil {
+			session.UnlockWithoutUpdate()
+			return true
+		}
 		defer func() {
 			state.mu.Lock()
 			if len(state.pendingMessages) == 0 {
@@ -7668,7 +7968,7 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string, routes ...f
 		}
 	}
 
-	if cmdID != "" && disabledCmds[cmdID] {
+	if cmdID != "" && (disabledCmds[cmdID] || (cmdID == "push" && disabledCmds["stop"])) {
 		slog.Info("audit: command_blocked",
 			"user_id", msg.UserID, "platform", msg.Platform,
 			"project", e.name, "command", cmdID, "reason", "disabled")
@@ -7740,6 +8040,8 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string, routes ...f
 		e.cmdCompress(p, msg, routes...)
 	case "stop":
 		e.cmdStop(p, msg)
+	case "push":
+		e.cmdPush(p, msg, routes...)
 	case "cancel":
 		e.cmdCancel(p, msg)
 	case "help":
@@ -10576,6 +10878,7 @@ func helpCardGroups() []helpCardGroup {
 				{command: "/skills", action: "nav:/skills"},
 				{command: "/compress", action: "cmd:/compress"},
 				{command: "/stop", action: "act:/stop"},
+				{command: "/push", action: "cmd:/push"},
 				{command: "/ps", action: "cmd:/ps"},
 			},
 		},
@@ -10686,7 +10989,7 @@ func (e *Engine) GetAllCommands() []BotCommandInfo {
 		seenCmds[primaryName] = true
 
 		// Skip disabled commands
-		if disabledCmds[c.id] {
+		if disabledCmds[c.id] || (c.id == "push" && disabledCmds["stop"]) {
 			continue
 		}
 
@@ -11219,10 +11522,16 @@ func (e *Engine) applyLiveModeChange(sessionKey, mode string) bool {
 	e.interactiveMu.Lock()
 	state, ok := e.interactiveStates[iKey]
 	e.interactiveMu.Unlock()
-	if !ok || state == nil || state.agentSession == nil || !state.agentSession.Alive() {
+	if !ok || state == nil {
 		return false
 	}
-	switcher, ok := state.agentSession.(LiveModeSwitcher)
+	state.mu.Lock()
+	backend := state.agentSession
+	state.mu.Unlock()
+	if backend == nil || !backend.Alive() {
+		return false
+	}
+	switcher, ok := backend.(LiveModeSwitcher)
 	if !ok {
 		return false
 	}
@@ -11436,10 +11745,22 @@ func (e *Engine) stopInteractiveSessionMatching(sessionKey string, notifyQueued 
 }
 
 func (e *Engine) stopMatchedInteractiveSession(sessionKey string, notifyQueued bool, match func(*interactiveState) bool, closed func(), closeOnly bool) bool {
-	done := e.beginRotationLifecycle(e.rotationMessageKey(sessionKey))
+	// Reserve first, but do not invalidate a later turn's rotation unless
+	// the conditional stop actually matched. Takeover only changes how the
+	// backend is stopped, not which turn the request is allowed to stop.
+	done := e.reserveRotationLifecycle(e.rotationMessageKey(sessionKey))
 	defer done()
-	if !closeOnly {
+	if match == nil {
 		e.cancelScheduledRotation(sessionKey, "stopped by user")
+	}
+	cancelMatchedRotation := func() {
+		if match != nil {
+			reason := "stopped by queue"
+			if !notifyQueued {
+				reason = "message recalled"
+			}
+			e.cancelScheduledRotation(sessionKey, reason)
+		}
 	}
 	e.interactiveMu.Lock()
 	state, ok := e.interactiveStates[sessionKey]
@@ -11476,6 +11797,7 @@ func (e *Engine) stopMatchedInteractiveSession(sessionKey string, notifyQueued b
 		// Don't markStopped — the session is still usable.
 		// Don't delete from interactiveStates — keep it alive.
 		e.interactiveMu.Unlock()
+		cancelMatchedRotation()
 
 		if pending != nil {
 			pending.resolve()
@@ -11535,12 +11857,17 @@ func (e *Engine) stopMatchedInteractiveSession(sessionKey string, notifyQueued b
 	}
 
 normalCleanup:
-	state.markStopped()
+	state.mu.Lock()
+	state.markStoppedLocked()
+	sealed := e.sealPushLocked(sessionKey, state)
+	state.mu.Unlock()
 	finishTopicClose := e.trackTopicClose(sessionKey)
-	delete(e.interactiveStates, sessionKey)
+	if !sealed {
+		delete(e.interactiveStates, sessionKey)
+	}
 	e.interactiveMu.Unlock()
-	if closeOnly {
-		e.cancelScheduledRotation(sessionKey, "stopped by queue")
+	if _, gracefullyCancelled := agentSession.(AgentSessionCanceller); closeOnly || !gracefullyCancelled {
+		cancelMatchedRotation()
 	}
 
 	if pending != nil {
@@ -12532,6 +12859,27 @@ func (e *Engine) SendToSessionInWorkDir(sessionKey, message string, images []Ima
 	return nil
 }
 
+// A sealed route can still be useful for an explicitly addressed rotation.
+// It must not receive untargeted sends or make an attachment ambiguous.
+// Caller holds interactiveMu.
+func (e *Engine) implicitSendTargetLocked(attachments bool) (string, *interactiveState, error) {
+	var key string
+	var state *interactiveState
+	for k, s := range e.interactiveStates {
+		if s == nil || s.isStopped() {
+			continue
+		}
+		if state != nil {
+			return "", nil, fmt.Errorf("multiple active sessions; must specify --session to send attachments")
+		}
+		key, state = k, s
+		if !attachments {
+			break
+		} // preserve legacy text selection
+	}
+	return key, state, nil
+}
+
 func (e *Engine) resolveSendTarget(sessionKey string, attachments bool) (sendTarget, error) {
 	e.interactiveMu.Lock()
 
@@ -12544,20 +12892,12 @@ func (e *Engine) resolveSendTarget(sessionKey string, attachments bool) (sendTar
 				state = e.interactiveStates[iKey]
 			}
 		}
-	} else if len(e.interactiveStates) == 1 {
-		for key, s := range e.interactiveStates {
-			resolvedSessionKey = key
-			state = s
-			break
-		}
-	} else if len(e.interactiveStates) > 1 && attachments {
-		e.interactiveMu.Unlock()
-		return sendTarget{}, fmt.Errorf("multiple active sessions; must specify --session to send attachments")
 	} else {
-		for key, s := range e.interactiveStates {
-			resolvedSessionKey = key
-			state = s
-			break
+		var err error
+		resolvedSessionKey, state, err = e.implicitSendTargetLocked(attachments)
+		if err != nil {
+			e.interactiveMu.Unlock()
+			return sendTarget{}, err
 		}
 	}
 	e.interactiveMu.Unlock()
@@ -12829,21 +13169,12 @@ func (e *Engine) resolveOutboundSessionTarget(sessionKey string, hasAttachments 
 				state = e.interactiveStates[iKey]
 			}
 		}
-	} else if len(e.interactiveStates) == 1 {
-		// Single session: use it when no sessionKey is provided (backward compatible)
-		for _, s := range e.interactiveStates {
-			state = s
-			break
-		}
-	} else if len(e.interactiveStates) > 1 && hasAttachments {
-		// Multiple sessions with attachments but no explicit sessionKey: ambiguous
-		e.interactiveMu.Unlock()
-		return nil, nil, nil, fmt.Errorf("multiple active sessions; must specify --session to send attachments")
 	} else {
-		// Multiple sessions but text-only: pick the first (legacy behavior)
-		for _, s := range e.interactiveStates {
-			state = s
-			break
+		var err error
+		_, state, err = e.implicitSendTargetLocked(hasAttachments)
+		if err != nil {
+			e.interactiveMu.Unlock()
+			return nil, nil, nil, err
 		}
 	}
 	e.interactiveMu.Unlock()
@@ -13778,8 +14109,10 @@ func (e *Engine) getOrCreateDeleteModeState(sessionKey string, p Platform, reply
 		state = &interactiveState{platform: p, replyCtx: replyCtx, eventsNeedResync: true}
 		e.interactiveStates[interactiveKey] = state
 	} else {
+		state.mu.Lock()
 		state.platform = p
 		state.replyCtx = replyCtx
+		state.mu.Unlock()
 	}
 	e.interactiveMu.Unlock()
 
