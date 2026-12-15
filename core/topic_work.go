@@ -324,7 +324,7 @@ func (e *Engine) drainAgentEvents(state *interactiveState, session *Session, ses
 // Discarding releases its delivery reservation, but is never proof of platform
 // delivery: an already scheduled rotation must fail before that release.
 func (e *Engine) discardNativeResult(state *interactiveState, session *Session, sessions *SessionManager, key string, event Event) {
-	if event.Type != EventResult || !event.Done {
+	if !event.Done || (event.Type != EventResult && event.Type != EventError) {
 		return
 	}
 	const reason = "terminal reply discarded during event resync; old conversation retained"

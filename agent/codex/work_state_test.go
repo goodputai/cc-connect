@@ -58,7 +58,7 @@ func TestWorkStateCallbackTurnAndGoalReadback(t *testing.T) {
 	default:
 	}
 	start := time.Now()
-	s.handleNotification("turn/started", json.RawMessage("{\"turn\":{\"id\":\"native-1\"}}"))
+	s.handleNotification("turn/started", json.RawMessage(`{"threadId":"thread-1","turn":{"id":"native-1"}}`))
 	started := awaitWorkState(t, updates, func(g observedWorkState) bool { return g.running })
 	if started.activity.Before(start) {
 		t.Fatalf("start activity was not recorded: %v", started.activity)
@@ -75,7 +75,7 @@ func TestWorkStateCallbackTurnAndGoalReadback(t *testing.T) {
 	if active.activity.Before(completed.activity) {
 		t.Fatalf("new goal kept a stale idle deadline: %v < %v", active.activity, completed.activity)
 	}
-	s.handleNotification("thread/goal/updated", json.RawMessage("{\"goal\":{\"objective\":\"new goal\",\"status\":\"complete\"}}"))
+	s.handleNotification("thread/goal/updated", json.RawMessage(`{"threadId":"thread-1","goal":{"threadId":"thread-1","objective":"new goal","status":"complete"}}`))
 	awaitWorkState(t, updates, func(g observedWorkState) bool { return g.goal == "complete" })
 	if err := s.ClearGoal(); err != nil {
 		t.Fatal(err)

@@ -2732,3 +2732,28 @@ func TestCUJ_TF2_NativeGoalInterjectClearStopReleasesNextTopic(t *testing.T) {
 		last = pos
 	}
 }
+
+// A failed foreground turn and a failed autonomous turn must each be
+// reported exactly once. Neither should consume the next queued answer.
+func TestCUJ_G7_TurnFailurePreservesQueuedReply(t *testing.T) {
+	env := newCUJEnv(t)
+	defer env.engine.Stop()
+	env.agent.nextSessionEvents = []Event{
+		{Type: EventError, Done: true, Error: errors.New("foreground-failed")},
+		{Type: EventText, Content: "unfinished-background"},
+		{Type: EventError, Done: true, Error: errors.New("background-failed")},
+		{Type: EventText, Content: "queued-answer"},
+		{Type: EventResult, Done: true},
+	}
+	env.userSends("g7", "run the batch")
+	env.waitFor("queued answer without follow-up", 3*time.Second, func() bool { return env.sentContains("queued-answer") })
+	got := strings.Join(env.plat.getSent(), "\n")
+	if strings.Contains(got, "unfinished-background") || strings.Contains(got, "(empty response)") {
+		t.Fatal(got)
+	}
+	for _, marker := range []string{"foreground-failed", "background-failed", "queued-answer"} {
+		if strings.Count(got, marker) != 1 {
+			t.Fatal(got)
+		}
+	}
+}
