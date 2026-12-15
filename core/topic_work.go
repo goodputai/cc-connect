@@ -305,6 +305,14 @@ func (e *Engine) drainAgentSessionEvents(state *interactiveState, as AgentSessio
 	if as == nil {
 		return
 	}
+	// Adapters with an asynchronous overflow path must drain it along
+	// with the visible channel before a new turn takes ownership.
+	if buffered, ok := as.(interface{ DrainBufferedEvents() []Event }); ok {
+		for _, event := range buffered.DrainBufferedEvents() {
+			e.discardNativeResult(state, session, sessions, key, event)
+		}
+		return
+	}
 	drained := 0
 	for {
 		select {

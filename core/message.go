@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -443,6 +444,9 @@ type UserQuestionOption struct {
 	Label       string `json:"label"`
 	Description string `json:"description"`
 }
+
+// ErrTurnFailedWithoutDetails is localized by the engine for the user's language.
+var ErrTurnFailedWithoutDetails = errors.New("turn failed without details")
 
 // Event represents a single piece of agent output streamed back to the engine.
 type Event struct {

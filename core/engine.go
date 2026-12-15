@@ -4940,7 +4940,6 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 			e.topicDeliveryFinished(state)
 			e.finishNativeRotation(state, session, sessions, sessionKey, done, delivered)
 		}
-
 	}
 
 	for {
@@ -5111,6 +5110,9 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				}
 
 			case EventError:
+				if errors.Is(event.Error, ErrTurnFailedWithoutDetails) {
+					event.Error = errors.New(e.i18n.T(MsgTurnFailedNoDetails))
+				}
 				if event.Error != nil {
 					slog.Error("unsolicited agent error", "error", event.Error, "session", sessionKey)
 					e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), event.Error))
@@ -6759,6 +6761,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						slog.Debug("rich card: failed to update error card", "platform", p.Name(), "error", err)
 					}
 				}
+			}
+			if errors.Is(event.Error, ErrTurnFailedWithoutDetails) {
+				event.Error = errors.New(e.i18n.T(MsgTurnFailedNoDetails))
 			}
 			if event.Error != nil {
 				errMsg := event.Error.Error()

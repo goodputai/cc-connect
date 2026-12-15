@@ -740,3 +740,31 @@ func TestTopicWorkClearedAdmissionGenerationSurvivesBusyQueueAndRotation(t *test
 		})
 	}
 }
+
+type bufferedNativeSession struct {
+	*twProgressSession
+	buffered []Event
+}
+
+func (s *bufferedNativeSession) DrainBufferedEvents() []Event {
+	events := s.buffered
+	s.buffered = nil
+	return events
+}
+
+func TestNativeDiscardAcknowledgesBufferedTurnBoundaries(t *testing.T) {
+	e, _, _, s, old, key := twProgressEnv(t, false)
+	state := e.interactiveStates[key]
+	e.stopUnsolicitedReader(state)
+	as := &bufferedNativeSession{s, []Event{{Type: EventText, Content: "old"}, {Type: EventResult, Done: true}, {Type: EventError, Done: true, Error: ErrTurnFailedWithoutDetails}}}
+	state.mu.Lock()
+	state.agentSession = as
+	state.mu.Unlock()
+	for range 2 {
+		s.finishProgress("", false, false)
+	}
+	e.drainAgentEvents(state, old, e.sessions, key)
+	if state.topicWork.resultsAcked.Load() != 2 || e.nativeDeliveryOutstanding(key) || len(as.buffered) > 0 {
+		t.Fatal("resync did not release both outstanding terminal events")
+	}
+}

@@ -2733,9 +2733,42 @@ func TestCUJ_TF2_NativeGoalInterjectClearStopReleasesNextTopic(t *testing.T) {
 	}
 }
 
-// A failed foreground turn and a failed autonomous turn must each be
-// reported exactly once. Neither should consume the next queued answer.
+// A queued request survives its predecessor's failure. A third user
+// request verifies that foreground delivery is still usable afterwards.
 func TestCUJ_G7_TurnFailurePreservesQueuedReply(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	as := newQueuingSession("turn-failure")
+	e := NewEngine("test", &controllableAgent{nextSession: as}, []Platform{p}, t.TempDir()+"/sessions.json", LangEnglish)
+	defer e.Stop()
+	e.SetMaxQueuedMessages(8)
+	env := &cujEnv{t: t, engine: e, plat: p}
+	key := env.userSends("g7", "start first")
+	env.waitFor("first input running", 3*time.Second, func() bool { return queuedSendCount(as) == 1 })
+	env.userSends("g7", "queue second")
+	env.waitFor("busy queue acknowledgement", 3*time.Second, func() bool { return env.sentContains(e.i18n.T(MsgMessageQueued)) })
+	if queuedSendCount(as) != 1 {
+		t.Fatal("second input bypassed the busy queue")
+	}
+	as.events <- Event{Type: EventError, Done: true, Error: ErrTurnFailedWithoutDetails}
+	env.waitFor("second request", 3*time.Second, func() bool { return queuedSendCount(as) == 2 })
+	as.events <- Event{Type: EventResult, Done: true, Content: "queued-answer"}
+	env.waitFor("queued reply", 3*time.Second, func() bool { return env.sentContains("queued-answer") })
+	env.userSends("g7", "third request")
+	env.waitFor("third request", 3*time.Second, func() bool { return queuedSendCount(as) == 3 })
+	as.events <- Event{Type: EventResult, Done: true, Content: "third-answer"}
+	env.waitFor("third reply", 3*time.Second, func() bool { return env.sentContains("third-answer") && !env.activeSession(key).Busy() })
+	got := strings.Join(p.getSent(), "\n")
+	for _, marker := range []string{e.i18n.T(MsgTurnFailedNoDetails), "queued-answer", "third-answer"} {
+		if strings.Count(got, marker) != 1 {
+			t.Fatal(got)
+		}
+	}
+	if strings.Index(got, "queued-answer") > strings.Index(got, "third-answer") || strings.Contains(got, "(empty response)") {
+		t.Fatal(got)
+	}
+}
+
+func TestFailedNativeTurnsKeepReaderForSubsequentAnswer(t *testing.T) {
 	env := newCUJEnv(t)
 	defer env.engine.Stop()
 	env.agent.nextSessionEvents = []Event{
@@ -2745,8 +2778,12 @@ func TestCUJ_G7_TurnFailurePreservesQueuedReply(t *testing.T) {
 		{Type: EventText, Content: "queued-answer"},
 		{Type: EventResult, Done: true},
 	}
-	env.userSends("g7", "run the batch")
-	env.waitFor("queued answer without follow-up", 3*time.Second, func() bool { return env.sentContains("queued-answer") })
+	key := env.userSends("g7", "run the batch")
+	env.waitFor("queued answer without follow-up", 3*time.Second, func() bool { return env.sentContains("queued-answer") && !env.activeSession(key).Busy() })
+	env.engine.interactiveMu.Lock()
+	state := env.engine.interactiveStates[key]
+	env.engine.interactiveMu.Unlock()
+	env.engine.stopUnsolicitedReader(state)
 	got := strings.Join(env.plat.getSent(), "\n")
 	if strings.Contains(got, "unfinished-background") || strings.Contains(got, "(empty response)") {
 		t.Fatal(got)
