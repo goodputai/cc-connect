@@ -724,6 +724,8 @@ type modelSwitchState struct {
 
 // pendingPermission represents a permission request waiting for user response.
 type pendingPermission struct {
+	backend         AgentSession
+	responding      bool
 	RequestID       string
 	ToolName        string
 	ToolInput       map[string]any
@@ -3531,98 +3533,70 @@ func (e *Engine) handlePendingPermission(p Platform, msg *Message, content strin
 		return false
 	}
 found:
+	// A disconnect can retire the prompt while a platform callback is
+	// arriving. Claim it once and keep the same backend across the RPC.
+	state.mu.Lock()
+	as := state.agentSession
+	if state.pending != pending || state.stopped || pending.responding || as == nil || (pending.backend != nil && pending.backend != as) || transportStopped(as) {
+		state.mu.Unlock()
+		return true
+	}
 
-	// AskUserQuestion: interpret user response as an answer, not a permission decision
+	var result PermissionResult
+	var reply string
 	if len(pending.Questions) > 0 {
-		// Reject empty or whitespace-only content: some platforms echo delivery
-		// receipts or read-notifications as zero-length messages, and they must
-		// not be accepted as answers — otherwise the tool gets empty answers
-		// within ~500ms before the user has a chance to respond (#1086).
 		if strings.TrimSpace(content) == "" {
+			state.mu.Unlock()
 			return false
 		}
-
-		curIdx := pending.CurrentQuestion
-		q := pending.Questions[curIdx]
+		idx := pending.CurrentQuestion
+		q := pending.Questions[idx]
 		answer := e.resolveAskQuestionAnswer(q, content)
-
 		if pending.Answers == nil {
 			pending.Answers = make(map[int]string)
 		}
-		pending.Answers[curIdx] = answer
-
-		// More questions remaining — advance to next and send new card
-		if curIdx+1 < len(pending.Questions) {
-			pending.CurrentQuestion = curIdx + 1
-			e.reply(p, msg.ReplyCtx, fmt.Sprintf("✅ %s: **%s**", q.Question, answer))
-			e.sendAskQuestionPrompt(p, msg.ReplyCtx, pending.Questions, curIdx+1)
+		pending.Answers[idx] = answer
+		reply = fmt.Sprintf("✅ %s: **%s**", q.Question, answer)
+		if idx+1 < len(pending.Questions) {
+			pending.CurrentQuestion++
+			state.mu.Unlock()
+			e.reply(p, msg.ReplyCtx, reply)
+			e.sendAskQuestionPrompt(p, msg.ReplyCtx, pending.Questions, idx+1)
 			return true
 		}
-
-		// All questions answered — build response and resolve
-		updatedInput := buildAskQuestionResponse(pending.ToolInput, pending.Questions, pending.Answers)
-
-		if err := state.agentSession.RespondPermission(pending.RequestID, PermissionResult{
-			Behavior:     "allow",
-			UpdatedInput: updatedInput,
-		}); err != nil {
-			slog.Error("failed to send AskUserQuestion response", "error", err)
-			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
-		} else {
-			e.reply(p, msg.ReplyCtx, fmt.Sprintf("✅ %s: **%s**", q.Question, answer))
-		}
-
-		state.mu.Lock()
-		state.pending = nil
-		state.mu.Unlock()
-		pending.resolve()
-		return true
-	}
-
-	lower := strings.ToLower(strings.TrimSpace(content))
-
-	if isApproveAllResponse(lower) {
-		state.mu.Lock()
-		state.approveAll = true
-		state.mu.Unlock()
-
-		if err := state.agentSession.RespondPermission(pending.RequestID, PermissionResult{
-			Behavior:     "allow",
-			UpdatedInput: pending.ToolInput,
-		}); err != nil {
-			slog.Error("failed to send permission response", "error", err)
-			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
-		} else {
-			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionApproveAll))
-		}
-	} else if isAllowResponse(lower) {
-		if err := state.agentSession.RespondPermission(pending.RequestID, PermissionResult{
-			Behavior:     "allow",
-			UpdatedInput: pending.ToolInput,
-		}); err != nil {
-			slog.Error("failed to send permission response", "error", err)
-			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
-		} else {
-			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionAllowed))
-		}
-	} else if isDenyResponse(lower) {
-		if err := state.agentSession.RespondPermission(pending.RequestID, PermissionResult{
-			Behavior: "deny",
-			Message:  "User denied this tool use.",
-		}); err != nil {
-			slog.Error("failed to send deny response", "error", err)
-		}
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionDenied))
+		result = PermissionResult{Behavior: "allow", UpdatedInput: buildAskQuestionResponse(pending.ToolInput, pending.Questions, pending.Answers)}
 	} else {
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionHint))
-		return true
+		lower := strings.ToLower(strings.TrimSpace(content))
+		switch {
+		case isApproveAllResponse(lower):
+			state.approveAll = true
+			result = PermissionResult{Behavior: "allow", UpdatedInput: pending.ToolInput}
+			reply = e.i18n.T(MsgPermissionApproveAll)
+		case isAllowResponse(lower):
+			result = PermissionResult{Behavior: "allow", UpdatedInput: pending.ToolInput}
+			reply = e.i18n.T(MsgPermissionAllowed)
+		case isDenyResponse(lower):
+			result = PermissionResult{Behavior: "deny", Message: "User denied this tool use."}
+			reply = e.i18n.T(MsgPermissionDenied)
+		default:
+			state.mu.Unlock()
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionHint))
+			return true
+		}
 	}
-
-	state.mu.Lock()
-	state.pending = nil
+	pending.responding = true
 	state.mu.Unlock()
-	pending.resolve()
-
+	defer state.finishPermission(pending)
+	err := as.RespondPermission(pending.RequestID, result)
+	if err != nil {
+		slog.Error("failed to send permission response", "error", err)
+		if result.Behavior != "deny" {
+			reply = fmt.Sprintf(e.i18n.T(MsgError), err)
+		}
+	}
+	if !transportStopped(as) {
+		e.reply(p, msg.ReplyCtx, reply)
+	}
 	return true
 }
 
@@ -4067,19 +4041,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		} else {
 			err = sendForegroundMessage(state, as, promptContent, msg.MessageID, msg.Images, msg.Files)
 		}
-		if first := session.FirstInput(); first != nil && first.State == "in_flight" {
-			receipt := "accepted"
-			if err != nil {
-				receipt = "uncertain"
-			}
-			if saveErr := sessions.SetFirstInputState(session, receipt); saveErr != nil {
-				slog.Error("rotation outbox receipt failed", "session", session.ID, "error", saveErr)
-				if err == nil {
-					err = saveErr
-				}
-			}
-		}
-		sendDone <- err
+		sendDone <- recordInputReceipt(sessions, session, err)
 	}()
 
 	marker := restartMarker
@@ -4103,7 +4065,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	// cleanupInteractiveStateForIdleToken's stale-token guard make it safe to
 	// leave a scheduled timer running across drain.
 	state.mu.Lock()
-	alive := state.agentSession != nil && state.agentSession.Alive() && !state.stopped && !state.eventsNeedResync
+	alive := !state.stopped && !state.eventsNeedResync && canReadTurnEvents(state.agentSession)
 	state.mu.Unlock()
 	if alive {
 		e.startUnsolicitedReader(state, session, sessions, interactiveKey, workspaceDir)
@@ -4895,8 +4857,12 @@ func (e *Engine) startUnsolicitedReader(state *interactiveState, session *Sessio
 func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.CancelFunc, done chan struct{}, state *interactiveState, agentSession AgentSession, session *Session, sessions *SessionManager, sessionKey string, workspaceDir string) {
 	defer close(done)
 	defer cancel()
+	e.consumeBackgroundEvents(ctx, state, agentSession, session, sessions, sessionKey, workspaceDir, transportFailure(agentSession) != nil)
+}
 
+func (e *Engine) consumeBackgroundEvents(ctx context.Context, state *interactiveState, agentSession AgentSession, session *Session, sessions *SessionManager, sessionKey, workspaceDir string, draining bool) {
 	events := agentSession.Events()
+	stop := state.stopSignal()
 
 	var turnActive bool // true after first event, cleared on EventResult
 	defer func() {
@@ -4925,8 +4891,17 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 
 		// Mark clean exit so next foreground turn preserves events.
 		state.mu.Lock()
-		state.eventsNeedResync = false
+		state.eventsNeedResync = draining
+		if draining && !delivered {
+			state.rotationOutcome.Delivered = false
+		}
 		state.mu.Unlock()
+		if draining {
+			if done {
+				e.topicDeliveryFinished(state)
+			}
+			return
+		}
 
 		// Reset the per-session idle close timer so a series of
 		// background task completions does not get cut short by the
@@ -4944,6 +4919,8 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 
 	for {
 		select {
+		case <-stop:
+			return
 		case <-ctx.Done():
 			// Context cancelled (new foreground turn or cleanup). Don't set
 			// eventsNeedResync — the caller (stopUnsolicitedReader) knows the
@@ -5069,6 +5046,9 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 					"response_len", len(fullResponse))
 
 			case EventPermissionRequest:
+				if transportStopped(agentSession) {
+					continue
+				}
 				// If approveAll (/yolo) is set, grant the request. Otherwise
 				// deny — there is no active user turn to consult — and notify
 				// the user on the platform so a silently blocked background
@@ -5343,6 +5323,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	turnBackend := state.agentSession
 	events := turnBackend.Events()
 	stopCh := state.stopSignal()
+	// Cover early returns from platform delivery as well as ordinary Done.
+	terminal := false
+	handoff := func() bool {
+		if !terminal || !e.drainFailedTransport(state, turnBackend, session, sessions, sessionKey, workspaceDir) {
+			return false
+		}
+		terminal = false
+		return true
+	}
+	defer handoff()
 	for {
 		var event Event
 		var ok bool
@@ -5375,10 +5365,27 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			return
 		case event, ok = <-events:
 			if !ok {
-				goto channelClosed
+				if failure := transportFailure(turnBackend); failure != nil {
+					event = Event{Type: EventError, Error: failure}
+				} else if transportStopped(turnBackend) {
+					sp.discard()
+					return
+				} else {
+					goto channelClosed
+				}
 			}
 		case err := <-pendingSend:
 			pendingSend = nil
+			err = normalizeTurnSend(err)
+			var receiptErr inputReceiptError
+			if errors.As(err, &receiptErr) {
+				recordTurnSendErr(receiptErr)
+				continue
+			}
+			if err != nil && transportStopped(turnBackend) && transportFailure(turnBackend) == nil {
+				sp.discard()
+				return
+			}
 			if errors.Is(err, errGoalCanceled) {
 				return
 			}
@@ -6002,6 +6009,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventPermissionRequest:
+			if transportStopped(turnBackend) {
+				continue
+			}
 			// extension_select is a Pi extension UI request routed via the
 			// AskUserQuestion rich-card path. The pi session adapter populates
 			// event.Questions so it renders as a button card (same UX as Claude
@@ -6021,7 +6031,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			if autoApprove && !isAskQuestion {
 				slog.Debug("auto-approving (approve-all)", "request_id", event.RequestID, "tool", event.ToolName)
-				_ = state.agentSession.RespondPermission(event.RequestID, PermissionResult{
+				_ = turnBackend.RespondPermission(event.RequestID, PermissionResult{
 					Behavior:     "allow",
 					UpdatedInput: event.ToolInputRaw,
 				})
@@ -6057,6 +6067,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			)
 
 			pending := &pendingPermission{
+				backend:      turnBackend,
 				RequestID:    event.RequestID,
 				ToolName:     event.ToolName,
 				ToolInput:    event.ToolInputRaw,
@@ -6065,6 +6076,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				Resolved:     make(chan struct{}),
 			}
 			state.mu.Lock()
+			if state.stopped || state.agentSession != turnBackend || transportStopped(turnBackend) {
+				state.mu.Unlock()
+				continue
+			}
 			state.pending = pending
 			state.mu.Unlock()
 
@@ -6087,7 +6102,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				idleTimer.Stop()
 			}
 
-			<-pending.Resolved
+			state.waitPermission(e.ctx, pending, stopCh)
 			slog.Info("permission resolved", "request_id", event.RequestID)
 
 			// The stream preview was frozen+detached when this permission
@@ -6121,6 +6136,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				)
 				continue
 			}
+			terminal = true
 			defer e.topicDeliveryFinished(state)
 			state.mu.Lock()
 			state.midTurnReady = false
@@ -6470,13 +6486,22 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			deliveryErr := error(nil)
 			if pendingSend != nil {
+				// For a bounded native RPC the actual Send receipt is
+				// authoritative, including when a Goal takes more than 5s.
+				var ackTimeout <-chan time.Time
+				if _, bounded := turnBackend.(turnTransport); !bounded {
+					ackTimeout = time.After(5 * time.Second)
+				}
 				select {
 				case deliveryErr = <-pendingSend:
 					pendingSend = nil
-				case <-time.After(5 * time.Second):
+					deliveryErr = normalizeTurnSend(deliveryErr)
+				case <-stopCh:
+					return
+				case <-ackTimeout:
 					deliveryErr = fmt.Errorf("agent Send acknowledgement timed out")
 				case <-e.ctx.Done():
-					deliveryErr = e.ctx.Err()
+					return
 				}
 			}
 			if deliveryErr != nil {
@@ -6509,6 +6534,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.mu.Lock()
 			state.rotationOutcome = rotationTurnOutcome{Complete: true, Delivered: safeRotation}
 			state.mu.Unlock()
+			if handoff() {
+				return
+			}
 			if _, pending := sessions.PendingRotation(sessions.KeyForSession(session.ID), session.ID); pending {
 				return
 			}
@@ -6559,6 +6587,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				)
 			}
 			if len(state.pendingMessages) > 0 {
+				if transportFailure(turnBackend) != nil {
+					state.mu.Unlock()
+					return
+				}
+				terminal = false
 				queued := state.pendingMessages[0]
 				state.pendingMessages = state.pendingMessages[1:]
 				remainingQueue := len(state.pendingMessages)
@@ -6749,6 +6782,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.mu.Lock()
 			state.eventsNeedResync = !event.Done
 			if event.Done {
+				terminal = true
 				state.midTurnReady = false
 				state.rotationOutcome = rotationTurnOutcome{Complete: true, Delivered: false}
 				defer e.topicDeliveryFinished(state)
@@ -6790,7 +6824,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						break
 					}
 				}
-				if !event.Done || streamCard == nil || streamCard.Failed() || streamCard.Finalize(e.ctx, userMsg) != nil {
+				finalized := false
+				if event.Done && streamCard != nil && !streamCard.Failed() {
+					if err := streamCard.Finalize(e.ctx, userMsg); err != nil {
+						slog.Warn("failed to finalize turn error card; sending fallback", "platform", p.Name(), "error_type", fmt.Sprintf("%T", err))
+					} else {
+						finalized = true
+					}
+				}
+				if !finalized {
 					e.send(p, replyCtx, userMsg)
 				}
 				e.notifyTurnFailed(p, replyCtx, userMsg)
@@ -6801,6 +6843,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if event.Done && pendingSend != nil {
 				select {
 				case <-pendingSend:
+				case <-stopCh:
+					return
 				case <-e.ctx.Done():
 					return
 				}
@@ -6808,7 +6852,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Only drop queued messages if the agent session is dead.
 			// Some agents (e.g. Codex) emit EventError for per-turn failures
 			// while keeping the session alive for subsequent turns.
-			if state.agentSession == nil || !state.agentSession.Alive() {
+			if handoff() {
+				return
+			}
+			if !turnBackend.Alive() {
 				e.notifyDroppedQueuedMessages(state, event.Error)
 			}
 			return
@@ -7132,7 +7179,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 // must hold the session lock so no foreground turn reads Events() concurrently.
 func (e *Engine) restartUnsolicitedReaderIfClean(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string) {
 	state.mu.Lock()
-	alive := state.agentSession != nil && state.agentSession.Alive() && !state.stopped && !state.eventsNeedResync
+	alive := !state.stopped && !state.eventsNeedResync && canReadTurnEvents(state.agentSession)
 	running := state.unsolicitedCancel != nil
 	workspaceDir := state.workspaceDir
 	state.mu.Unlock()

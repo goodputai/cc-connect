@@ -255,7 +255,11 @@ func (s *appServerSession) dispatchDeferredHead() (bool, func()) {
 	}
 	s.queueMu.Lock()
 	s.queueInFlight -= len(batch)
-	canceled := head.epoch != s.queueEpoch || s.closing || (!s.alive.Load() && err == nil)
+	canceled := s.closing || (s.transportErr == nil && (head.epoch != s.queueEpoch || !s.alive.Load()))
+	if s.transportErr != nil && err != nil && !errors.Is(err, s.transportErr) {
+		// The worker may have taken the batch just before registration closed.
+		err = s.transportErr
+	}
 	// A native turn can win the gap between the snapshot and registration.
 	// Only a local pre-write refusal is safe to requeue, never a remote error.
 	retry := !canceled && s.alive.Load() && err != nil && (!fallback || errors.Is(err, errTurnBusy))

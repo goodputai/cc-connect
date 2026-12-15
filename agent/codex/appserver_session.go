@@ -21,9 +21,11 @@ import (
 )
 
 type rpcResponseEnvelope struct {
-	ID     any             `json:"id"`
-	Result json.RawMessage `json:"result"`
-	Error  *rpcError       `json:"error"`
+	failure   error // local transport rejection, never decoded from the wire
+	completed bool
+	ID        any             `json:"id"`
+	Result    json.RawMessage `json:"result"`
+	Error     *rpcError       `json:"error"`
 }
 
 type rpcNotificationEnvelope struct {
@@ -108,9 +110,11 @@ type threadGoalNotification struct {
 }
 
 type pendingRPC struct {
-	ch       chan rpcResponseEnvelope
-	start    bool
-	deadline time.Time
+	ch        chan rpcResponseEnvelope
+	start     bool
+	native    bool // this RPC may initiate a new foreground turn
+	completed bool
+	deadline  time.Time
 }
 
 var errTurnBusy = errors.New("codex app-server: another turn is active")
@@ -189,6 +193,8 @@ type appServerSession struct {
 
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
+	stdout  *os.File // owned by the reader, not cmd.Wait
+	exitErr error    // procMu
 	procMu  sync.Mutex
 	writeMu sync.Mutex
 
@@ -196,11 +202,14 @@ type appServerSession struct {
 
 	pendingMu      sync.Mutex
 	pending        map[int64]pendingRPC
+	transportEnded bool  // pendingMu
+	transportErr   error // queueMu, nil on explicit shutdown
 	eventMu        sync.Mutex
 	overflow       []core.Event
 	deliveryStop   chan struct{}
 	deliveryDone   chan struct{}
 	deliveryClosed bool
+	deliverySealed bool
 
 	approvalsMu      sync.Mutex
 	pendingApprovals map[string]chan core.PermissionResult
@@ -330,22 +339,28 @@ func (s *appServerSession) connect() error {
 	if err != nil {
 		return fmt.Errorf("codex app-server stdin pipe: %w", err)
 	}
-	stdout, err := cmd.StdoutPipe()
+	// cmd.Wait closes StdoutPipe even if the last completed frame is still
+	// buffered. Keep our own reader until EOF, including on non-zero exit.
+	stdout, writer, err := os.Pipe()
 	if err != nil {
+		_ = stdin.Close()
 		return fmt.Errorf("codex app-server stdout pipe: %w", err)
 	}
+	defer writer.Close()
+	cmd.Stdout = writer
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
 		return fmt.Errorf("codex app-server stderr pipe: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
+		_ = stdout.Close()
 		return fmt.Errorf("codex app-server start: %w", err)
 	}
 
-	s.procMu.Lock()
-	s.cmd = cmd
-	s.stdin = stdin
-	s.procMu.Unlock()
+	s.cmd, s.stdin, s.stdout = cmd, stdin, stdout
+	context.AfterFunc(s.ctx, func() { s.stopTransport(context.Canceled) })
 
 	slog.Info("codex app-server session started", "transport", "stdio", "pid", cmd.Process.Pid, "work_dir", s.workDir)
 
@@ -1073,23 +1088,7 @@ func (s *appServerSession) notifyWorkStateChanged() {
 }
 
 func (s *appServerSession) Close() error {
-	s.queueMu.Lock()
-	s.closing = true
-	s.alive.Store(false)
-	s.cancel()
-	s.queueMu.Unlock()
-	s.clearDeferredMessages("session close/restart")
-
-	s.procMu.Lock()
-	if s.stdin != nil {
-		_ = s.stdin.Close()
-		s.stdin = nil
-	}
-	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
-	}
-	s.procMu.Unlock()
-
+	s.stopTransport(context.Canceled)
 	done := make(chan struct{})
 	go func() {
 		s.wg.Wait()
@@ -1103,6 +1102,10 @@ func (s *appServerSession) Close() error {
 
 	s.closeOnce.Do(func() {
 		s.eventMu.Lock()
+		if s.deliveryClosed {
+			s.eventMu.Unlock()
+			return
+		}
 		s.deliveryClosed = true
 		done := s.deliveryDone
 		if done != nil {
@@ -1112,7 +1115,9 @@ func (s *appServerSession) Close() error {
 		if done != nil {
 			<-done
 		}
-		close(s.events)
+		if s.events != nil {
+			close(s.events)
+		}
 	})
 	s.notifyWorkStateChanged()
 	return nil
@@ -1120,6 +1125,10 @@ func (s *appServerSession) Close() error {
 
 func (s *appServerSession) readLoop(r io.Reader) {
 	defer func() {
+		if s.stdout != nil {
+			_ = s.stdout.Close()
+		}
+		s.sealTransportEvents()
 		s.wg.Done()
 		s.notifyWorkStateChanged()
 	}()
@@ -1172,24 +1181,17 @@ func (s *appServerSession) readLoop(r io.Reader) {
 	}
 
 	err := scanner.Err()
-	if err != nil {
-		if s.ctx.Err() == nil && !errors.Is(err, io.EOF) {
-			slog.Warn("codex app-server read failed", "error", err)
-			if errors.Is(err, bufio.ErrTooLong) {
-				s.emitError(fmt.Errorf("codex app-server line exceeds max size (%d bytes): %w", maxLineSize, err))
-			} else {
-				s.emitError(fmt.Errorf("codex app-server connection closed: %w", err))
-			}
+	if err == nil {
+		s.procMu.Lock()
+		err = s.exitErr
+		s.procMu.Unlock()
+		if err == nil {
+			err = io.EOF
 		}
-		s.alive.Store(false)
-		s.rejectPending(err)
-		s.rejectPendingApprovals(err)
-		return
+	} else if errors.Is(err, bufio.ErrTooLong) {
+		err = fmt.Errorf("codex app-server line exceeds max size (%d bytes): %w", maxLineSize, err)
 	}
-
-	s.alive.Store(false)
-	s.rejectPending(io.EOF)
-	s.rejectPendingApprovals(io.EOF)
+	s.stopTransport(fmt.Errorf("codex app-server connection closed: %w", err))
 }
 
 func (s *appServerSession) stderrLoop(r io.Reader) {
@@ -1223,15 +1225,26 @@ func (s *appServerSession) waitLoop() {
 	}
 
 	err := cmd.Wait()
-	if s.ctx.Err() == nil && err != nil {
-		slog.Warn("codex app-server exited unexpectedly", "error", err)
-		s.emitError(fmt.Errorf("codex app-server exited: %w", err))
-	}
-	s.alive.Store(false)
-	if err == nil {
+	if err != nil {
+		err = fmt.Errorf("codex app-server exited: %w", err)
+		if s.ctx.Err() == nil {
+			slog.Warn("codex app-server exited unexpectedly", "error", err)
+		}
+	} else {
 		err = io.EOF
 	}
-	s.rejectPending(err)
+	s.procMu.Lock()
+	s.exitErr = err
+	s.procMu.Unlock()
+	if s.stdout == nil {
+		s.stopTransport(err)
+		return
+	}
+	// The reader settles the transport after processing the final frames.
+	// A descendant inheriting stdout cannot hold the stream open indefinitely.
+	timer := time.AfterFunc(time.Second, func() { s.stopTransport(err) })
+	<-s.ctx.Done()
+	timer.Stop()
 }
 
 func (s *appServerSession) handleResponse(resp rpcResponseEnvelope) {
@@ -1259,6 +1272,7 @@ func (s *appServerSession) handleResponse(resp rpcResponseEnvelope) {
 		}
 	}
 	delete(s.pending, id)
+	resp.completed = req.completed
 	req.ch <- resp // one producer, one buffered slot, before releasing ownership
 	s.pendingMu.Unlock()
 	if started {
@@ -1762,9 +1776,11 @@ func rpcIDToInt64(v any) (int64, bool) {
 }
 
 func (s *appServerSession) finishTurn(failure error) {
+	s.pendingMu.Lock()
 	s.stateMu.Lock()
-	if s.currentTurn == "" {
+	if s.transportEnded || s.currentTurn == "" {
 		s.stateMu.Unlock()
+		s.pendingMu.Unlock()
 		return
 	}
 	if s.finishedTurns == nil {
@@ -1779,6 +1795,13 @@ func (s *appServerSession) finishTurn(failure error) {
 	s.lastTurnCompletedAt = time.Now()
 	s.lastNativeTurnActivity = s.lastTurnCompletedAt
 	s.stateMu.Unlock()
+	for id, req := range s.pending {
+		if req.native {
+			req.completed = true
+			s.pending[id] = req
+		}
+	}
+	s.pendingMu.Unlock()
 	if failure != nil {
 		s.emit(core.Event{Type: core.EventError, Error: failure, Done: true})
 	} else {
@@ -2029,7 +2052,7 @@ func (s *appServerSession) flushPendingAsText() {
 func (s *appServerSession) emit(event core.Event) {
 	s.eventMu.Lock()
 	defer s.eventMu.Unlock()
-	if s.deliveryClosed {
+	if s.deliveryClosed || s.deliverySealed || s.events == nil {
 		return
 	}
 	if s.deliveryDone == nil {
@@ -2061,6 +2084,7 @@ func (s *appServerSession) drainOverflow(stop <-chan struct{}, done chan<- struc
 		if len(s.overflow) == 0 || s.deliveryClosed {
 			s.overflow = nil
 			s.deliveryDone = nil
+			s.closeSealedEventsLocked()
 			s.eventMu.Unlock()
 			return
 		}
@@ -2116,18 +2140,6 @@ func (s *appServerSession) emitError(err error) {
 	s.emit(core.Event{Type: core.EventError, Error: err})
 }
 
-func (s *appServerSession) rejectPending(err error) {
-	s.pendingMu.Lock()
-	defer s.pendingMu.Unlock()
-	for id, req := range s.pending {
-		delete(s.pending, id)
-		select {
-		case req.ch <- rpcResponseEnvelope{ID: id, Error: &rpcError{Message: err.Error()}}:
-		default:
-		}
-	}
-}
-
 func (s *appServerSession) request(method string, params any, out any) error {
 	return s.requestWithTimeout(method, params, out, appServerRequestTimeout)
 }
@@ -2153,6 +2165,13 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 
 	s.pendingMu.Lock()
 	start := method == "turn/start"
+	if s.transportEnded || (s.ctx != nil && s.ctx.Err() != nil) {
+		s.pendingMu.Unlock()
+		if err := s.TransportError(); err != nil {
+			return err
+		}
+		return context.Canceled
+	}
 	if start && (s.GoalTurnRunning() || s.startPendingLocked()) {
 		s.pendingMu.Unlock()
 		return errTurnBusy
@@ -2161,7 +2180,8 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 		s.pending = make(map[int64]pendingRPC)
 	}
 	deadline := time.Now().Add(timeout)
-	s.pending[id] = pendingRPC{ch: ch, start: start, deadline: deadline}
+	native := start || (method == "thread/goal/set" && !s.GoalTurnRunning() && !s.startPendingLocked())
+	s.pending[id] = pendingRPC{ch: ch, start: start, native: native, deadline: deadline}
 	s.pendingMu.Unlock()
 
 	payload := map[string]any{
@@ -2172,7 +2192,8 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 	}
 
 	var resp rpcResponseEnvelope
-	writeTimeout, err := s.writeJSONWithTimeout(method, payload, time.Until(deadline))
+	writeErr := s.writeJSONWithTimeout(method, payload, time.Until(deadline))
+	err := writeErr
 	if err == nil {
 		timer := time.NewTimer(time.Until(deadline))
 		defer timer.Stop()
@@ -2185,49 +2206,18 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 		}
 	}
 	if err != nil {
-		// Same lock order as armDeferredWatchdog. Claim only items still
-		// waiting; the delivery worker exclusively owns its in-flight batch.
-		var waiting []*deferredMessage
-		s.queueMu.Lock()
-		s.pendingMu.Lock()
-		_, unresolved := s.pending[id]
-		delete(s.pending, id)
-		abort := unresolved && (start || writeTimeout)
-		if abort {
-			s.alive.Store(false)
-			if !s.closing {
-				waiting, s.messageQueue = s.messageQueue, nil
-				s.stopDeferredWatchdogLocked()
-			}
-			if s.cancel != nil {
-				s.cancel()
-			}
-		}
-		s.pendingMu.Unlock()
-		s.queueMu.Unlock()
-		if unresolved {
-			if abort {
-				s.abortTransport()
-			}
-			if len(waiting) > 0 {
-				// The caller may itself hold queueDeliveryMu. Platform
-				// callbacks can re-enter the queue and must run independently.
-				go func(failure error) {
-					s.notifyWorkStateChanged()
-					for _, m := range waiting {
-						if m.Notify != nil {
-							m.Notify("", failure)
-						}
-					}
-				}(err)
-			}
-			return err
-		}
-		// A response (or rejectPending) won while the waiter was waking.
+		// A response already buffered for this ID wins even if Write blocked.
+		s.endTransport(err, id, start || writeErr != nil || (s.ctx != nil && s.ctx.Err() != nil))
 		resp = <-ch
 	}
 	if resp.Error != nil {
-		return errors.New(strings.TrimSpace(resp.Error.Message))
+		resp.failure = errors.New(strings.TrimSpace(resp.Error.Message))
+	}
+	if resp.failure != nil {
+		if resp.completed {
+			return completedTurnError{resp.failure}
+		}
+		return resp.failure
 	}
 	if out != nil {
 		if err := json.Unmarshal(resp.Result, out); err != nil {
@@ -2237,7 +2227,7 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 	return nil
 }
 
-func (s *appServerSession) writeJSONWithTimeout(method string, v any, timeout time.Duration) (bool, error) {
+func (s *appServerSession) writeJSONWithTimeout(method string, v any, timeout time.Duration) error {
 	done := make(chan error, 1)
 	go func() {
 		done <- s.writeJSON(v)
@@ -2249,13 +2239,13 @@ func (s *appServerSession) writeJSONWithTimeout(method string, v any, timeout ti
 	ctxDone := s.contextDone()
 	select {
 	case err := <-done:
-		return false, err
+		return err
 	case <-ctxDone:
-		return false, s.contextErr()
+		return s.contextErr()
 	case <-timer.C:
 		// The response may already be buffered even if Write has
 		// not returned. The caller arbitrates before aborting transport.
-		return true, fmt.Errorf("%s write timed out", method)
+		return fmt.Errorf("%s write timed out", method)
 	}
 }
 
@@ -2286,6 +2276,9 @@ func (s *appServerSession) abortTransport() {
 	if s.stdin != nil {
 		_ = s.stdin.Close()
 		s.stdin = nil
+	}
+	if s.stdout != nil {
+		_ = s.stdout.Close()
 	}
 	if s.cmd != nil && s.cmd.Process != nil {
 		_ = s.cmd.Process.Kill()

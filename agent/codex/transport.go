@@ -1,0 +1,112 @@
+package codex
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+
+	"github.com/chenhg5/cc-connect/core"
+)
+
+// A turn can complete on the wire before its start response. Keep the RPC
+// error for its caller without letting it supersede the native terminal event.
+type completedTurnError struct{ error }
+
+func (completedTurnError) TurnCompleted() bool { return true }
+func (e completedTurnError) Unwrap() error     { return e.error }
+
+// TransportDone wakes a permission prompt independently of Events backpressure.
+func (s *appServerSession) TransportDone() <-chan struct{} { return s.contextDone() }
+
+func (s *appServerSession) TransportError() error {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	return s.transportErr
+}
+
+func (s *appServerSession) stopTransport(err error) { s.endTransport(err, 0, true) }
+
+// The pending table arbitrates responses, request deadlines and disconnects.
+// A nonzero id must still be pending to claim a timeout or failed Write.
+// The worker, not this function, owns messages already removed for delivery.
+func (s *appServerSession) endTransport(err error, id int64, fatal bool) {
+	s.queueMu.Lock()
+	s.pendingMu.Lock()
+	_, pending := s.pending[id]
+	if s.transportEnded || (id != 0 && !pending) {
+		s.pendingMu.Unlock()
+		s.queueMu.Unlock()
+		return
+	}
+	var waiting []*deferredMessage
+	canceled := errors.Is(err, context.Canceled) || s.ctx != nil && s.ctx.Err() != nil
+	if fatal {
+		s.transportEnded = true
+		s.closing = canceled
+		if !canceled {
+			s.transportErr = err
+		}
+		s.alive.Store(false)
+		waiting, s.messageQueue = s.messageQueue, nil
+		s.stopDeferredWatchdogLocked()
+	}
+	for key, req := range s.pending {
+		if fatal || key == id {
+			delete(s.pending, key)
+			req.ch <- rpcResponseEnvelope{ID: key, failure: err, completed: req.completed}
+		}
+	}
+	s.pendingMu.Unlock()
+	s.queueMu.Unlock()
+	if !fatal {
+		return
+	}
+
+	// No engine callback, process I/O, or wait under queueMu/pendingMu.
+	s.abortTransport()
+	s.rejectPendingApprovals(err)
+	if s.stdout == nil {
+		s.sealTransportEvents()
+	}
+	if len(waiting) > 0 {
+		if canceled {
+			slog.Info("codex deferred messages discarded", "count", len(waiting), "reason", "session close/restart")
+		}
+		// Caller can own queueDeliveryMu. Notify can itself clear or close.
+		go func() {
+			s.notifyWorkStateChanged()
+			for _, m := range waiting {
+				if m.Notify == nil {
+					continue
+				}
+				if canceled {
+					m.Notify(core.DeferredCanceled, nil)
+				} else {
+					m.Notify("", err)
+				}
+			}
+		}()
+	}
+}
+
+// readLoop is the only producer of native terminal events. Stop accepts no
+// more frames, but allow any already committed frame to finish emitting.
+// Only an explicit Close may interrupt a blocked overflow sender.
+func (s *appServerSession) sealTransportEvents() {
+	if err := s.TransportError(); err != nil && s.GoalTurnRunning() {
+		s.emitError(err)
+	}
+	s.eventMu.Lock()
+	s.deliverySealed = true
+	s.closeSealedEventsLocked()
+	s.eventMu.Unlock()
+}
+
+func (s *appServerSession) closeSealedEventsLocked() {
+	if s.deliverySealed && !s.deliveryClosed && s.deliveryDone == nil {
+		s.deliveryClosed = true
+		if s.events != nil {
+			close(s.events)
+		}
+	}
+}
