@@ -1708,7 +1708,7 @@ func (e *Engine) executeCronJobAt(job *CronJob, triggeredAt time.Time) error {
 		iKey = workspaceDir + ":" + sessionKey
 	}
 	session := sessions.GetOrCreateActive(sessionKey)
-	if !session.TryLock() {
+	if !e.tryLockSessionForQueueing(session, sessions, sessionKey, iKey, effectivePlatform, msg.ReplyCtx) {
 		return e.queueScheduledForBusySession(effectivePlatform, msg, session, sessions, iKey, agent, workspaceDir)
 	}
 
@@ -1902,7 +1902,7 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 		iKey = workspaceDir + ":" + sessionKey
 	}
 	session := sessions.GetOrCreateActive(sessionKey)
-	if !session.TryLock() {
+	if !e.tryLockSessionForQueueing(session, sessions, sessionKey, iKey, effectivePlatform, msg.ReplyCtx) {
 		return e.queueScheduledForBusySession(effectivePlatform, msg, session, sessions, iKey, agent, workspaceDir)
 	}
 
@@ -1923,11 +1923,14 @@ var ErrQueuedForBusySession = errors.New("session busy; prompt queued for the ru
 // prompts. It returns ErrQueuedForBusySession on success and the old
 // "is busy" error only when the queue itself refuses (dead agent, queue full).
 func (e *Engine) queueScheduledForBusySession(p Platform, msg *Message, session *Session, sessions *SessionManager, iKey string, agent Agent, workspaceDir string) error {
-	switch e.queueMessageForBusySessionResult(p, msg, iKey) {
+	switch e.queueMessageForBusySessionResult(p, msg, iKey, session, sessions) {
 	case busyQueueQueued:
 	case busyQueueDropped:
 		return fmt.Errorf("session %q is busy and its queue refused the prompt", msg.SessionKey)
 	case busyQueueRejected:
+		if msg.queueOwnerChanged {
+			return fmt.Errorf("session %q %w", msg.SessionKey, errScheduledOwnerChanged)
+		}
 		return fmt.Errorf("session %q is busy", msg.SessionKey)
 	case busyQueueMissing:
 		switch e.retryReleasedQueue(session, sessions, iKey, p, msg) {
@@ -2879,10 +2882,13 @@ func (e *Engine) stopCurrentMessageIfRecalled(sessionKey string) bool {
 	return false
 }
 
-func (e *Engine) waitForSessionLock(session *Session, timeout time.Duration) bool {
+func (e *Engine) waitForSessionLock(tryLock func() bool, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for {
-		if session.TryLock() {
+		if e.drainCanceled() {
+			return false
+		}
+		if tryLock() {
 			return true
 		}
 		if time.Now().After(deadline) {
@@ -3148,27 +3154,32 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 
 	session := sessions.GetOrCreateActive(msg.SessionKey)
 	sessions.UpdateUserMeta(msg.SessionKey, msg.UserName, msg.ChatName)
-	// Ensure an interactiveState entry exists before taking the session lock.
-	// Without this, concurrent messages can observe the session as busy during
-	// startup but still find no state to queue into.
-	e.ensureInteractiveStateForQueueing(interactiveKey, p, msg.ReplyCtx)
-	if !session.TryLock() {
-		if e.stopCurrentMessageIfRecalled(interactiveKey) {
-			if e.waitForSessionLock(session, recalledStopLockWait) {
+	if !e.tryLockSessionForQueueing(session, sessions, msg.SessionKey, interactiveKey, p, msg.ReplyCtx) {
+		if e.drainCanceled() {
+			return
+		}
+		if sessions.LookupActive(msg.SessionKey) == session && session.Busy() && e.stopCurrentMessageIfRecalled(interactiveKey) {
+			if e.waitForSessionLock(func() bool {
+				return e.tryLockSessionForQueueing(session, sessions, msg.SessionKey, interactiveKey, p, msg.ReplyCtx)
+			}, recalledStopLockWait) {
 				goto sessionLocked
 			}
-			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+			if !e.drainCanceled() {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+			}
 			return
 		}
 		if !msg.goalObjective && e.injectUserMessageForBusySession(p, msg, interactiveKey, session, sessions) {
 			return
 		}
-		switch e.queueMessageForBusySessionResult(p, msg, interactiveKey) {
+		switch e.queueMessageForBusySessionResult(p, msg, interactiveKey, session, sessions) {
 		case busyQueueQueued:
 		case busyQueueDropped:
 			return
 		case busyQueueRejected:
-			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+			if !e.drainCanceled() {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+			}
 			return
 		case busyQueueMissing:
 			switch e.retryReleasedQueue(session, sessions, interactiveKey, p, msg) {
@@ -3178,7 +3189,9 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 			case releasedQueueDropped:
 				return
 			case releasedQueueUnavailable:
-				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+				if !e.drainCanceled() {
+					e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+				}
 				return
 			}
 		}
@@ -3308,7 +3321,7 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions 
 // the event loop sends it after the current turn's EventResult is received.
 // Platform callers consider a full or stale queue handled as well.
 func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiveKey string) bool {
-	res := e.queueMessageForBusySessionResult(p, msg, interactiveKey)
+	res := e.queueMessageForBusySessionResult(p, msg, interactiveKey, nil, nil)
 	return res == busyQueueQueued || res == busyQueueDropped
 }
 
@@ -3325,8 +3338,13 @@ const (
 	busyQueueMissing // only a missing map entry can race an empty release
 )
 
-func (e *Engine) queueMessageForBusySessionResult(p Platform, msg *Message, interactiveKey string) busyQueueResult {
+func (e *Engine) queueMessageForBusySessionResult(p Platform, msg *Message, interactiveKey string, session *Session, sessions *SessionManager) busyQueueResult {
 	e.interactiveMu.Lock()
+	if sessions != nil && session != nil && sessions.LookupActive(msg.SessionKey) != session {
+		e.interactiveMu.Unlock()
+		msg.queueOwnerChanged = true
+		return busyQueueRejected
+	}
 	state, hasState := e.interactiveStates[interactiveKey]
 	if !hasState || state == nil {
 		e.interactiveMu.Unlock()
@@ -3336,6 +3354,11 @@ func (e *Engine) queueMessageForBusySessionResult(p Platform, msg *Message, inte
 	// queue and replace the placeholder just before we write to it.
 	state.mu.Lock()
 	e.interactiveMu.Unlock()
+	if session != nil && state.logicalSessionID != "" && state.logicalSessionID != session.ID {
+		state.mu.Unlock()
+		msg.queueOwnerChanged = true
+		return busyQueueRejected
+	}
 	return e.enqueueBusyMessageAndUnlock(state, p, msg, interactiveKey)
 }
 
@@ -3363,7 +3386,7 @@ func (e *Engine) enqueueBusyMessageAndUnlock(state *interactiveState, p Platform
 
 // Append metadata only. The event loop sends stdin after the current turn.
 func (e *Engine) enqueueBusyMessageLocked(state *interactiveState, p Platform, msg *Message, interactiveKey string) (res busyQueueResult, replyText string, accepted func()) {
-	if state.stopped || (state.agentSession != nil && !state.agentSession.Alive()) {
+	if e.drainCanceled() || state.stopped || (state.agentSession != nil && !state.agentSession.Alive()) {
 		return busyQueueRejected, "", nil
 	}
 	if e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs) {
@@ -3406,6 +3429,28 @@ func (e *Engine) finishBusyEnqueue(p Platform, msg *Message, replyText string, a
 	if replyText != "" {
 		e.reply(p, msg.ReplyCtx, replyText)
 	}
+}
+
+// Reserve and publish a cold queue together. The busy fast path avoids
+// taking rotationMu while the current turn is finishing a handoff.
+func (e *Engine) tryLockSessionForQueueing(session *Session, sessions *SessionManager, sessionKey, interactiveKey string, p Platform, replyCtx any) bool {
+	if session.Busy() {
+		return false
+	}
+	e.rotationMu.Lock()
+	e.interactiveMu.Lock()
+	if e.drainCanceled() || e.rotationLifecycle[sessionKey] > 0 || (sessions != nil && sessions.LookupActive(sessionKey) != session) {
+		e.interactiveMu.Unlock()
+		e.rotationMu.Unlock()
+		return false
+	}
+	locked := session.TryLock()
+	if locked {
+		e.ensureInteractiveStateForQueueingLocked(interactiveKey, p, replyCtx)
+	}
+	e.interactiveMu.Unlock()
+	e.rotationMu.Unlock()
+	return locked
 }
 
 // ensureInteractiveStateForQueueing creates a placeholder interactiveState
@@ -4796,48 +4841,37 @@ func (e *Engine) cleanupInteractiveState(sessionKey string, expected ...*interac
 	}
 	e.interactiveMu.Lock()
 	state, ok := e.interactiveStates[sessionKey]
-	if len(expected) > 0 && expected[0] != nil && state != expected[0] {
-		// Another turn has already replaced the state — skip cleanup.
+	if !ok || state == nil {
 		e.interactiveMu.Unlock()
 		return
 	}
-	// Capture the agent session and nil it out atomically to prevent a
-	// concurrent cleanup (without expected) from closing the same session.
-	var agentSession AgentSession
-	if ok && state != nil {
-		state.mu.Lock()
-		agentSession = state.agentSession
-		state.agentSession = nil
-		if state.placeholder {
-			state.markStoppedLocked()
-		}
-		if state.agentSessionIdleCancel != nil {
-			state.agentSessionIdleCancel()
-			state.agentSessionIdleCancel = nil
-		}
-		state.mu.Unlock()
+	if len(expected) > 0 && expected[0] != nil && state != expected[0] {
+		e.interactiveMu.Unlock()
+		return
 	}
+	// Publish the stop before exposing a nil backend. Otherwise a patrol
+	// can mistake the closing state for a failed start and replace its queue.
+	state.mu.Lock()
+	agentSession := state.agentSession
+	state.agentSession = nil
+	state.markStoppedLocked()
+	if state.agentSessionIdleCancel != nil {
+		state.agentSessionIdleCancel()
+		state.agentSessionIdleCancel = nil
+	}
+	state.mu.Unlock()
 	e.interactiveMu.Unlock()
 
-	// Notify senders of any queued messages that will never be processed.
-	if ok && state != nil {
-		// Stop unsolicited reader before marking stopped to avoid goroutine leak.
-		e.stopUnsolicitedReader(state)
-
-		state.markStopped()
-
-		// Resolve any pending permission so the reader goroutine (or event
-		// loop) does not block on <-pending.Resolved forever.
-		state.mu.Lock()
-		pending := state.pending
-		state.pending = nil
-		state.mu.Unlock()
-		if pending != nil {
-			pending.resolve()
-		}
-
-		e.notifyDroppedQueuedMessages(state, fmt.Errorf("session reset"))
+	// Waiting for the reader or backend must not hold either queue lock.
+	e.stopUnsolicitedReader(state)
+	state.mu.Lock()
+	pending := state.pending
+	state.pending = nil
+	state.mu.Unlock()
+	if pending != nil {
+		pending.resolve()
 	}
+	e.notifyDroppedQueuedMessages(state, fmt.Errorf("session reset"))
 
 	// Close the agent session BEFORE deleting from the map.
 	// This prevents race conditions where /stop during cleanup sees
@@ -4847,16 +4881,11 @@ func (e *Engine) cleanupInteractiveState(sessionKey string, expected ...*interac
 		e.closeAgentSessionWithTimeout(sessionKey, agentSession)
 	}
 
-	// Now delete the state from the map after the session is closed.
+	// Even an unconditional cleanup only owns the generation it detached.
 	e.interactiveMu.Lock()
-	// Re-check that the state hasn't been replaced during the close
-	currentState, currentOk := e.interactiveStates[sessionKey]
-	if currentOk && len(expected) > 0 && expected[0] != nil && currentState != expected[0] {
-		// Another turn has replaced the state during our close — don't delete it.
-		e.interactiveMu.Unlock()
-		return
+	if currentState, currentOk := e.interactiveStates[sessionKey]; currentOk && currentState == state {
+		delete(e.interactiveStates, sessionKey)
 	}
-	delete(e.interactiveStates, sessionKey)
 	e.interactiveMu.Unlock()
 }
 

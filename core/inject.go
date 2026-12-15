@@ -132,6 +132,10 @@ func (e *Engine) injectUserMessageForBusySession(p Platform, msg *Message, key s
 		return false // keep deferred inputs out of a different or stalled turn
 	}
 	e.interactiveMu.Lock()
+	if sessions != nil && session != nil && sessions.LookupActive(msg.SessionKey) != session {
+		e.interactiveMu.Unlock()
+		return false
+	}
 	state := e.interactiveStates[key]
 	if state == nil {
 		e.interactiveMu.Unlock()
@@ -139,6 +143,10 @@ func (e *Engine) injectUserMessageForBusySession(p Platform, msg *Message, key s
 	}
 	state.mu.Lock()
 	e.interactiveMu.Unlock()
+	if session != nil && state.logicalSessionID != "" && state.logicalSessionID != session.ID {
+		state.mu.Unlock()
+		return false
+	}
 	// Do not overtake inputs queued during startup or after a failed write.
 	if len(state.pendingMessages) > 0 {
 		state.mu.Unlock()

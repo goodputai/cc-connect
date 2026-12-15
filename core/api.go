@@ -696,7 +696,7 @@ func (s *APIServer) handleTimerList(w http.ResponseWriter, r *http.Request) {
 	// Filter to pending only
 	var pending []*TimerJob
 	for _, j := range jobs {
-		if !j.Fired {
+		if j.pending() {
 			pending = append(pending, j)
 		}
 	}

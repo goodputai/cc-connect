@@ -506,6 +506,10 @@ func (e *Engine) processRotationFailureQueue(state *interactiveState, session *S
 	if agent == nil && workspace != "" {
 		agent, _, _ = e.getOrCreateWorkspaceAgent(workspace)
 	}
+	// A global reservation predates any binding installed while it waited.
+	if agent == nil && workspace == "" && sm == e.sessions {
+		agent = e.agent
+	}
 	if agent == nil {
 		agent, _ = e.sessionContextForKey(route)
 	}
