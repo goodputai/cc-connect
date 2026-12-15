@@ -5520,6 +5520,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	}()
 
 	state.mu.Lock()
+	// A platform's StartTyping can block while /new detaches the
+	// backend. Keep the turn hook and typing defers even on this exit.
+	turnBackend := state.agentSession
+	if state.stopped || turnBackend == nil {
+		state.mu.Unlock()
+		return
+	}
+	// A fresh recovery backend has not negotiated this turn's mode.
+	if state.modeOverrideActive {
+		recoveryInput = nil
+	}
 	workspaceDir := state.workspaceDir
 	replyAgent := state.agent
 	if replyAgent == nil {
@@ -5644,7 +5655,6 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	rotationStallTimer := time.NewTimer(stallTimeout)
 	defer rotationStallTimer.Stop()
 
-	turnBackend := state.agentSession
 	events := turnBackend.Events()
 	stopCh := state.stopSignal()
 	for {
@@ -5710,7 +5720,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					stopTyping = nil
 				}
 				e.notifyDroppedQueuedMessages(state, err)
-				if state.agentSession == nil || !state.agentSession.Alive() {
+				if turnBackend == nil || !turnBackend.Alive() {
 					e.cleanupInteractiveState(sessionKey, state)
 				}
 				state.mu.Lock()
@@ -5753,7 +5763,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		graceLoop:
 			for {
 				select {
-				case evt, ok := <-state.agentSession.Events():
+				case evt, ok := <-turnBackend.Events():
 					if !ok || (ok && evt.Done) {
 						// Agent exited cleanly; state is intact, resume will work.
 						slog.Info("agent exited gracefully after max_turn_time stop signal",
@@ -5867,7 +5877,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					})
 				}
 				if cardMessageID == nil {
-					card := buildResolvedRichCard(CardStatusThinking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+					card := buildResolvedRichCard(CardStatusThinking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 					if starter, ok := p.(PreviewStarter); ok {
 						handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 						if err != nil {
@@ -5877,7 +5887,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						}
 					}
 				} else if updater, ok := p.(MessageUpdater); ok {
-					card := buildResolvedRichCard(CardStatusThinking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+					card := buildResolvedRichCard(CardStatusThinking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 					if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 						slog.Debug("rich card: failed to update thinking card", "platform", p.Name(), "error", err)
 					}
@@ -6012,7 +6022,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					Summary: truncateIf(event.ToolInput, e.display.ToolMaxLen),
 				})
 				if cardMessageID == nil {
-					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 					if starter, ok := p.(PreviewStarter); ok {
 						handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 						if err != nil {
@@ -6022,7 +6032,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						}
 					}
 				} else if updater, ok := p.(MessageUpdater); ok {
-					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 					if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 						slog.Debug("rich card: failed to update tool card", "platform", p.Name(), "error", err)
 					}
@@ -6149,7 +6159,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if hasRichCard {
 						toolSteps = mergeRichToolResult(toolSteps, event, result, e.display.ToolMaxLen)
 						if cardMessageID == nil {
-							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 							if starter, ok := p.(PreviewStarter); ok {
 								handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 								if err != nil {
@@ -6159,7 +6169,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 								}
 							}
 						} else if updater, ok := p.(MessageUpdater); ok {
-							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 							if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 								slog.Debug("rich card: failed to update tool-result card", "platform", p.Name(), "error", err)
 							}
@@ -6218,7 +6228,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if len(textParts) == 0 {
 						if hasRichCard {
 							if cardMessageID == nil && !silentHold {
-								card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+								card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 								if starter, ok := p.(PreviewStarter); ok {
 									handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 									if err != nil {
@@ -6242,7 +6252,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							// here using the accumulated partialText so the card emerges
 							// with the post-prefix content already in body.
 							if cardMessageID == nil {
-								card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+								card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 								if starter, ok := p.(PreviewStarter); ok {
 									handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 									if err != nil {
@@ -6277,7 +6287,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 									}
 								}
 								if !streamed {
-									card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+									card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 									if updater, ok := p.(MessageUpdater); ok {
 										if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err == nil {
 											lastRichCardUpdate = time.Now()
@@ -6334,7 +6344,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			if autoApprove && !isAskQuestion {
 				slog.Debug("auto-approving (approve-all)", "request_id", event.RequestID, "tool", event.ToolName)
-				_ = state.agentSession.RespondPermission(event.RequestID, PermissionResult{
+				_ = turnBackend.RespondPermission(event.RequestID, PermissionResult{
 					Behavior:     "allow",
 					UpdatedInput: event.ToolInputRaw,
 				})
@@ -6439,11 +6449,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.midTurnReady = false
 			state.mu.Unlock()
 			cp.Finalize(ProgressCardStateCompleted)
-			// Use state.agentSession.CurrentSessionID() instead of event.SessionID.
+			// Use turnBackend.CurrentSessionID() instead of event.SessionID.
 			// event.SessionID may be empty in some cases, causing the agent_session_id
 			// to not be persisted to disk, breaking session resume on next startup.
-			if state != nil && state.agentSession != nil {
-				if currentID := state.agentSession.CurrentSessionID(); currentID != "" {
+			if turnBackend != nil {
+				if currentID := turnBackend.CurrentSessionID(); currentID != "" {
 					wasEmpty := session.GetAgentSessionID() == ""
 					if session.GetAgentSessionID() != currentID {
 						session.SetAgentSessionID(currentID, e.agent.Name())
@@ -6553,7 +6563,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			var statusFooter string
 			var legacyStatusFooter string
 			if !isSilent {
-				footerContext := replyFooterContextText(replyFooterSessionContextUsage(state.agentSession), e.i18n)
+				footerContext := replyFooterContextText(replyFooterSessionContextUsage(turnBackend), e.i18n)
 				if e.showContextIndicator {
 					if sdkPlausible {
 						if text := contextIndicatorText(event.InputTokens); text != "" {
@@ -6563,9 +6573,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						footerContext = fmt.Sprintf("[ctx: ~%d%%]", selfPct)
 					}
 				}
-				if status := e.buildClaudeStatusLineFooter(replyAgent, state.agentSession, workspaceDir); status != "" {
+				if status := e.buildClaudeStatusLineFooter(replyAgent, turnBackend, workspaceDir); status != "" {
 					statusFooter = status
-				} else if footer := e.buildReplyFooter(replyAgent, state.agentSession, workspaceDir, footerContext); footer != "" {
+				} else if footer := e.buildReplyFooter(replyAgent, turnBackend, workspaceDir, footerContext); footer != "" {
 					statusFooter = footer
 					legacyStatusFooter = footer
 				}
@@ -6658,7 +6668,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						silentBody = strings.TrimRight(stripped, " \t\r\n")
 					}
 					if silentBody != "" || len(toolSteps) > 0 {
-						card := buildResolvedRichCard(CardStatusDone, "", toolSteps, silentBody, false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
+						card := buildResolvedRichCard(CardStatusDone, "", toolSteps, silentBody, false, e.composeRichStatusFooter(false, turnStart, e.agent, turnBackend, state.workspaceDir))
 						if updater, ok := p.(MessageUpdater); ok {
 							if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 								slog.Debug("rich card: failed to finalize card on silent reply", "platform", p.Name(), "error", err)
@@ -6679,7 +6689,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if splitter, ok := p.(MarkdownTableSplitter); ok {
 					parts = splitter.SplitMarkdownByTables(fullResponse, 5)
 				}
-				richStatusFooter := e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir)
+				richStatusFooter := e.composeRichStatusFooter(false, turnStart, e.agent, turnBackend, state.workspaceDir)
 				if legacyStatusFooter != "" {
 					richStatusFooter = formatElapsed(time.Since(turnStart), false, e.i18n.currentLang()) + "\n" + legacyStatusFooter
 				}
@@ -6932,13 +6942,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				queuedPrompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
 
 				state.mu.Lock()
-				as := state.agentSession // capture under lock to avoid race with cleanup
+				as := state.agentSession
+				stopped := state.stopped
 				state.mu.Unlock()
-				turnBackend = as
-				events = nil
-				if as != nil {
-					events = as.Events()
+				if stopped || as == nil {
+					return
 				}
+				turnBackend = as
+				events = as.Events()
 
 				turnStart = time.Now()
 				state.mu.Lock()
@@ -7067,7 +7078,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.eventsNeedResync = true
 			state.mu.Unlock()
 			if hasRichCard && cardMessageID != nil {
-				errCard := buildResolvedRichCard(CardStatusError, "", toolSteps, partialText, false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
+				errCard := buildResolvedRichCard(CardStatusError, "", toolSteps, partialText, false, e.composeRichStatusFooter(false, turnStart, e.agent, turnBackend, state.workspaceDir))
 				if updater, ok := p.(MessageUpdater); ok {
 					if err := updater.UpdateMessage(e.ctx, cardMessageID, errCard); err != nil {
 						slog.Debug("rich card: failed to update error card", "platform", p.Name(), "error", err)
@@ -7105,7 +7116,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Only drop queued messages if the agent session is dead.
 			// Some agents (e.g. Codex) emit EventError for per-turn failures
 			// while keeping the session alive for subsequent turns.
-			if state.agentSession == nil || !state.agentSession.Alive() {
+			if turnBackend == nil || !turnBackend.Alive() {
 				e.notifyDroppedQueuedMessages(state, event.Error)
 			}
 			return
@@ -7333,6 +7344,12 @@ func (e *Engine) beginModeCommand(key string) (*interactiveState, func()) {
 	return state, state.beginOrdinaryCommand()
 }
 
+// A backend that receives asynchronous mode initialization must snapshot
+// and restore its own session, not the shared agent's launch defaults.
+type temporaryModeSwitcher interface {
+	BeginTemporaryMode(string) (restore func(), ok bool)
+}
+
 // Mode switches can update the agent's own GetMode. Snapshot the actual
 // session before changing it and fence both injection transports until reset.
 // Direct inputs retain their historical best-effort mode negotiation.
@@ -7353,6 +7370,21 @@ func (e *Engine) beginInputMode(key string, state *interactiveState, as AgentSes
 		if agent == nil {
 			agent = e.agent
 		}
+		clear := func() {
+			state.mu.Lock()
+			state.modeOverrideActive = false
+			state.mu.Unlock()
+		}
+		if scoped, ok := as.(temporaryModeSwitcher); ok {
+			if restore, ok := scoped.BeginTemporaryMode(mode); ok {
+				return func() error { restore(); clear(); return nil }, nil
+			}
+			clear()
+			if queued {
+				return nil, errors.New(e.i18n.Tf(MsgQueuedModeFailed, mode))
+			}
+			return nil, nil
+		}
 		previous := ""
 		if m, ok := as.(interface{ CurrentMode() string }); ok {
 			previous = m.CurrentMode()
@@ -7364,11 +7396,6 @@ func (e *Engine) beginInputMode(key string, state *interactiveState, as AgentSes
 		}
 		if previous == "" {
 			previous = "default"
-		}
-		clear := func() {
-			state.mu.Lock()
-			state.modeOverrideActive = false
-			state.mu.Unlock()
 		}
 		if switcher.SetLiveMode(mode) {
 			return func() error {
@@ -7621,13 +7648,31 @@ var builtinCommands = []struct {
 	{[]string{"ps", "btw"}, "ps"},
 }
 
-func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
+// Use the same effective directory as the foreground turn, including /cd
+// and send --cwd. Direct command callers have no pre-resolved route.
+func (e *Engine) inputCommandRoute(p Platform, msg *Message, routes []foregroundRoute) (foregroundRoute, bool) {
+	if len(routes) > 0 {
+		return routes[0], true
+	}
+	r, _, err := e.resolveForegroundRoute(p, msg)
+	if err != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
+		return foregroundRoute{}, false
+	}
+	return r, true
+}
+
+func (e *Engine) cmdPs(p Platform, msg *Message, args []string, routes ...foregroundRoute) {
 	text := strings.TrimSpace(strings.Join(args, " "))
 	if text == "" {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsEmpty))
 		return
 	}
-	iKey := e.interactiveKeyForSessionKey(msg.SessionKey)
+	route, ok := e.inputCommandRoute(p, msg, routes)
+	if !ok {
+		return
+	}
+	iKey := route.interactiveKey
 	e.interactiveMu.Lock()
 	state, ok := e.interactiveStates[iKey]
 	e.interactiveMu.Unlock()
@@ -7652,8 +7697,7 @@ func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
 	// When the session is idle, injecting via agentSession.Send bypasses the
 	// session lock and races with concurrent normal messages on the CLI's
 	// stdin, so reject instead.
-	_, sessions := e.sessionContextForKey(msg.SessionKey)
-	if session := sessions.GetOrCreateActive(msg.SessionKey); !session.Busy() {
+	if session := route.sessions.LookupActive(msg.SessionKey); session == nil || !session.Busy() {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsNoSession))
 		return
 	}
@@ -7776,20 +7820,54 @@ func (e *Engine) sendGoal(as AgentSession, objective string, p Platform, replyCt
 	return nil
 }
 
+// Advancing the generation also cancels a dequeued head not yet sent.
+// Caller holds state.mu. Preserve interleaved timers and plain messages.
+func (state *interactiveState) cancelQueuedGoalsLocked() int {
+	state.goalSeq++
+	pending := state.pendingMessages[:0]
+	for _, q := range state.pendingMessages {
+		if !q.goalObjective {
+			pending = append(pending, q)
+		}
+	}
+	n := len(state.pendingMessages) - len(pending)
+	clear(state.pendingMessages[len(pending):])
+	state.pendingMessages = pending
+	return n
+}
+
+// There is no live controller while a patrol owns a cold reservation.
+// Complete the clear in one generation before a reply can yield to /new.
+// Startup takes interactiveMu and inherits goalSeq under the same locks.
+func (e *Engine) clearColdGoals(route foregroundRoute, key string) (removed int, saved bool, handled bool) {
+	e.interactiveMu.Lock()
+	defer e.interactiveMu.Unlock()
+	state := e.interactiveStates[route.interactiveKey]
+	if state == nil {
+		return 0, false, false
+	}
+	active := route.sessions.LookupActive(key)
+	if active == nil || !active.Busy() {
+		return 0, false, false
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.stopped || state.agentSession != nil || (!state.placeholder && !state.rotationRecovery) || (state.logicalSessionID != "" && state.logicalSessionID != active.ID) {
+		return 0, false, false
+	}
+	return state.cancelQueuedGoalsLocked(), active.GetAgentSessionID() != "", true
+}
+
 // cmdGoal handles /goal, /goal <condition> and /goal clear. Returns false
 // when the text should go to the agent verbatim (agents with a native /goal,
 // e.g. Claude Code).
-func (e *Engine) cmdGoal(p Platform, msg *Message, args []string) bool {
+func (e *Engine) cmdGoal(p Platform, msg *Message, args []string, routes ...foregroundRoute) bool {
 	defer e.topicIdle(msg.SessionKey)
-	agent, sessions, interactiveKey, workspaceDir, err := e.commandContextWithWorkspace(p, msg)
-	if forced := e.sendWorkDirForSession(msg.SessionKey); forced != "" {
-		agent, sessions, err = e.getOrCreateWorkspaceAgent(forced)
-		interactiveKey, workspaceDir = forced+":"+msg.SessionKey, forced
-	}
-	if err != nil {
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
+	route, ok := e.inputCommandRoute(p, msg, routes)
+	if !ok {
 		return true
 	}
+	agent, sessions, interactiveKey, workspaceDir := route.agent, route.sessions, route.interactiveKey, route.workspaceDir
 	arg := strings.TrimSpace(strings.Join(args, " "))
 	if e.isTopicRoute(p, msg) {
 		if strings.EqualFold(arg, "status") {
@@ -7801,9 +7879,21 @@ func (e *Engine) cmdGoal(p Platform, msg *Message, args []string) bool {
 			}
 		}
 	}
-	gc := e.liveGoalController(interactiveKey)
 	ga, capable := agent.(GoalAwareAgent)
-	if gc == nil && (!capable || !ga.SupportsGoalMode()) {
+	supports := capable && ga.SupportsGoalMode()
+	if supports && strings.EqualFold(arg, "clear") {
+		if n, saved, handled := e.clearColdGoals(route, msg.SessionKey); handled {
+			if n > 0 {
+				e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgDeferredQueueCleared, n))
+			}
+			if n == 0 || saved {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+			}
+			return true
+		}
+	}
+	gc := e.liveGoalController(interactiveKey)
+	if gc == nil && !supports {
 		return false
 	}
 	if arg != "" && !strings.EqualFold(arg, "clear") {
@@ -7880,16 +7970,7 @@ func (e *Engine) cmdGoal(p Platform, msg *Message, args []string) bool {
 			state.goalControlMu.Lock()
 			defer state.goalControlMu.Unlock()
 			state.mu.Lock()
-			state.goalSeq++
-			pending := state.pendingMessages[:0]
-			for _, item := range state.pendingMessages {
-				if item.goalObjective {
-					canceled = true
-				} else {
-					pending = append(pending, item)
-				}
-			}
-			state.pendingMessages = pending
+			canceled = state.cancelQueuedGoalsLocked() > 0
 			state.mu.Unlock()
 		}
 		if gc.GetGoal().Objective == "" {
@@ -8065,7 +8146,7 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string, routes ...f
 	case "reasoning":
 		e.cmdReasoning(p, msg, args)
 	case "mode":
-		e.cmdMode(p, msg, args)
+		e.cmdMode(p, msg, args, routes...)
 	case "lang":
 		e.cmdLang(p, msg, args)
 	case "quiet":
@@ -8081,7 +8162,7 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string, routes ...f
 	case "heartbeat":
 		e.cmdHeartbeat(p, msg, args)
 	case "goal":
-		if !e.cmdGoal(p, msg, args) {
+		if !e.cmdGoal(p, msg, args, routes...) {
 			// Agent has no native goal command of its own either (e.g. Claude
 			// Code has one): fall through and deliver the raw text as a normal
 			// user message instead of answering "unknown command".
@@ -8141,7 +8222,7 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string, routes ...f
 	case "web":
 		e.cmdWeb(p, msg, args)
 	case "ps":
-		e.cmdPs(p, msg, args)
+		e.cmdPs(p, msg, args, routes...)
 	default:
 		if custom, ok := e.commands.Resolve(cmd); ok {
 			if disabledCmds[strings.ToLower(custom.Name)] {
@@ -11465,17 +11546,16 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 	e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgReasoningChanged, target))
 }
 
-func (e *Engine) cmdMode(p Platform, msg *Message, args []string) {
+func (e *Engine) cmdMode(p Platform, msg *Message, args []string, routes ...foregroundRoute) {
 	if len(args) > 0 {
 		done := e.beginRotationLifecycle(msg.SessionKey)
 		defer done()
 	}
-	agent, _, interactiveKey, err := e.commandContext(p, msg)
-	if err != nil {
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
+	route, ok := e.inputCommandRoute(p, msg, routes)
+	if !ok {
 		return
 	}
-
+	agent, interactiveKey := route.agent, route.interactiveKey
 	switcher, ok := agent.(ModeSwitcher)
 	if !ok {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgModeNotSupported))
@@ -11524,25 +11604,14 @@ func (e *Engine) cmdMode(p Platform, msg *Message, args []string) {
 			e.replyWithButtons(p, msg.ReplyCtx, sb.String(), buttons)
 			return
 		}
-		e.replyWithCard(p, msg.ReplyCtx, e.renderModeCard())
+		e.replyWithCard(p, msg.ReplyCtx, e.renderModeCard(agent, ""))
 		return
 	}
 
-	modeState, release := e.beginModeCommand(interactiveKey)
-	if release == nil {
+	newMode, appliedLive, accepted := e.setInputMode(interactiveKey, switcher, args[0])
+	if !accepted {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgTemporaryModeBusy))
 		return
-	}
-	defer release()
-	target := strings.ToLower(args[0])
-	switcher.SetMode(target)
-	newMode := switcher.GetMode()
-	appliedLive := applyLiveModeChange(modeState, newMode)
-
-	if !appliedLive {
-		if modeState != nil {
-			e.cleanupInteractiveState(interactiveKey, modeState)
-		}
 	}
 
 	modes := switcher.PermissionModes()
@@ -11571,6 +11640,23 @@ func (e *Engine) modeUsageText(modes []PermissionModeInfo) string {
 		keys = append(keys, "`"+mode.Key+"`")
 	}
 	return e.i18n.Tf(MsgModeUsage, strings.Join(keys, " / "))
+}
+
+// A card is an alternative to typing /mode. Neither path may clear a
+// replacement session's history if the old backend is slow to close.
+func (e *Engine) setInputMode(key string, switcher ModeSwitcher, target string) (string, bool, bool) {
+	state, release := e.beginModeCommand(key)
+	if release == nil {
+		return "", false, false
+	}
+	defer release()
+	switcher.SetMode(strings.ToLower(target))
+	mode := switcher.GetMode()
+	live := applyLiveModeChange(state, mode)
+	if !live && state != nil {
+		e.cleanupInteractiveState(key, state)
+	}
+	return mode, live, true
 }
 
 func applyLiveModeChange(state *interactiveState, mode string) bool {
@@ -13657,14 +13743,14 @@ func (e *Engine) handleCardNav(action string, sessionKey string) *Card {
 		return e.handleModelCardAction(args, sessionKey)
 	}
 
-	if prefix == "act" {
-		if cmd == "/mode" && args != "" {
-			if !e.applyModeCard(sessionKey, args) {
-				return NewCard().Markdown(e.i18n.T(MsgTemporaryModeBusy)).Build()
-			}
-		} else {
-			e.executeCardAction(cmd, args, sessionKey)
+	if cmd == "/mode" {
+		if prefix != "act" {
+			args = ""
 		}
+		return e.modeCardForRoute(sessionKey, args)
+	}
+	if prefix == "act" {
+		e.executeCardAction(cmd, args, sessionKey)
 	}
 
 	switch cmd {
@@ -13674,8 +13760,6 @@ func (e *Engine) handleCardNav(action string, sessionKey string) *Card {
 		return e.renderModelCard(sessionKey)
 	case "/reasoning":
 		return e.renderReasoningCard()
-	case "/mode":
-		return e.renderModeCard()
 	case "/lang":
 		return e.renderLangCard()
 	case "/status":
@@ -13812,33 +13896,30 @@ func workspaceFromInteractiveKey(interactiveKey, sessionKey string) string {
 	return strings.TrimSuffix(interactiveKey, suffix)
 }
 
-func (e *Engine) applyModeCard(sessionKey, args string) bool {
-	agent, sessions, dir := e.sessionContextWithWorkspaceForKey(sessionKey)
+func (e *Engine) modeCardForRoute(sessionKey, args string) *Card {
+	agent, _, dir := e.sessionContextWithWorkspaceForKey(sessionKey)
 	key := sessionKey
 	if dir != "" {
+		if e.sendWorkDirForSession(sessionKey) == "" {
+			if effective := e.resolveChannelWorkDir(dir, dir+":"+sessionKey); effective != dir {
+				resolved, _, err := e.getOrCreateWorkspaceAgent(effective)
+				if err != nil {
+					return e.simpleCard(e.i18n.T(MsgCardTitleMode), "violet", e.i18n.Tf(MsgWsResolutionError, err))
+				}
+				agent, dir = resolved, effective
+			}
+		}
 		key = dir + ":" + sessionKey
 	}
-	switcher, ok := agent.(ModeSwitcher)
-	if !ok {
-		return true
+	notice := ""
+	if switcher, ok := agent.(ModeSwitcher); ok && args != "" {
+		done := e.beginRotationLifecycle(sessionKey)
+		defer done()
+		if _, _, accepted := e.setInputMode(key, switcher, args); !accepted {
+			notice = e.i18n.T(MsgTemporaryModeBusy)
+		}
 	}
-	state, release := e.beginModeCommand(key)
-	if release == nil {
-		return false
-	}
-	defer release()
-	switcher.SetMode(strings.ToLower(args))
-	applied := applyLiveModeChange(state, switcher.GetMode())
-	if state != nil {
-		e.cleanupInteractiveState(key, state)
-	}
-	if !applied {
-		s := sessions.GetOrCreateActive(sessionKey)
-		s.SetAgentSessionID("", "")
-		s.ClearHistory()
-		sessions.Save()
-	}
-	return true
+	return e.renderModeCard(agent, notice)
 }
 
 // executeCardAction performs the side-effect for act: prefixed actions
@@ -13908,7 +13989,7 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 
 	case "/mode":
 		if args != "" {
-			e.applyModeCard(sessionKey, args)
+			e.modeCardForRoute(sessionKey, args)
 		}
 
 	case "/lang":
@@ -14721,8 +14802,8 @@ func (e *Engine) renderReasoningCard() *Card {
 	return cb.Build()
 }
 
-func (e *Engine) renderModeCard() *Card {
-	switcher, ok := e.agent.(ModeSwitcher)
+func (e *Engine) renderModeCard(agent Agent, notice string) *Card {
+	switcher, ok := agent.(ModeSwitcher)
 	if !ok {
 		return e.simpleCard(e.i18n.T(MsgCardTitleMode), "violet", e.i18n.T(MsgModeNotSupported))
 	}
@@ -14732,6 +14813,9 @@ func (e *Engine) renderModeCard() *Card {
 	zhLike := e.i18n.IsZhLike()
 
 	var sb strings.Builder
+	if notice != "" {
+		sb.WriteString(notice + "\n\n")
+	}
 	for _, m := range modes {
 		marker := "◻"
 		if m.Key == current {

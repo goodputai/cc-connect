@@ -363,9 +363,11 @@ type qxTemplateModeAgent struct {
 	project, live atomic.Value
 }
 
-func (a *qxTemplateModeAgent) SetMode(v string)                      { a.project.Store(v) }
-func (a *qxTemplateModeAgent) GetMode() string                       { return a.project.Load().(string) }
-func (a *qxTemplateModeAgent) PermissionModes() []PermissionModeInfo { return nil }
+func (a *qxTemplateModeAgent) SetMode(v string) { a.project.Store(v) }
+func (a *qxTemplateModeAgent) GetMode() string  { return a.project.Load().(string) }
+func (a *qxTemplateModeAgent) PermissionModes() []PermissionModeInfo {
+	return []PermissionModeInfo{{Key: "default", Name: "Default"}, {Key: "acceptEdits", Name: "Accept"}, {Key: "plan", Name: "Plan"}}
+}
 func (a *qxTemplateModeAgent) StartSession(ctx context.Context, id string) (AgentSession, error) {
 	s, err := a.tfAgent.StartSession(ctx, id)
 	if err != nil {
@@ -398,8 +400,8 @@ func TestQueueExecutorNewSessionDrainsTimersModeCommands(t *testing.T) {
 			p.clearSent()
 			if cmd == "card" {
 				card := e.handleCardNav("act:/mode default", qxRoute)
-				if card == nil || len(card.Elements) == 0 {
-					t.Error("missing card feedback")
+				if !qxModeSelected(card, "acceptEdits") || !strings.Contains(card.RenderText(), e.i18n.T(MsgTemporaryModeBusy)) {
+					t.Error("busy mode card missing feedback or retry options")
 				}
 			} else {
 				tfSend(e, p.tfPlatform, "", cmd)
@@ -556,5 +558,195 @@ func TestQueueExecutorNewSessionDrainsTimersGoalClear(t *testing.T) {
 				t.Fatalf("SetGoal calls=%d want %d", sets, want)
 			}
 		})
+	}
+}
+
+func qxModeSelected(c *Card, mode string) bool {
+	if c != nil {
+		for _, el := range c.Elements {
+			if sel, ok := el.(CardSelect); ok && len(sel.Options) == 3 && sel.InitValue == "act:/mode "+mode {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestQueueExecutorModeCardOwnership(t *testing.T) {
+	e, _, a := qxEnv(t)
+	e.SetMultiWorkspace(t.TempDir(), filepath.Join(t.TempDir(), "bindings.json"))
+	dir := normalizeWorkspacePath(t.TempDir())
+	ma := &qxTemplateModeAgent{tfAgent: a}
+	ma.SetMode("acceptEdits")
+	sm := NewSessionManager(filepath.Join(dir, "sessions.json"))
+	ws := e.workspacePool.GetOrCreate(dir)
+	ws.agent, ws.sessions = ma, sm
+	e.workspaceBindings.Bind("project:test", workspaceChannelKey("test", "chat"), "chat", dir)
+	next := sm.GetOrCreateActive(qxRoute)
+	next.AddHistory("user", "KEEP")
+	next.SetAgentSessionID("saved", "test")
+	old := sm.NewSession(qxRoute, "old")
+	backend := &qxClosingBackend{&tfSession{a: a, events: make(chan Event)}, make(chan struct{}), make(chan struct{})}
+	e.interactiveStates[dir+":"+qxRoute] = &interactiveState{agentSession: backend, logicalSessionID: old.ID}
+	if !qxModeSelected(e.handleCardNav("nav:/mode", qxRoute), "acceptEdits") {
+		t.Error("wrong workspace mode on open")
+	}
+	done := make(chan *Card, 1)
+	go func() { done <- e.handleCardNav("act:/mode plan", qxRoute) }()
+	qxSignal(t, backend.entered)
+	_, err := sm.SwitchSession(qxRoute, next.ID)
+	close(backend.release)
+	card := <-done
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !qxModeSelected(card, "plan") || ma.GetMode() != "plan" {
+		t.Error("card did not reflect workspace mode")
+	}
+	if next.GetAgentSessionID() != "saved" || len(next.GetHistory(1)) != 1 {
+		t.Fatal("old mode card erased replacement session")
+	}
+}
+
+func TestQueueExecutorModeCommandDirectory(t *testing.T) {
+	for _, kind := range []string{"cd", "forced"} {
+		t.Run(kind, func(t *testing.T) {
+			e, p, a := qxEnv(t)
+			e.SetMultiWorkspace(t.TempDir(), filepath.Join(t.TempDir(), "bindings.json"))
+			dir, bound := normalizeWorkspacePath(t.TempDir()), normalizeWorkspacePath(t.TempDir())
+			ma := &qxTemplateModeAgent{tfAgent: a}
+			ma.SetMode("acceptEdits")
+			ws := e.workspacePool.GetOrCreate(dir)
+			ws.agent, ws.sessions = ma, NewSessionManager("")
+			e.workspaceBindings.Bind("project:test", workspaceChannelKey("test", "chat"), "chat", bound)
+			wb := e.workspacePool.GetOrCreate(bound)
+			wb.agent, wb.sessions = a, NewSessionManager("")
+			if kind == "forced" {
+				e.bindSendWorkDir(qxRoute, dir)
+			} else {
+				e.SetProjectStateStore(NewProjectStateStore(filepath.Join(t.TempDir(), "state.json")))
+				e.projectState.SetWorkspaceDirOverride(bound+":"+qxRoute, dir)
+			}
+			e.interactiveStates[dir+":"+qxRoute] = &interactiveState{modeOverrideActive: true}
+			e.ReceiveMessage(p, &Message{Platform: "test", ChannelKey: "chat", SessionKey: qxRoute, Content: "/mode default", UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"}})
+			if !tfSaw(p.tfPlatform, e.i18n.T(MsgTemporaryModeBusy)) || ma.GetMode() != "acceptEdits" {
+				t.Errorf("missed active mode at %s, replies=%v", kind, p.getSent())
+			}
+			c := e.handleCardNav("act:/mode default", qxRoute)
+			if !qxModeSelected(c, "acceptEdits") || !strings.Contains(c.RenderText(), e.i18n.T(MsgTemporaryModeBusy)) {
+				t.Error("card missed effective workspace")
+			}
+		})
+	}
+}
+
+type qxClearGate struct {
+	*tqPlatform
+	reply   chan struct{}
+	release chan struct{}
+	seen    atomic.Bool
+}
+
+func (p *qxClearGate) Reply(ctx context.Context, r any, body string) error {
+	if !p.seen.Swap(true) {
+		close(p.reply)
+		<-p.release
+	}
+	return p.tqPlatform.Reply(ctx, r, body)
+}
+
+func TestQueueExecutorNewSessionDrainsTimersClearBeforeStart(t *testing.T) {
+	for _, kind := range []string{"cold", "saved", "dequeued", "switch"} {
+		t.Run(kind, func(t *testing.T) {
+			e, p, a := qxEnv(t)
+			goal := &qxQueuedGoalBackend{goalTestSession: &goalTestSession{queuingAgentSession: newQueuingSession("main"), setStarted: make(chan struct{}), allowSet: make(chan struct{})}}
+			close(goal.allowSet)
+			e.agent = &qxGoalAgent{a, goal}
+			s := e.sessions.GetOrCreateActive(qxRoute)
+			if kind == "saved" {
+				s.SetAgentSessionID("saved", "test")
+			}
+			x, side, _, _ := qxPatrol(t, e, a, qxRoute)
+			tfSend(e, p.tfPlatform, "", "/goal OLD")
+			qxTimer(t, e, "KEEP", "")
+			state := qxPrimary(e)
+			state.mu.Lock()
+			if len(state.pendingMessages) != 2 || !state.pendingMessages[0].goalObjective {
+				state.mu.Unlock()
+				t.Fatal("missing cold goal or timer")
+			}
+			q := state.pendingMessages[0]
+			if kind == "dequeued" {
+				state.pendingMessages = state.pendingMessages[1:]
+			}
+			state.mu.Unlock()
+			if kind == "switch" {
+				gate := &qxClearGate{tqPlatform: p, reply: make(chan struct{}), release: make(chan struct{})}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					e.ReceiveMessage(gate, &Message{Platform: "test", SessionKey: qxRoute, Content: "/goal clear", ReplyCtx: tfContext{"chat", "", "root"}})
+				}()
+				qxSignal(t, gate.reply)
+				next := e.sessions.NewSession(qxRoute, "next")
+				fresh := &interactiveState{placeholder: true, logicalSessionID: next.ID, pendingMessages: []queuedMessage{{content: "NEW", goalObjective: true, platform: p}}}
+				e.interactiveMu.Lock()
+				e.interactiveStates[qxRoute] = fresh
+				e.interactiveMu.Unlock()
+				close(gate.release)
+				<-done
+				if len(fresh.pendingMessages) != 1 || fresh.goalSeq != 0 {
+					t.Error("clear crossed generations")
+				}
+			} else {
+				tfSend(e, p.tfPlatform, "", "/goal clear")
+			}
+			state.mu.Lock()
+			cleared := state.goalSeq != q.goalSeq && len(state.pendingMessages) == 1 && strings.Contains(state.pendingMessages[0].content, "KEEP")
+			state.mu.Unlock()
+			if !cleared {
+				t.Error("cold clear did not invalidate old goal while retaining timer")
+			}
+			if kind == "switch" || !cleared {
+				e.cleanupInteractiveState(qxRoute)
+				side.s.finish("DONE")
+			} else {
+				side.s.finish("DONE")
+				qxUntil(t, func() bool {
+					goal.sendMu.Lock()
+					defer goal.sendMu.Unlock()
+					return len(goal.sendCalls) == 1 && strings.Contains(goal.sendCalls[0], "KEEP")
+				})
+				goal.events <- Event{Type: EventResult, Content: "OK", Done: true}
+				if _, _, sets := goal.state(); sets != 0 {
+					t.Error("cleared goal started")
+				}
+			}
+			qxUntil(t, func() bool { return !s.Busy() })
+			qxWaitReported(t, x)
+		})
+	}
+}
+
+func TestDrainPendingMessagesNewDuringTyping(t *testing.T) {
+	e, p, a := qxEnv(t)
+	ma := &qxModeAgent{tfAgent: a}
+	ma.mode.Store("default")
+	e.agent = ma
+	s := e.sessions.GetOrCreateActive(qxRoute)
+	x, side, _, _ := qxPatrol(t, e, a, qxRoute)
+	qxTimer(t, e, "MODE", "dontAsk")
+	qxEndPatrol(t, x, side, s, a)
+	first := tfNext(t, a, "MODE")
+	gate := &qxTyping{p, make(chan struct{}), make(chan struct{})}
+	e.ReceiveMessage(gate, &Message{SessionKey: qxRoute, Platform: "test", MessageID: "human", Content: "NEXT", ReplyCtx: tfContext{"chat", "", "root"}})
+	first.s.finish("DONE")
+	qxSignal(t, gate.entered)
+	tfNext(t, a, "NEXT")
+	tfSend(e, p.tfPlatform, "", "/new")
+	close(gate.release)
+	qxUntil(t, func() bool { return !s.Busy() })
+	if e.sessions.LookupActive(qxRoute) == s {
+		t.Fatal("expected a replacement session")
 	}
 }

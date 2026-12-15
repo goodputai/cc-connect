@@ -80,3 +80,31 @@ func TestSystemInitPermissionModePreservesRestrictions(t *testing.T) {
 		}
 	}
 }
+
+func TestTemporaryModeSessionIsolation(t *testing.T) {
+	for _, late := range []string{"", "acceptEdits", "plan", "default"} {
+		t.Run("init_"+late, func(t *testing.T) {
+			hot, other := &claudeSession{}, &claudeSession{}
+			hot.setPermissionMode("default")
+			other.setPermissionMode("acceptEdits")
+			restore, ok := hot.BeginTemporaryMode("dontAsk")
+			if !ok {
+				t.Fatal("failed to enter temporary mode")
+			}
+			if late != "" {
+				hot.handleSystem(map[string]any{"subtype": "init", "permissionMode": late})
+			}
+			if hot.permissionModeValue() != "dontAsk" || !hot.dontAsk.Load() || other.permissionModeValue() != "acceptEdits" || hot.SetLiveMode("default") {
+				t.Fatal("temporary session mode not isolated")
+			}
+			restore()
+			want := late
+			if want == "" {
+				want = "default"
+			}
+			if hot.permissionModeValue() != want || hot.dontAsk.Load() {
+				t.Fatalf("restored %q, want %q", hot.permissionModeValue(), want)
+			}
+		})
+	}
+}

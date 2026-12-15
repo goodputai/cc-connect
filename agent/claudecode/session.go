@@ -33,6 +33,8 @@ type claudeSession struct {
 	stdinMu         sync.Mutex
 	events          chan core.Event
 	sessionID       atomic.Value // stores string
+	modeMu          sync.Mutex   // serializes live changes, late init and temporary overrides
+	restoreMode     *string      // non-nil only for a scoped override
 	permissionMode  atomic.Value // stores string
 	autoApprove     atomic.Bool
 	acceptEditsOnly atomic.Bool
@@ -624,8 +626,16 @@ func (cs *claudeSession) handleSystem(raw map[string]any) {
 		if mode, _ := raw["permissionMode"].(string); mode != "" {
 			switch mode {
 			case "default", "acceptEdits", "plan", "auto", "bypassPermissions", "dontAsk":
-				cs.setPermissionMode(mode)
-				slog.Info("claudeSession: effective permission mode", "mode", mode)
+				cs.modeMu.Lock()
+				if cs.restoreMode != nil {
+					// Init reports the underlying process mode, not the
+					// temporary override belonging to the current input.
+					*cs.restoreMode = mode
+				} else {
+					cs.setPermissionMode(mode)
+				}
+				cs.modeMu.Unlock()
+				slog.Info("claudeSession: initialized permission mode", "mode", mode)
 			}
 		}
 	}
@@ -889,7 +899,10 @@ func (cs *claudeSession) handleControlRequest(raw map[string]any) {
 	toolName, _ := request["tool_name"].(string)
 	input, _ := request["input"].(map[string]any)
 
-	if cs.autoApprove.Load() {
+	// Take a single mode snapshot. Late initialization or turn completion
+	// must not mix policy decisions from two modes in one callback.
+	mode := cs.permissionModeValue()
+	if mode == "bypassPermissions" {
 		slog.Debug("claudeSession: auto-approving", "request_id", requestID, "tool", toolName)
 		_ = cs.RespondPermission(requestID, core.PermissionResult{
 			Behavior:     "allow",
@@ -897,7 +910,7 @@ func (cs *claudeSession) handleControlRequest(raw map[string]any) {
 		})
 		return
 	}
-	if cs.dontAsk.Load() {
+	if mode == "dontAsk" {
 		slog.Debug("claudeSession: auto-denying", "request_id", requestID, "tool", toolName)
 		_ = cs.RespondPermission(requestID, core.PermissionResult{
 			Behavior: "deny",
@@ -905,7 +918,7 @@ func (cs *claudeSession) handleControlRequest(raw map[string]any) {
 		})
 		return
 	}
-	if cs.acceptEditsOnly.Load() && isClaudeEditTool(toolName) {
+	if mode == "acceptEdits" && isClaudeEditTool(toolName) {
 		slog.Debug("claudeSession: auto-approving edit tool", "request_id", requestID, "tool", toolName)
 		_ = cs.RespondPermission(requestID, core.PermissionResult{
 			Behavior:     "allow",
@@ -920,7 +933,7 @@ func (cs *claudeSession) handleControlRequest(raw map[string]any) {
 		toolName:       toolName,
 		toolInput:      input,
 		cwd:            cs.workDir,
-		permissionMode: cs.permissionModeValue(),
+		permissionMode: mode,
 		transcriptPath: cs.transcriptPath(),
 	}
 	if decision, ok := cs.ccHooks.tryHook(cs.ctx, hctx); ok {
@@ -1127,9 +1140,34 @@ func (cs *claudeSession) setPermissionMode(mode string) {
 	cs.dontAsk.Store(mode == "dontAsk")
 }
 
+// BeginTemporaryMode keeps the launch default private to this process.
+func (cs *claudeSession) BeginTemporaryMode(mode string) (func(), bool) {
+	cs.modeMu.Lock()
+	defer cs.modeMu.Unlock()
+	previous := cs.permissionModeValue()
+	if !cs.setLiveModeLocked(mode) {
+		return nil, false
+	}
+	cs.restoreMode = &previous
+	return func() {
+		cs.modeMu.Lock()
+		defer cs.modeMu.Unlock()
+		if cs.restoreMode == &previous {
+			cs.setPermissionMode(previous)
+			cs.restoreMode = nil
+		}
+	}, true
+}
+
 func (cs *claudeSession) SetLiveMode(mode string) bool {
-	current, _ := cs.permissionMode.Load().(string)
-	if mode == "auto" || mode == "plan" || current == "auto" || current == "plan" {
+	cs.modeMu.Lock()
+	defer cs.modeMu.Unlock()
+	return cs.setLiveModeLocked(mode)
+}
+
+func (cs *claudeSession) setLiveModeLocked(mode string) bool {
+	current := cs.permissionModeValue()
+	if cs.restoreMode != nil || mode == "auto" || mode == "plan" || current == "auto" || current == "plan" {
 		return false
 	}
 	cs.setPermissionMode(mode)
