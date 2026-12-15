@@ -482,7 +482,7 @@ func (e *Engine) processRotationFailureQueue(state *interactiveState, session *S
 		return false
 	}
 	state.mu.Lock()
-	if state.stopped || len(state.pendingMessages) == 0 {
+	if e.drainCanceled() || state.stopped || len(state.pendingMessages) == 0 {
 		state.mu.Unlock()
 		e.rotationMu.Unlock()
 		return false
@@ -497,11 +497,7 @@ func (e *Engine) processRotationFailureQueue(state *interactiveState, session *S
 	if agent == nil {
 		agent, _ = e.sessionContextForKey(sm.KeyForSession(session.ID))
 	}
-	msg := &Message{Platform: q.msgPlatform, SessionKey: q.msgSessionKey, ChannelKey: q.channelKey, UserID: q.userID, UserName: q.userName,
-		Content: q.content, goalObjective: q.goalObjective, goalAuto: q.goalAuto, topicGoalSet: q.topicGoalSet, topicGoalGeneration: q.topicGoalGeneration, MessageID: q.messageID, Images: q.images, Files: q.files, FromVoice: q.fromVoice, UserMessageTimeMs: q.userMessageTimeMs, ReplyCtx: q.replyCtx}
-	if msg.SessionKey == "" {
-		msg.SessionKey = sm.KeyForSession(session.ID)
-	}
+	msg := q.foregroundMessage(sm.KeyForSession(session.ID))
 	e.processInteractiveMessageWith(q.platform, msg, session, agent, sm, key, workspace, msg.SessionKey)
 	return true
 }
@@ -511,7 +507,7 @@ func (e *Engine) processRotationFailureQueue(state *interactiveState, session *S
 func (e *Engine) releaseRotationReservation(session *Session, sm *SessionManager, key string) {
 	e.rotationMu.Lock()
 	route := sm.KeyForSession(session.ID)
-	if e.ctx.Err() != nil || sm.LookupActive(route) != session {
+	if e.drainCanceled() || sm.LookupActive(route) != session {
 		session.Unlock()
 		e.rotationMu.Unlock()
 		return

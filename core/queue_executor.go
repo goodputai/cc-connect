@@ -284,6 +284,10 @@ func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager
 		turnKey = key + "#queue:" + session.ID
 		defer func() {
 			engine.cleanupInteractiveState(turnKey)
+			if engine.drainCanceled() {
+				active.Unlock()
+				return
+			}
 			// Transfer accept's primary reservation directly to the drain.
 			// Releasing it here lets a new turn overtake queued timers.
 			// A stop report waits for runDone, not for those timers to finish.

@@ -545,6 +545,20 @@ type queuedMessage struct {
 	userMessageTimeMs   int64  // Feishu create_time ms (optional); see Message.UserMessageTimeMs
 }
 
+// foregroundMessage reconstructs a queued input that must start a backend.
+func (q queuedMessage) foregroundMessage(route string) *Message {
+	if q.msgSessionKey != "" {
+		route = q.msgSessionKey
+	}
+	return &Message{
+		Platform: q.msgPlatform, SessionKey: route, ChannelKey: q.channelKey,
+		UserID: q.userID, UserName: q.userName, Content: q.content, MessageID: q.messageID,
+		Images: q.images, Files: q.files, FromVoice: q.fromVoice, ReplyCtx: q.replyCtx,
+		UserMessageTimeMs: q.userMessageTimeMs, goalObjective: q.goalObjective, goalAuto: q.goalAuto,
+		topicGoalSet: q.topicGoalSet, topicGoalGeneration: q.topicGoalGeneration,
+	}
+}
+
 // interactiveState tracks a running interactive agent session and its permission state.
 type interactiveState struct {
 	queueTurn                *queueTurnObservation // guarded by mu
@@ -555,6 +569,7 @@ type interactiveState struct {
 	rotationOutcome          rotationTurnOutcome
 	rotationCandidate        bool
 	logicalSessionID         string
+	placeholder              bool       // created for queueing before the first backend starts
 	deferredMu               sync.Mutex // serializes steer/queue routing and queue cancellation
 	agentSession             AgentSession
 	lastTurnSucceeded        bool
@@ -3305,7 +3320,7 @@ func (e *Engine) queueMessageForBusySessionResult(p Platform, msg *Message, inte
 
 	// Allow queueing when agentSession is nil (session is starting up,
 	// issue #565). Only reject if the session was established and died.
-	if state.agentSession != nil && !state.agentSession.Alive() {
+	if (state.placeholder && state.stopped) || (state.agentSession != nil && !state.agentSession.Alive()) {
 		return busyQueueRejected
 	}
 
@@ -3378,6 +3393,7 @@ func (e *Engine) ensureInteractiveStateForQueueing(key string, p Platform, reply
 	defer e.interactiveMu.Unlock()
 	if _, ok := e.interactiveStates[key]; !ok {
 		e.interactiveStates[key] = &interactiveState{
+			placeholder:      true,
 			platform:         p,
 			replyCtx:         replyCtx,
 			eventsNeedResync: true,
@@ -3385,17 +3401,73 @@ func (e *Engine) ensureInteractiveStateForQueueing(key string, p Platform, reply
 	}
 }
 
+func (e *Engine) drainCanceled() bool {
+	return e.ctx != nil && e.ctx.Err() != nil
+}
+
 // drainOrphanedQueue is called when a message was queued but the drain loop
 // has already exited. It processes all pending messages in the state, similar
 // to the drain loop in processInteractiveMessageWith but as a standalone
 // goroutine.
 func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, interactiveKey string, agent Agent, workspaceDir string) {
-	defer e.topicIdle(sessions.KeyForSession(session.ID))
+	if e.drainCanceled() {
+		session.Unlock()
+		return
+	}
+
+	// A side turn reserves a Session, not the route forever. Read the map
+	// before checking ownership: /new can replace both while the patrol runs.
+	e.interactiveMu.Lock()
+	state := e.interactiveStates[interactiveKey]
+	route := sessions.KeyForSession(session.ID)
+	if route != "" && sessions.LookupActive(route) != session {
+		e.interactiveMu.Unlock()
+		session.Unlock()
+		return
+	}
+	if state != nil {
+		state.mu.Lock()
+		if state.stopped || (state.logicalSessionID != "" && state.logicalSessionID != session.ID) || e.drainCanceled() {
+			state.mu.Unlock()
+			e.interactiveMu.Unlock()
+			session.Unlock()
+			return
+		}
+		if state.placeholder && state.agentSession == nil && len(state.pendingMessages) == 0 {
+			delete(e.interactiveStates, interactiveKey)
+			state.mu.Unlock()
+			state = nil
+		}
+	}
+	if state == nil {
+		e.interactiveMu.Unlock()
+		// Recheck pending rotations and arrivals atomically with the unlock.
+		e.releaseRotationReservation(session, sessions, interactiveKey)
+		return
+	}
+	backend := state.agentSession
+	if state.placeholder && backend == nil {
+		// Transfer the reservation and first message to the normal start
+		// path. Leave the tail in place for adoptPendingFromPlaceholder.
+		q := state.pendingMessages[0]
+		state.pendingMessages = state.pendingMessages[1:]
+		state.mu.Unlock()
+		e.interactiveMu.Unlock()
+		msg := q.foregroundMessage(route)
+		msg.queuePlaceholder = state
+		e.processInteractiveMessageWith(q.platform, msg, session, agent, sessions, interactiveKey, workspaceDir, msg.SessionKey)
+		return
+	}
+	recovering := state.rotationRecovery && len(state.pendingMessages) > 0
+	state.mu.Unlock()
+	e.interactiveMu.Unlock()
+
+	defer e.topicIdle(route)
 	unlocked := false
 	defer func() {
 		if !unlocked {
 			e.rotationMu.Lock()
-			if op, ok := sessions.PendingRotation(sessions.KeyForSession(session.ID), session.ID); ok {
+			if op, ok := sessions.PendingRotation(route, session.ID); ok {
 				if err := sessions.FinishRotation(op.RequestID, "FAILED", "turn ended before final reply confirmation"); err != nil {
 					slog.Error("rotation early-return receipt", "error", err)
 				}
@@ -3405,24 +3477,10 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 		}
 	}()
 
-	e.interactiveMu.Lock()
-	state, hasState := e.interactiveStates[interactiveKey]
-	e.interactiveMu.Unlock()
-
-	var backend AgentSession
-	recovering := false
-	if hasState && state != nil {
-		state.mu.Lock()
-		backend = state.agentSession // cleanup can clear this while the session is reserved
-		recovering = state.rotationRecovery && !state.stopped && len(state.pendingMessages) > 0
-		state.mu.Unlock()
-	}
 	// A dead process whose queue was retained for --resume is recovered by
 	// drainPendingMessages; only drop when there is nothing to recover.
 	if !recovering && (backend == nil || !backend.Alive()) {
-		if hasState && state != nil {
-			e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent session ended"))
-		}
+		e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent session ended"))
 		return
 	}
 
@@ -3932,7 +3990,8 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	}
 	var state *interactiveState
 	if run == nil || !run.cancelled.Load() {
-		state = e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey, interactiveStartOptions{Expected: msg.rotationState})
+		opts := interactiveStartOptions{Expected: msg.rotationState, Placeholder: msg.queuePlaceholder}
+		state = e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey, opts)
 	}
 	if run != nil {
 		if run.cancelled.Load() {
@@ -4052,6 +4111,10 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	// EventPermissionRequest while blocked — the event loop must run in parallel.
 	sendDone := make(chan error, 1)
 	go func() {
+		if msg.queuePlaceholder != nil && e.drainCanceled() {
+			sendDone <- e.ctx.Err()
+			return
+		}
 		if as == nil {
 			sendDone <- fmt.Errorf("agent session became nil")
 			return
@@ -4065,7 +4128,9 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 				err = e.sendGoalForState(state, as, msg.Content, p, msg.ReplyCtx)
 			}
 			state.goalControlMu.Unlock()
-			msg.goalStarted()
+			if msg.goalStarted != nil {
+				msg.goalStarted()
+			}
 		} else {
 			err = sendForegroundMessage(state, as, promptContent, msg.MessageID, msg.Images, msg.Files)
 		}
@@ -4309,9 +4374,10 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 // When agentOverride is non-nil it is used instead of e.agent to start the session.
 // ccSessionKey, when non-empty, is used for CC_SESSION_KEY env injection; otherwise sessionKey is used.
 type interactiveStartOptions struct {
-	Expected   *interactiveState
-	GoalQuery  bool
-	ResumeOnly bool // preserve the expected placeholder and saved ID if recovery fails
+	Placeholder *interactiveState
+	Expected    *interactiveState
+	GoalQuery   bool
+	ResumeOnly  bool // preserve the expected placeholder and saved ID if recovery fails
 }
 
 // Goal queries preserve the saved ID; rotation starts can require a specific state generation.
@@ -4329,6 +4395,12 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 	defer e.interactiveMu.Unlock()
 
 	state, ok := e.interactiveStates[sessionKey]
+	// A lifecycle command may have removed the placeholder after the
+	// dequeue. Never recycle or adopt the replacement's backend or queue.
+	if expected := options.Placeholder; expected != nil &&
+		(state != expected || state.isStopped() || sessions.LookupActive(ccSessionKey) != session) {
+		return nil, nil
+	}
 	if options.ResumeOnly {
 		if state == nil || state != options.Expected {
 			return nil, errors.New("the stopped session is no longer active")
@@ -4590,6 +4662,9 @@ func (e *Engine) cleanupInteractiveState(sessionKey string, expected ...*interac
 		state.mu.Lock()
 		agentSession = state.agentSession
 		state.agentSession = nil
+		if state.placeholder {
+			state.markStoppedLocked()
+		}
 		if state.agentSessionIdleCancel != nil {
 			state.agentSessionIdleCancel()
 			state.agentSessionIdleCancel = nil
@@ -6536,6 +6611,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Check for queued messages — if present, continue the event loop
 			// for the next turn instead of returning.
 			state.mu.Lock()
+			if e.drainCanceled() {
+				state.mu.Unlock()
+				return
+			}
 			droppedStale := 0
 			for len(state.pendingMessages) > 0 && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
 				state.pendingMessages = state.pendingMessages[1:]
@@ -6584,6 +6663,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 				}
 
+				if e.drainCanceled() {
+					return
+				}
 				restartKey := queued.msgSessionKey
 				if restartKey == "" {
 					restartKey = sessionKey
@@ -6613,15 +6695,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 				nextSend := make(chan error, 1)
 				go func() {
-					if as == nil {
-						nextSend <- fmt.Errorf("agent session became nil")
-						return
-					}
-					if queued.goalObjective {
-						nextSend <- e.sendQueuedGoal(state, as, queued.goalSeq, queued.content, queued.platform, queued.replyCtx, queued)
-					} else {
-						nextSend <- sendForegroundMessage(state, as, queuedPrompt, queued.messageID, queued.images, queued.files)
-					}
+					nextSend <- e.sendQueuedInput(state, as, queued, queuedPrompt)
 				}()
 				pendingSend = nextSend
 				recoveryInput = newHistoryRecoveryInput(queued.goalObjective, queuedPrompt, queued.images, queued.files)
@@ -6964,6 +7038,21 @@ func (e *Engine) notifyDroppedQueuedMessages(state *interactiveState, reason err
 	}
 }
 
+// Check cancellation in the sending goroutine as well: shutdown can
+// start between dequeue and scheduling the backend write.
+func (e *Engine) sendQueuedInput(state *interactiveState, as AgentSession, q queuedMessage, prompt string) error {
+	if e.drainCanceled() {
+		return e.ctx.Err()
+	}
+	if as == nil {
+		return fmt.Errorf("agent session became nil")
+	}
+	if q.goalObjective {
+		return e.sendQueuedGoal(state, as, q.goalSeq, q.content, q.platform, q.replyCtx, q)
+	}
+	return sendForegroundMessage(state, as, prompt, q.messageID, q.images, q.files)
+}
+
 // drainPendingMessages processes all queued messages in the state's pendingMessages
 // queue. It atomically unlocks the session when the queue is empty (while holding
 // state.mu) to close the race window between "queue empty" and "session unlocked".
@@ -6971,6 +7060,9 @@ func (e *Engine) notifyDroppedQueuedMessages(state *interactiveState, reason err
 func (e *Engine) drainPendingMessages(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string) bool {
 	rotationTried := false
 	for {
+		if e.drainCanceled() {
+			return false
+		}
 		// Checked every iteration: a queued turn below can lose its agent process
 		// (external kill), which retains the queue for a --resume'd process.
 		state.mu.Lock()
@@ -7007,7 +7099,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 				"dropped", droppedStale,
 			)
 		}
-		if len(state.pendingMessages) == 0 {
+		if e.drainCanceled() || len(state.pendingMessages) == 0 {
 			session.Unlock()
 			state.mu.Unlock()
 			e.rotationMu.Unlock()
@@ -7052,6 +7144,10 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		// locked (every later message/cron/timer then sees "is busy").
 		e.stopUnsolicitedReader(state)
 		e.drainAgentEvents(state, session, sessions, sessionKey)
+		// Stopping the reader can block while the engine shuts down.
+		if e.drainCanceled() {
+			return false
+		}
 
 		session.AddHistory("user", queued.content)
 
@@ -7066,15 +7162,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		state.mu.Unlock()
 		sendDone := make(chan error, 1)
 		go func() {
-			if as == nil {
-				sendDone <- fmt.Errorf("agent session became nil")
-				return
-			}
-			if queued.goalObjective {
-				sendDone <- e.sendQueuedGoal(state, as, queued.goalSeq, queued.content, queued.platform, queued.replyCtx, queued)
-			} else {
-				sendDone <- sendForegroundMessage(state, as, prompt, queued.messageID, queued.images, queued.files)
-			}
+			sendDone <- e.sendQueuedInput(state, as, queued, prompt)
 		}()
 
 		var stopTyping func()
