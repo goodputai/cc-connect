@@ -106,9 +106,12 @@ func (e *Engine) topicDeliveryFinished(state *interactiveState) {
 	state.mu.Lock()
 	w := state.topicWork
 	state.mu.Unlock()
-	if w == nil {
-		return
+	if w != nil {
+		w.ackDelivery()
 	}
+}
+
+func (w *topicWorkWatcher) ackDelivery() {
 	if progress, ok := w.as.(NativeTurnProgress); ok {
 		completed, _ := progress.NativeTurnProgress()
 		for {

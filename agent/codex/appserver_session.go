@@ -24,6 +24,7 @@ type rpcResponseEnvelope struct {
 	failure   error // local transport rejection, never decoded from the wire
 	completed bool
 	accepted  bool            // matched a started notification before the RPC response
+	canceled  bool            // explicit cancellation won this ID, not a later Close
 	ID        any             `json:"id"`
 	Result    json.RawMessage `json:"result"`
 	Error     *rpcError       `json:"error"`
@@ -1276,6 +1277,10 @@ func (s *appServerSession) handleResponse(resp rpcResponseEnvelope) {
 			} else if fresh, err := s.beginTurn(result.Turn.ID); err != nil {
 				// This is a response to a written request, not a safe local retry.
 				resp.failure = errors.New(err.Error())
+			} else if !fresh && req.turnID == "" {
+				// A completion before the reply is valid only for this request's
+				// own bound turn. A previous request's ID cannot start a new turn.
+				resp.failure = errors.New("invalid turn/start response: recycled turn id")
 			} else {
 				started = fresh
 			}
@@ -2271,7 +2276,7 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 	if resp.Error != nil {
 		resp.failure = errors.New(strings.TrimSpace(resp.Error.Message))
 	} else if resp.failure != nil && method == "turn/steer" {
-		return uncertainDelivery{resp.failure}
+		resp.failure = uncertainDelivery{resp.failure}
 	}
 	if resp.failure == nil && out != nil {
 		if err := json.Unmarshal(resp.Result, out); err != nil {
@@ -2280,11 +2285,11 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 	}
 	if resp.failure != nil {
 		if resp.completed {
-			return completedTurnError{resp.failure}
+			resp.failure = completedTurnError{resp.failure}
+		} else if resp.accepted {
+			resp.failure = acceptedTurnError{resp.failure}
 		}
-		if resp.accepted {
-			return acceptedTurnError{resp.failure}
-		}
+		return settledRPCError{error: resp.failure, canceled: resp.canceled}
 	}
 	return resp.failure
 }

@@ -20,6 +20,15 @@ type acceptedTurnError struct{ error }
 func (acceptedTurnError) TurnAccepted() bool { return true }
 func (e acceptedTurnError) Unwrap() error    { return e.error }
 
+// Preserve the disposition of this ID after it leaves the pending table.
+// Later changes to the transport must not rewrite a settled batch.
+type settledRPCError struct {
+	error
+	canceled bool
+}
+
+func (e settledRPCError) Unwrap() error { return e.error }
+
 // A lost acknowledgement is not a refusal. Neither the engine nor the
 // deferred worker can safely send the same text to another turn.
 type uncertainDelivery struct{ error }
@@ -80,7 +89,7 @@ func (s *appServerSession) endTransport(err error, id int64, fatal bool) {
 	for key, req := range s.pending {
 		if fatal || key == id {
 			delete(s.pending, key)
-			req.ch <- rpcResponseEnvelope{ID: key, failure: err, completed: req.completed}
+			req.ch <- rpcResponseEnvelope{ID: key, failure: err, completed: req.completed, canceled: canceled}
 		}
 	}
 	s.pendingMu.Unlock()

@@ -85,12 +85,13 @@ func (e *Engine) drainFailedTransport(state *interactiveState, as AgentSession, 
 	}
 	state.mu.Lock()
 	current := !state.stopped && state.agentSession == as
+	target := sendTarget{platform: state.platform, replyCtx: state.replyCtx}
 	state.mu.Unlock()
 	if !current || e.ctx.Err() != nil {
 		return true
 	}
 	e.notifyDroppedQueuedMessages(state, err)
-	e.consumeBackgroundEvents(e.ctx, state, as, session, sm, key, workspace, true)
+	e.consumeBackgroundEvents(e.ctx, state, as, session, sm, key, workspace, true, target)
 	return true
 }
 

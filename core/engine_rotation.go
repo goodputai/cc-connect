@@ -64,11 +64,15 @@ func (e *Engine) SetRotationAlertCommand(argv []string) {
 	}
 }
 
-func (e *Engine) notifyRotationFailure(state *interactiveState, ccKey string, op RotationOperation, reason string) {
+// Preserve the no-wake decision even if a new native result is acknowledged
+// while the candidate is being discarded or the failure notice is sent.
+type noticeOnlyRotationError struct{ error }
+
+func (err noticeOnlyRotationError) Unwrap() error { return err.error }
+
+func (e *Engine) notifyRotationFailure(target sendTarget, ccKey string, op RotationOperation, reason string) {
 	text := e.i18n.Tf(MsgRotationFailed, reason)
-	state.mu.Lock()
-	p, rc := state.platform, state.replyCtx
-	state.mu.Unlock()
+	p, rc := target.platform, target.replyCtx
 	if p != nil {
 		if err := p.Send(e.ctx, rc, text); err != nil {
 			slog.Error("rotation failure notice failed; retrying", "request_id", op.RequestID, "error", err)
@@ -86,15 +90,17 @@ func (e *Engine) notifyRotationFailure(state *interactiveState, ccKey string, op
 // source conversation: a plain notice in the chat (retried once), the optional
 // alert command, and a wake-up message queued at the front of the source FIFO
 // so the agent continues instead of waiting for a handoff that never arrives.
-func (e *Engine) reportRotationFailure(state *interactiveState, ccKey string, op RotationOperation, reason string) {
-	e.notifyRotationFailure(state, ccKey, op, reason)
+func (e *Engine) reportRotationFailure(state *interactiveState, ccKey string, op RotationOperation, cause error) {
 	state.mu.Lock()
 	p, rc := state.platform, state.replyCtx
 	state.mu.Unlock()
+	reason := cause.Error()
+	e.notifyRotationFailure(sendTarget{platform: p, replyCtx: rc}, ccKey, op, reason)
+	var noticeOnly noticeOnlyRotationError
 	// A synthetic foreground wake would take the reader away from a native
 	// successor, or try to resume a transport whose remaining frames belong
 	// to the previous reader. The platform notice above is sufficient here.
-	if nativeTurnOutstanding(state) || failedTurnTransport(state) {
+	if errors.As(cause, &noticeOnly) || nativeTurnOutstanding(state) || failedTurnTransport(state) {
 		return
 	}
 	wake := fmt.Sprintf("[cc-connect] session switch failed (request_id=%s): %s. Your current conversation was kept and the handoff was NOT delivered to a new session. Continue the work here; run `cc-connect session new --handoff` again if you still need a fresh session.\n[cc-connect] 会话切换失败（request_id=%s）：%s。当前会话已保留，交接没有投递到新会话。请在本会话继续工作；仍需换新就重新执行 cc-connect session new --handoff。", op.RequestID, reason, op.RequestID, reason)
@@ -227,7 +233,7 @@ func (e *Engine) dispatchReservedRotation(old *Session, sm *SessionManager, key,
 	_, err := e.runLatestRotation(state, old, sm, key, route, op)
 	if err != nil && err != ErrRotationStale {
 		slog.Error("session rotation failed", "request_id", op.RequestID, "error", err)
-		e.reportRotationFailure(state, route, op, err.Error())
+		e.reportRotationFailure(state, route, op, err)
 	}
 	updated, _ := sm.Rotation(op.RequestID)
 	return updated, err
@@ -245,19 +251,24 @@ func (e *Engine) finishScheduledRotation(state *interactiveState, old *Session, 
 	state.mu.Lock()
 	outcome := state.rotationOutcome
 	state.mu.Unlock()
-	if !outcome.Complete || !outcome.Delivered || nativeTurnOutstanding(state) {
+	outstanding := nativeTurnOutstanding(state)
+	if !outcome.Complete || !outcome.Delivered || outstanding {
 		reason := "turn or final reply delivery was not confirmed; old conversation retained"
 		if err := sm.FinishRotation(op.RequestID, "FAILED", reason); err != nil {
 			slog.Error("rotation failure receipt", "error", err)
 		}
-		e.reportRotationFailure(state, ccKey, op, reason)
+		cause := errors.New(reason)
+		if outstanding {
+			cause = noticeOnlyRotationError{cause}
+		}
+		e.reportRotationFailure(state, ccKey, op, cause)
 		return false
 	}
 	committed, err := e.runLatestRotation(state, old, sm, key, ccKey, op)
 
 	if err != nil {
 		slog.Error("session rotation failed", "request_id", op.RequestID, "error", err)
-		e.reportRotationFailure(state, ccKey, op, err.Error())
+		e.reportRotationFailure(state, ccKey, op, err)
 	}
 	return committed
 }
@@ -298,6 +309,13 @@ func (e *Engine) performRotation(state *interactiveState, old *Session, sm *Sess
 			slog.Error("rotation failure receipt", "error", saveErr)
 		}
 		if guarded && !sealed {
+			progress, tracks := source.(NativeTurnProgress)
+			if errors.Is(err, ErrRotationNativeBusy) || !source.Alive() || !tracks {
+				return false, noticeOnlyRotationError{err}
+			}
+			if completed, running := progress.NativeTurnProgress(); running || completed > acked {
+				return false, noticeOnlyRotationError{err}
+			}
 			return false, err
 		}
 		e.rotationMu.Lock()
@@ -524,6 +542,15 @@ func (e *Engine) processRotationFailureQueue(state *interactiveState, session *S
 		e.rotationMu.Unlock()
 		return false
 	}
+	if err := transportFailure(state.agentSession); err != nil {
+		batch := state.pendingMessages
+		state.pendingMessages = nil
+		state.mu.Unlock()
+		e.rotationMu.Unlock()
+		e.releaseRotationReservation(session, sm, key)
+		e.notifyDroppedBatch(batch, err)
+		return true
+	}
 	q := state.pendingMessages[0]
 	state.pendingMessages = state.pendingMessages[1:]
 	state.rotationRecovery = false
@@ -702,7 +729,7 @@ func nativeTurnOutstanding(state *interactiveState) bool {
 
 // A failed native reply must fail its reservation before acknowledging the
 // event. The session can still be locked by the foreground owner here.
-func (e *Engine) rejectNativeRotation(state *interactiveState, as AgentSession, session *Session, sm *SessionManager, key string) bool {
+func (e *Engine) rejectNativeRotation(state *interactiveState, as AgentSession, session *Session, sm *SessionManager, key string, done bool, target sendTarget) bool {
 	if _, ok := as.(turnTransport); !ok {
 		return false
 	}
@@ -711,6 +738,7 @@ func (e *Engine) rejectNativeRotation(state *interactiveState, as AgentSession, 
 	op, pending := sm.PendingRotation(route, session.ID)
 	state.mu.Lock()
 	current := !state.stopped && state.agentSession == as
+	watcher := state.topicWork
 	if current {
 		state.rotationOutcome.Delivered = false
 	}
@@ -722,9 +750,14 @@ func (e *Engine) rejectNativeRotation(state *interactiveState, as AgentSession, 
 			slog.Error("native rotation failure receipt", "error", err)
 		}
 	}
+	// A concurrent registration must see both the failure and the ack, or
+	// neither. Otherwise it could wait for a delivery that already finished.
+	if done && watcher != nil && watcher.as == as {
+		watcher.ackDelivery()
+	}
 	e.rotationMu.Unlock()
 	if failed {
-		e.notifyRotationFailure(state, route, op, reason)
+		e.notifyRotationFailure(target, route, op, reason)
 	}
 	return true
 }

@@ -4840,6 +4840,7 @@ func (e *Engine) startUnsolicitedReader(state *interactiveState, session *Sessio
 	// without synchronisation is a data race.
 	state.mu.Lock()
 	agentSession := state.agentSession
+	target := sendTarget{platform: state.platform, replyCtx: state.replyCtx}
 	state.mu.Unlock()
 	if agentSession == nil {
 		return
@@ -4853,19 +4854,22 @@ func (e *Engine) startUnsolicitedReader(state *interactiveState, session *Sessio
 	state.unsolicitedDone = done
 	state.mu.Unlock()
 
-	go e.runUnsolicitedReader(ctx, cancel, done, state, agentSession, session, sessions, sessionKey, workspaceDir)
+	go e.runUnsolicitedReader(ctx, cancel, done, state, agentSession, session, sessions, sessionKey, workspaceDir, target)
 }
 
 // runUnsolicitedReader is the goroutine body for the unsolicited event reader.
 // agentSession is captured by the caller so we don't race with
 // cleanupInteractiveState nilling state.agentSession.
-func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.CancelFunc, done chan struct{}, state *interactiveState, agentSession AgentSession, session *Session, sessions *SessionManager, sessionKey string, workspaceDir string) {
+func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.CancelFunc, done chan struct{}, state *interactiveState, agentSession AgentSession, session *Session, sessions *SessionManager, sessionKey string, workspaceDir string, target sendTarget) {
 	defer close(done)
 	defer cancel()
-	e.consumeBackgroundEvents(ctx, state, agentSession, session, sessions, sessionKey, workspaceDir, false)
+	e.consumeBackgroundEvents(ctx, state, agentSession, session, sessions, sessionKey, workspaceDir, false, target)
 }
 
-func (e *Engine) consumeBackgroundEvents(ctx context.Context, state *interactiveState, agentSession AgentSession, session *Session, sessions *SessionManager, sessionKey, workspaceDir string, draining bool) {
+func (e *Engine) consumeBackgroundEvents(ctx context.Context, state *interactiveState, agentSession AgentSession, session *Session, sessions *SessionManager, sessionKey, workspaceDir string, draining bool, target sendTarget) {
+	// A transport may die between the foreground handoff and the first
+	// background read. Its tail belongs to the target captured at handoff.
+	_, fixedTarget := agentSession.(turnTransport)
 	events := agentSession.Events()
 	stop := state.stopSignal()
 
@@ -4917,8 +4921,7 @@ func (e *Engine) consumeBackgroundEvents(ctx context.Context, state *interactive
 		e.scheduleAgentSessionIdleClose(sessionKey, state)
 
 		if done {
-			if !delivered && e.rejectNativeRotation(state, agentSession, session, sessions, sessionKey) {
-				e.topicDeliveryFinished(state)
+			if !delivered && e.rejectNativeRotation(state, agentSession, session, sessions, sessionKey, true, target) {
 				return
 			}
 			e.topicDeliveryFinished(state)
@@ -4986,10 +4989,12 @@ func (e *Engine) consumeBackgroundEvents(ctx context.Context, state *interactive
 					"session", sessionKey)
 			}
 
-			state.mu.Lock()
-			p := state.platform
-			replyCtx := state.replyCtx
-			state.mu.Unlock()
+			p, replyCtx := target.platform, target.replyCtx
+			if !fixedTarget {
+				state.mu.Lock()
+				p, replyCtx = state.platform, state.replyCtx
+				state.mu.Unlock()
+			}
 
 			switch event.Type {
 			case EventGoal:
@@ -5121,7 +5126,7 @@ func (e *Engine) consumeBackgroundEvents(ctx context.Context, state *interactive
 				}
 				state.mu.Unlock()
 				if !draining && transportFailure(agentSession) != nil {
-					e.rejectNativeRotation(state, agentSession, session, sessions, sessionKey)
+					e.rejectNativeRotation(state, agentSession, session, sessions, sessionKey, false, target)
 				}
 				return
 			}
@@ -7056,6 +7061,10 @@ func (e *Engine) notifyDroppedQueuedMessages(state *interactiveState, reason err
 	remaining := state.pendingMessages
 	state.pendingMessages = nil
 	state.mu.Unlock()
+	e.notifyDroppedBatch(remaining, reason)
+}
+
+func (e *Engine) notifyDroppedBatch(remaining []queuedMessage, reason error) {
 	for _, q := range remaining {
 		e.send(q.platform, q.replyCtx, fmt.Sprintf(e.i18n.T(MsgError), reason))
 	}
@@ -7066,7 +7075,7 @@ func (e *Engine) notifyDroppedQueuedMessages(state *interactiveState, reason err
 // state.mu) to close the race window between "queue empty" and "session unlocked".
 // Returns true if the session was unlocked by this call.
 func (e *Engine) drainPendingMessages(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string) bool {
-	rotationTried := false
+	var triedRequest string
 	for {
 		// Checked every iteration: a queued turn below can lose its agent process
 		// (external kill), which retains the queue for a --resume'd process.
@@ -7077,20 +7086,32 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			return true
 		}
 		e.rotationMu.Lock()
-		if _, pending := sessions.PendingRotation(sessions.KeyForSession(session.ID), session.ID); pending && !rotationTried {
+		route := sessions.KeyForSession(session.ID)
+		if op, pending := sessions.PendingRotation(route, session.ID); pending && op.RequestID != triedRequest {
+			triedRequest = op.RequestID
 			e.rotationMu.Unlock()
-			if e.finishScheduledRotation(state, session, sessions, sessionKey, state.workspaceDir, sessions.KeyForSession(session.ID)) {
+			if e.finishScheduledRotation(state, session, sessions, sessionKey, state.workspaceDir, route) {
 				session.Unlock()
 				return true
 			}
-			rotationTried = true
-			e.rotationMu.Lock()
+			// Another request can register during the failure notification.
+			// Recheck its ID under rotationMu before relinquishing this lock.
+			continue
 		}
 		state.mu.Lock()
 		if len(state.pendingMessages) == 0 {
 			session.Unlock()
 			state.mu.Unlock()
 			e.rotationMu.Unlock()
+			return true
+		}
+		if err := transportFailure(state.agentSession); err != nil {
+			batch := state.pendingMessages
+			state.pendingMessages = nil
+			session.Unlock()
+			state.mu.Unlock()
+			e.rotationMu.Unlock()
+			e.notifyDroppedBatch(batch, err)
 			return true
 		}
 		droppedStale := 0

@@ -5,10 +5,223 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+type transferPlatform struct {
+	replyCtxRecordingPlatform
+	stop func()
+}
+
+func (p *transferPlatform) StartTyping(context.Context, any) func() { return p.stop }
+func TestTransportHandoffReplyContext(t *testing.T) {
+	for _, failed := range []bool{true, false} {
+		t.Run(map[bool]string{true: "failure", false: "reservation"}[failed], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e, state, session, wire, _ := wireEngine(t)
+				a := &rotationWire{stoppedWire: wire}
+				p := &transferPlatform{}
+				p.n = "test"
+				state.platform = p
+				state.agentSession = a
+				state.topicWork = &topicWorkWatcher{as: a, wake: make(chan struct{}, 1)}
+				session.SetAgentSessionID(a.CurrentSessionID(), e.agent.Name())
+				if !session.TryLock() {
+					t.Fatal("session lock")
+				}
+				state.pendingMessages = []queuedMessage{{platform: p, replyCtx: "Q", content: "pending", goalObjective: true, msgSessionKey: wireKey}}
+				first := Event{Type: EventResult, Done: true, Content: "A"}
+				if failed {
+					first = Event{Type: EventError, Done: true, Error: errors.New("A failed")}
+				} else {
+					if _, err := e.sessions.PrepareRotation(wireKey, session.ID, "req", "switch", "next"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				p.stop = func() { a.completed = 2; close(a.done) }
+				a.completed = 1
+				a.events <- first
+				e.processInteractiveMessageWith(p, &Message{SessionKey: wireKey, MessageID: "A", Content: "go", ReplyCtx: "A", Platform: p.Name()}, session, e.agent, e.sessions, wireKey, "", wireKey)
+				// The transport has stopped while the overflow sender still holds B.
+				a.events <- Event{Type: EventResult, Done: true, Content: "B-tail"}
+				close(a.events)
+				synctest.Wait()
+				var got, refused int
+				for _, ev := range p.recordedEvents() {
+					if strings.Contains(ev.content, "B-tail") {
+						got++
+						if ev.replyCtx != "A" {
+							t.Errorf("B delivered to %v", ev.replyCtx)
+						}
+					} else if ev.replyCtx == "Q" {
+						refused++
+					}
+				}
+				if got != 1 || refused != 1 || session.Busy() {
+					t.Fatalf("tail=%d refused=%d calls=%v", got, refused, p.recordedEvents())
+				}
+			})
+		})
+	}
+}
+
+type countWire struct {
+	*rotationWire
+	sends int
+}
+
+func (a *countWire) Send(string, string, []ImageAttachment, []FileAttachment) error {
+	a.sends++
+	return errors.New("unexpected wake")
+}
+
+func TestTransportRotationDeliveredDuringPreparation(t *testing.T) {
+	for _, failStart := range []bool{true, false} {
+		t.Run(map[bool]string{true: "candidate_failed", false: "seal_refused"}[failStart], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e, state, session, wire, p := wireEngine(t)
+				a := &countWire{rotationWire: &rotationWire{stoppedWire: wire}}
+				session.SetAgentSessionID(a.CurrentSessionID(), e.agent.Name())
+				state.agentSession = a
+				state.topicWork = &topicWorkWatcher{as: a, wake: make(chan struct{}, 1)}
+				state.agent = &preparingAgent{prepare: func() (AgentSession, error) {
+					a.completed = 1
+					a.events <- Event{Type: EventResult, Content: "delivered B", Done: true}
+					synctest.Wait()
+					if failStart {
+						return nil, errors.New("start failed")
+					}
+					return &stubAgentSession{}, nil
+				}}
+				e.startUnsolicitedReader(state, session, e.sessions, wireKey, "")
+				synctest.Wait()
+				op, err := e.ScheduleRotation(RotateRequest{SessionKey: wireKey, ExpectedSessionID: session.ID, RequestID: "R", Handoff: "next"})
+				synctest.Wait()
+				if err == nil || op.Status != "FAILED" || a.sends != 0 || len(state.pendingMessages) != 0 || e.sessions.LookupActive(wireKey) != session || session.Busy() || strings.Count(strings.Join(p.getSent(), ""), "delivered B") != 1 {
+					t.Fatalf("op=%s err=%v extra sends=%d pending=%d", op.Status, err, a.sends, len(state.pendingMessages))
+				}
+			})
+		})
+	}
+}
+
+func TestTransportDeadReservationQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, state, session, wire, p := wireEngine(t)
+		calls := 0
+		state.agent = &preparingAgent{prepare: func() (AgentSession, error) { calls++; return nil, errors.New("unexpected restart") }}
+		if !session.TryLock() {
+			t.Fatal("session lock")
+		}
+		close(wire.done)
+		close(wire.events)
+		state.pendingMessages = []queuedMessage{{platform: p, replyCtx: "Q", content: "queued", msgSessionKey: wireKey}}
+		e.releaseRotationReservation(session, e.sessions, wireKey)
+		synctest.Wait()
+		if calls != 0 || session.Busy() || len(state.pendingMessages) != 0 || len(p.getSent()) != 1 {
+			t.Fatalf("restarts=%d busy=%v results=%v", calls, session.Busy(), p.getSent())
+		}
+	})
+}
+
+type failureNoticeGate struct {
+	stubPlatformEngine
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func (p *failureNoticeGate) Send(ctx context.Context, rc any, text string) error {
+	if strings.Contains(text, "native reply delivery") || strings.Contains(text, "turn or final reply delivery") {
+		p.once.Do(func() { close(p.entered) })
+		<-p.release
+	}
+	return p.stubPlatformEngine.Send(ctx, rc, text)
+}
+
+func TestTransportRotationDuringFailureNotice(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, state, session, wire, _ := wireEngine(t)
+		a := &rotationWire{stoppedWire: wire}
+		p := &failureNoticeGate{entered: make(chan struct{}), release: make(chan struct{})}
+		p.n = "test"
+		state.platform = p
+		state.agentSession = a
+		state.topicWork = &topicWorkWatcher{as: a, wake: make(chan struct{}, 1)}
+		state.agent = &preparingAgent{prepare: func() (AgentSession, error) { return &stubAgentSession{}, nil }}
+		if _, err := e.sessions.PrepareRotation(wireKey, session.ID, "R1", "switch", "next"); err != nil {
+			t.Fatal(err)
+		}
+		a.completed = 1
+		a.events <- Event{Type: EventError, Done: true, Error: errors.New("failed")}
+		e.startUnsolicitedReader(state, session, e.sessions, wireKey, "")
+		synctest.Wait()
+		select {
+		case <-p.entered:
+		default:
+			t.Fatal("missing failure notice")
+		}
+		go func() {
+			_, _ = e.ScheduleRotation(RotateRequest{SessionKey: wireKey, ExpectedSessionID: session.ID, RequestID: "R2", Handoff: "retry"})
+		}()
+		synctest.Wait()
+		close(p.release)
+		synctest.Wait()
+		op1, _ := e.sessions.Rotation("R1")
+		op2, err := e.sessions.Rotation("R2")
+		if err != nil || op1.Status != "FAILED" || op2.Status == "SCHEDULED" {
+			t.Errorf("old=%s new=%s err=%v", op1.Status, op2.Status, err)
+		}
+		e.cancel()
+		synctest.Wait()
+	})
+}
+func TestTransportRotationReplacementWhileLocked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, state, session, wire, _ := wireEngine(t)
+		a := &rotationWire{stoppedWire: wire}
+		p := &failureNoticeGate{entered: make(chan struct{}), release: make(chan struct{})}
+		p.n = "test"
+		state.platform = p
+		state.agentSession = a
+		state.topicWork = &topicWorkWatcher{as: a, wake: make(chan struct{}, 1)}
+		state.agent = &preparingAgent{prepare: func() (AgentSession, error) { return &stubAgentSession{}, nil }}
+		if !session.TryLock() {
+			t.Fatal("lock")
+		}
+		if _, err := e.sessions.PrepareRotation(wireKey, session.ID, "R1", "switch", "next"); err != nil {
+			t.Fatal(err)
+		}
+		a.running = true
+		state.rotationOutcome = rotationTurnOutcome{Complete: true, Delivered: true}
+		e.startUnsolicitedReader(state, session, e.sessions, wireKey, "")
+		go e.drainPendingMessages(state, session, e.sessions, wireKey)
+		synctest.Wait()
+		select {
+		case <-p.entered:
+		default:
+			t.Fatal("missing failure notice")
+		}
+		a.running = false
+		a.completed = 1
+		a.events <- Event{Type: EventResult, Content: "done", Done: true}
+		synctest.Wait()
+		op, err := e.ScheduleRotation(RotateRequest{SessionKey: wireKey, ExpectedSessionID: session.ID, RequestID: "R2", Handoff: "next"})
+		if err != nil || op.Status != "SCHEDULED" {
+			t.Fatalf("R2 not scheduled: %v %v", op, err)
+		}
+		close(p.release)
+		synctest.Wait()
+		op2, err := e.sessions.Rotation("R2")
+		if err != nil || op2.Status == "SCHEDULED" {
+			t.Errorf("no owner for R2: %+v err=%v", op2, err)
+		}
+		e.cancel()
+		synctest.Wait()
+	})
+}
 
 type wireUncertain struct{ error }
 

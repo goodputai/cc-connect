@@ -258,15 +258,23 @@ func (s *appServerSession) dispatchDeferredHead() (bool, func()) {
 	}
 	s.queueMu.Lock()
 	s.queueInFlight -= len(batch)
-	canceled := s.closing || (s.transportErr == nil && (head.epoch != s.queueEpoch || !s.alive.Load()))
-	if s.transportErr != nil && err != nil && !errors.Is(err, s.transportErr) {
-		// The worker may have taken the batch just before registration closed.
-		err = s.transportErr
+	// Only local failures before registration still need a disposition.
+	// A response that won its ID survives a later EOF or explicit shutdown.
+	var settled settledRPCError
+	canceled := false
+	if errors.As(err, &settled) {
+		canceled = settled.canceled
+	} else if err != nil {
+		if s.transportErr != nil {
+			err = s.transportErr
+		} else {
+			canceled = s.closing || head.epoch != s.queueEpoch || !s.alive.Load() || (s.ctx != nil && s.ctx.Err() != nil)
+		}
 	}
-	// A native turn can win the gap between the snapshot and registration.
-	// Only a local pre-write refusal is safe to requeue, never a remote error.
+	// Retry a refused steer on a later turn, or a fallback that lost the
+	// local start reservation. Unknown delivery must never be replayed.
 	var uncertain uncertainDelivery
-	retry := !canceled && s.alive.Load() && err != nil && !errors.As(err, &uncertain) && (!fallback || errors.Is(err, errTurnBusy))
+	retry := !canceled && s.alive.Load() && (s.ctx == nil || s.ctx.Err() == nil) && err != nil && !errors.As(err, &uncertain) && (!fallback || errors.Is(err, errTurnBusy))
 	if retry {
 		s.messageQueue = append(batch, s.messageQueue...)
 		s.queueMisses++

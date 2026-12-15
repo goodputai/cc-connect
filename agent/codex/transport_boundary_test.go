@@ -1,8 +1,10 @@
 package codex
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -11,6 +13,61 @@ import (
 	"github.com/chenhg5/cc-connect/core"
 )
 
+func TestTransportDeferredWinner(t *testing.T) {
+	for _, mode := range []string{"insert-close", "send-close", "insert-eof", "denied-eof", "denied-close"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, _ := newDeferredRPC(t)
+				result := json.RawMessage("{}")
+				want := core.DeferredInserted
+				if mode == "send-close" {
+					s.currentTurn, s.goalObjective, s.goalStatus = "", "", ""
+					result = json.RawMessage(`{"turn":{"id":"input"}}`)
+					want = core.DeferredSent
+				}
+				if strings.HasPrefix(mode, "denied") {
+					want = "codex app-server turn/steer: refused"
+				}
+				s.stdin = &steerRPCWriter{write: func([]byte) {
+					response := rpcResponseEnvelope{ID: 1, Result: result}
+					if strings.HasPrefix(mode, "denied") {
+						response.Error = &rpcError{Message: "refused"}
+					}
+					s.handleResponse(response)
+					// Write has not returned. The peer already acknowledged this ID.
+					if strings.HasSuffix(mode, "close") {
+						s.stopTransport(context.Canceled)
+					} else {
+						s.stopTransport(io.EOF)
+					}
+				}}
+				out := make(chan string, 2)
+				if err := s.EnqueueMidTurn(core.DeferredMessage{Prompt: "once", Notify: deferredNotify(out)}); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				awaitDeferred(t, out, want)
+				if len(out) != 0 || s.PendingMidTurnMessages() != 0 {
+					t.Fatal("batch settled twice")
+				}
+			})
+		})
+	}
+}
+
+func TestTransportRejectRecycledID(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := newDeferredRPC(t)
+		s.completeTurn()
+		s.stdin = &steerRPCWriter{write: func([]byte) {
+			s.handleResponse(rpcResponseEnvelope{ID: 1, Result: json.RawMessage(`{"turn":{"id":"turn-1"}}`)})
+		}}
+		err := s.Send("new", "B", nil, nil)
+		if err == nil || s.Alive() {
+			t.Fatalf("new request accepted stale turn: alive=%v err=%v", s.Alive(), err)
+		}
+	})
+}
 func TestTransportOneNativeStart(t *testing.T) {
 	for _, methods := range [][2]string{{"thread/goal/set", "turn/start"}, {"turn/start", "thread/goal/set"}, {"thread/goal/set", "thread/goal/set"}} {
 		t.Run(methods[0]+"-then-"+methods[1], func(t *testing.T) {

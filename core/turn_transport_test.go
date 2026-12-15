@@ -262,7 +262,7 @@ func TestTransportBackgroundReleasesWorkspace(t *testing.T) {
 		ws := e.workspacePool.GetOrCreate("test-workspace")
 		ctx, cancel := context.WithCancel(e.ctx)
 		done := make(chan struct{})
-		go e.runUnsolicitedReader(ctx, cancel, done, s, a, session, e.sessions, wireKey, "test-workspace")
+		go e.runUnsolicitedReader(ctx, cancel, done, s, a, session, e.sessions, wireKey, "test-workspace", sendTarget{platform: s.platform, replyCtx: s.replyCtx})
 		a.events <- Event{Type: EventThinking, Content: "progress"}
 		synctest.Wait()
 		if !ws.HasActiveTurn() {
