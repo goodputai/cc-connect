@@ -78,7 +78,7 @@ func (e *Engine) InjectToBusySession(sessionKey, prompt string) (string, error) 
 // and platform messages. state.mu excludes terminal-result handling and the
 // first Send, so an interjection cannot overtake the turn's initial prompt.
 func injectIntoStateLocked(state *interactiveState, prompt, messageID string, images []ImageAttachment, files []FileAttachment) (string, error) {
-	if state.stopped || state.agentSession == nil || !state.agentSession.Alive() {
+	if state.modeOverrideActive || state.stopped || state.agentSession == nil || !state.agentSession.Alive() {
 		return InjectIdle, nil
 	}
 	sender, ok := state.agentSession.(MidTurnMessageSender)

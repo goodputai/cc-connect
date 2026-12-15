@@ -234,7 +234,10 @@ func (x *queueExecutor) accept(req queueTurnRequest) (queueTurnReport, int, erro
 	if active == nil {
 		return queueTurnReport{}, http.StatusNotFound, errors.New("session not found")
 	}
-	_, platform, replyCtx, err := engine.resolveOutboundSessionTarget(req.SessionKey, false)
+	engine.interactiveMu.Lock()
+	target := engine.interactiveStates[expectedKey]
+	engine.interactiveMu.Unlock()
+	_, platform, replyCtx, err := engine.outboundTargetForState(req.SessionKey, target)
 	if err != nil {
 		return queueTurnReport{}, http.StatusServiceUnavailable, errors.New("session reply target unavailable")
 	}
@@ -252,7 +255,7 @@ func (x *queueExecutor) accept(req queueTurnRequest) (queueTurnReport, int, erro
 			return queueTurnReport{}, http.StatusConflict, errors.New("session is busy")
 		}
 	}
-	key, code, err := engine.reserveQueueSession(req, manager, active, platform, replyCtx, expectedKey, expectedWorkspace)
+	primary, code, err := engine.reserveQueueSession(req, manager, active, platform, replyCtx, expectedKey, expectedWorkspace)
 	if err != nil {
 		return queueTurnReport{}, code, err
 	}
@@ -267,49 +270,63 @@ func (x *queueExecutor) accept(req queueTurnRequest) (queueTurnReport, int, erro
 		runDone:     make(chan struct{}), stopDone: make(chan struct{}),
 	}
 	x.items[req.ItemID] = entry
-	go x.run(engine, agent, manager, active, platform, replyCtx, key, entry)
+	go x.run(engine, agent, manager, active, platform, replyCtx, expectedKey, primary, entry)
 	return start, http.StatusAccepted, nil
+}
+
+// Match sessionContextWithWorkspaceForKey's precedence, including when
+// an earlier global turn is still alive. Only re-read in-memory bindings
+// here; resolution and workspace creation take place before reservation.
+func (e *Engine) queueWorkspaceLocked(route string) string {
+	if dir := e.sendWorkDirForSession(route); dir != "" {
+		return dir
+	}
+	if !e.multiWorkspace || e.workspaceBindings == nil {
+		return ""
+	}
+	if ch := extractWorkspaceChannelKey(route); ch != "" {
+		if b, _ := e.workspaceBindings.LookupEffective("project:"+e.name, ch); b != nil {
+			return normalizeWorkspacePath(b.Workspace)
+		}
+	}
+	return e.workspaceFromLiveStateLocked(route)
 }
 
 // Reserve and publish the primary queue before launching run. A timer
 // that sees Busy must find a queue even if the patrol hasn't started yet.
 // accept holds x.mu; lifecycle commands take rotationMu before interactiveMu.
-func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManager, active *Session, p Platform, replyCtx any, expectedKey, expectedWorkspace string) (string, int, error) {
+func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManager, active *Session, p Platform, replyCtx any, key, expectedWorkspace string) (*interactiveState, int, error) {
 	e.rotationMu.Lock()
 	defer e.rotationMu.Unlock()
 	e.interactiveMu.Lock()
 	defer e.interactiveMu.Unlock()
 	if !active.TryLock() {
-		return "", http.StatusConflict, errors.New("session is busy")
+		return nil, http.StatusConflict, errors.New("session is busy")
 	}
 	if e.drainCanceled() {
 		active.UnlockWithoutUpdate()
-		return "", http.StatusServiceUnavailable, errors.New("engine is stopping")
+		return nil, http.StatusServiceUnavailable, errors.New("engine is stopping")
 	}
 	if e.rotationLifecycle[req.SessionKey] > 0 || manager.LookupActive(req.SessionKey) != active {
 		active.UnlockWithoutUpdate()
-		return "", http.StatusConflict, errors.New("active session changed")
+		return nil, http.StatusConflict, errors.New("active session changed")
 	}
-	key := e.interactiveKeyForSessionKeyLocked(req.SessionKey)
-	if key != expectedKey || (expectedWorkspace == "" && manager != e.sessions) {
+	if e.queueWorkspaceLocked(req.SessionKey) != expectedWorkspace || (expectedWorkspace == "" && manager != e.sessions) {
 		active.UnlockWithoutUpdate()
-		return "", http.StatusConflict, errors.New("session workspace changed")
-	}
-	if !req.NewSession {
-		return key, http.StatusAccepted, nil
+		return nil, http.StatusConflict, errors.New("session workspace changed")
 	}
 	state := e.interactiveStates[key]
 	if state == nil {
 		e.ensureInteractiveStateForQueueingLocked(key, p, replyCtx)
-		return key, http.StatusAccepted, nil
+		return e.interactiveStates[key], http.StatusAccepted, nil
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if state.stopped || state.rotationFinalizing || state.modelSwitch != nil || state.toolLimitStopped ||
+	if state.stopped || state.rotationFinalizing || state.modelSwitch != nil || (req.NewSession && state.toolLimitStopped) ||
 		(state.deleteMode != nil && state.deleteMode.phase == "deleting") ||
 		(state.logicalSessionID != "" && state.logicalSessionID != active.ID) {
 		active.UnlockWithoutUpdate()
-		return "", http.StatusConflict, errors.New("primary session is changing")
+		return nil, http.StatusConflict, errors.New("primary session is changing")
 	}
 	switch {
 	case state.agentSession != nil && state.agentSession.Alive():
@@ -319,7 +336,7 @@ func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManag
 	default:
 		e.interactiveStates[key] = state.replaceForPatrolLocked(p, replyCtx, req.SessionKey, expectedWorkspace)
 	}
-	return key, http.StatusAccepted, nil
+	return e.interactiveStates[key], http.StatusAccepted, nil
 }
 
 // A failed start, card-only state or dead backend has no consumer. Transfer
@@ -366,7 +383,7 @@ func (state *interactiveState) replaceForPatrolLocked(p Platform, replyCtx any, 
 	return replacement
 }
 
-func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager, active *Session, platform Platform, replyCtx any, key string, entry *queueExecution) {
+func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager, active *Session, platform Platform, replyCtx any, key string, primary *interactiveState, entry *queueExecution) {
 	req, observation := entry.request, entry.observation
 	go x.reportTurn(entry)
 	defer close(entry.runDone)
@@ -405,7 +422,11 @@ func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager
 		if err := platform.Send(engine.ctx, replyCtx, plain); err != nil {
 			if isBotNotInChatError(err) {
 				slog.Warn("queue prompt copy failed: bot not in chat", "item_id", req.ItemID, "error", err)
-				session.Unlock()
+				if req.NewSession {
+					session.Unlock()
+				} else {
+					go engine.drainOrphanedQueue(active, manager, key, agent, workspace)
+				}
 				observation.finish(queueReportFailed, queueReasonBotNotInChat, err.Error())
 				return
 			}
@@ -422,6 +443,9 @@ func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager
 	msg := &Message{
 		SessionKey: req.SessionKey, Platform: platform.Name(), UserID: "center_queue",
 		Content: prompt, ReplyCtx: replyCtx, queueItemID: req.ItemID, queueTurn: observation,
+	}
+	if !req.NewSession {
+		msg.queuePlaceholder = primary
 	}
 	engine.processInteractiveMessageWith(platform, msg, session, agent, manager, turnKey, workspace, req.SessionKey)
 }

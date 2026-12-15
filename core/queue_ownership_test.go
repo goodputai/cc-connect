@@ -387,7 +387,9 @@ func TestDrainOrphanedQueueAtomicReservation(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			e, p, _ := qxEnv(t)
 			s := e.sessions.GetOrCreateActive(qxRoute)
-			try := func() bool { return e.tryLockSessionForQueueing(s, e.sessions, qxRoute, qxRoute, p, "reply") }
+			try := func() bool {
+				return e.tryLockSessionForQueueing(s, e.sessions, qxRoute, qxRoute, p, &Message{ReplyCtx: "reply"})
+			}
 			switch kind {
 			case "busy":
 				if !s.TryLock() {

@@ -370,7 +370,8 @@ type Message struct {
 
 	queueItemID      string
 	queueTurn        *queueTurnObservation
-	queuePlaceholder *interactiveState // generation that owns a queued cold start
+	fromPendingQueue bool              // queued inputs require their requested permission mode
+	queuePlaceholder *interactiveState // exact state reserved by the primary input, including warm starts
 
 	rotationState *interactiveState // internal outbox delivery; never resurrect after a lifecycle command
 	SessionKey    string            // unique key for user context, e.g. "feishu:{chatID}:{userID}"

@@ -208,6 +208,8 @@ const (
 	MsgQuietGlobalOn             MsgKey = "quiet_global_on"
 	MsgQuietGlobalOff            MsgKey = "quiet_global_off"
 	MsgModeChanged               MsgKey = "mode_changed"
+	MsgQueuedModeFailed          MsgKey = "queued_mode_failed"
+	MsgTurnModeRestoreFailed     MsgKey = "turn_mode_restore_failed"
 	MsgModeNotSupported          MsgKey = "mode_not_supported"
 	MsgSessionRestarting         MsgKey = "session_restarting"
 	MsgSessionNotStarted         MsgKey = "session_not_started"
@@ -992,6 +994,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "🔄 權限模式已切換為 **%s**，新會話將使用此模式。",
 		LangJapanese:           "🔄 権限モードを **%s** に切り替えました。新しいセッションで有効になります。",
 		LangSpanish:            "🔄 Modo de permisos cambiado a **%s**. Las nuevas sesiones usarán este modo.",
+	},
+	MsgQueuedModeFailed: {
+		LangEnglish:            "Could not set permission mode %s. The queued input was not sent.",
+		LangChinese:            "无法切换到权限模式 %s，该排队消息未发送。",
+		LangTraditionalChinese: "無法切換到權限模式 %s，該排隊訊息未傳送。",
+		LangJapanese:           "権限モード %s に切り替えられなかったため、待機中の入力を送信しませんでした。",
+		LangSpanish:            "No se pudo activar el modo de permisos %s. No se envió la entrada en cola.",
+	},
+	MsgTurnModeRestoreFailed: {
+		LangEnglish:            "Could not restore permission mode %s. The session was closed.",
+		LangChinese:            "无法恢复权限模式 %s，已关闭本次会话。",
+		LangTraditionalChinese: "無法恢復權限模式 %s，已關閉本次工作階段。",
+		LangJapanese:           "権限モード %s を復元できなかったため、セッションを終了しました。",
+		LangSpanish:            "No se pudo restaurar el modo de permisos %s. Se cerró la sesión.",
 	},
 	MsgModeNotSupported: {
 		LangEnglish:            "This agent does not support permission mode switching.",

@@ -525,6 +525,7 @@ type workspaceInitFlow struct {
 // The message is NOT sent to agent stdin at queue time; the event loop
 // sends it after the current turn completes to avoid mid-turn interference.
 type queuedMessage struct {
+	modeOverride        string
 	topicGoalSet        bool
 	topicGoalGeneration uint64
 	goalObjective       bool
@@ -552,6 +553,7 @@ func (q queuedMessage) foregroundMessage(route string) *Message {
 	}
 	return &Message{
 		Platform: q.msgPlatform, SessionKey: route, ChannelKey: q.channelKey,
+		ModeOverride: q.modeOverride, fromPendingQueue: true,
 		UserID: q.userID, UserName: q.userName, Content: q.content, MessageID: q.messageID,
 		Images: q.images, Files: q.files, FromVoice: q.fromVoice, ReplyCtx: q.replyCtx,
 		UserMessageTimeMs: q.userMessageTimeMs, goalObjective: q.goalObjective, goalAuto: q.goalAuto,
@@ -561,6 +563,7 @@ func (q queuedMessage) foregroundMessage(route string) *Message {
 
 // interactiveState tracks a running interactive agent session and its permission state.
 type interactiveState struct {
+	modeOverrideActive       bool                  // guarded by mu; no mid-turn input until restoration
 	queueTurn                *queueTurnObservation // guarded by mu
 	topicWork                *topicWorkWatcher     // native delivery tracking; admission wake only for topic_only
 	rotationFinalizing       bool
@@ -570,7 +573,7 @@ type interactiveState struct {
 	rotationCandidate        bool
 	logicalSessionID         string
 	placeholder              bool       // created for queueing before the first backend starts
-	patrolReserved           bool       // a side session holds this primary against idle close
+	patrolReserved           bool       // a center reservation holds the primary against idle close
 	deferredMu               sync.Mutex // serializes steer/queue routing and queue cancellation
 	agentSession             AgentSession
 	lastTurnSucceeded        bool
@@ -1708,7 +1711,7 @@ func (e *Engine) executeCronJobAt(job *CronJob, triggeredAt time.Time) error {
 		iKey = workspaceDir + ":" + sessionKey
 	}
 	session := sessions.GetOrCreateActive(sessionKey)
-	if !e.tryLockSessionForQueueing(session, sessions, sessionKey, iKey, effectivePlatform, msg.ReplyCtx) {
+	if !e.tryLockSessionForQueueing(session, sessions, sessionKey, iKey, effectivePlatform, msg) {
 		return e.queueScheduledForBusySession(effectivePlatform, msg, session, sessions, iKey, agent, workspaceDir)
 	}
 
@@ -1902,7 +1905,7 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 		iKey = workspaceDir + ":" + sessionKey
 	}
 	session := sessions.GetOrCreateActive(sessionKey)
-	if !e.tryLockSessionForQueueing(session, sessions, sessionKey, iKey, effectivePlatform, msg.ReplyCtx) {
+	if !e.tryLockSessionForQueueing(session, sessions, sessionKey, iKey, effectivePlatform, msg) {
 		return e.queueScheduledForBusySession(effectivePlatform, msg, session, sessions, iKey, agent, workspaceDir)
 	}
 
@@ -2766,6 +2769,10 @@ func (e *Engine) noteUserMessageAccepted(interactiveKey string, timeMs int64) {
 	if !ok || state == nil {
 		return
 	}
+	state.noteAccepted(timeMs)
+}
+
+func (state *interactiveState) noteAccepted(timeMs int64) {
 	state.mu.Lock()
 	if timeMs > state.currentTurnUserMessageTimeMs {
 		state.currentTurnUserMessageTimeMs = timeMs
@@ -3151,13 +3158,13 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 
 	session := sessions.GetOrCreateActive(msg.SessionKey)
 	sessions.UpdateUserMeta(msg.SessionKey, msg.UserName, msg.ChatName)
-	if !e.tryLockSessionForQueueing(session, sessions, msg.SessionKey, interactiveKey, p, msg.ReplyCtx) {
+	if !e.tryLockSessionForQueueing(session, sessions, msg.SessionKey, interactiveKey, p, msg) {
 		if e.drainCanceled() {
 			return
 		}
 		if sessions.LookupActive(msg.SessionKey) == session && session.Busy() && e.stopCurrentMessageIfRecalled(interactiveKey) {
 			if e.waitForSessionLock(func() bool {
-				return e.tryLockSessionForQueueing(session, sessions, msg.SessionKey, interactiveKey, p, msg.ReplyCtx)
+				return e.tryLockSessionForQueueing(session, sessions, msg.SessionKey, interactiveKey, p, msg)
 			}, recalledStopLockWait) {
 				goto sessionLocked
 			}
@@ -3202,6 +3209,15 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 sessionLocked:
 	if rotated := e.maybeAutoResetSessionOnIdle(p, msg, sessions, interactiveKey, session); rotated != nil {
 		session = rotated
+		// Auto-reset is the one intentional change of owner for this input.
+		e.interactiveMu.Lock()
+		if sessions.LookupActive(msg.SessionKey) != session || e.drainCanceled() {
+			e.interactiveMu.Unlock()
+			session.UnlockWithoutUpdate()
+			return
+		}
+		e.reserveInputLocked(interactiveKey, p, msg)
+		e.interactiveMu.Unlock()
 	}
 	// Record that a real user message is being processed. This keeps
 	// LastUserActivity separate from UpdatedAt (bumped by every Unlock), so
@@ -3209,12 +3225,7 @@ sessionLocked:
 	// output running between user messages (#1115).
 	session.TouchUserActivity()
 
-	// Ensure an interactiveState entry exists before launching the async
-	// processor so messages arriving during session startup can be queued
-	// instead of dropped (issue #565). This is still needed after idle auto-
-	// reset because cleanupInteractiveState may remove the early placeholder.
-	e.ensureInteractiveStateForQueueing(interactiveKey, p, msg.ReplyCtx)
-	e.noteUserMessageAccepted(interactiveKey, msg.UserMessageTimeMs)
+	msg.queuePlaceholder.noteAccepted(msg.UserMessageTimeMs)
 	runMessageAccepted(msg)
 	slog.Debug("user message accepted for processing",
 		"platform", msg.Platform,
@@ -3391,6 +3402,7 @@ func (e *Engine) enqueueBusyMessageLocked(state *interactiveState, p Platform, m
 		return busyQueueDropped, fmt.Sprintf(e.i18n.T(MsgQueueFull), len(state.pendingMessages)), nil
 	}
 	state.pendingMessages = append(state.pendingMessages, queuedMessage{
+		modeOverride:        msg.ModeOverride,
 		topicGoalSet:        msg.topicGoalSet,
 		topicGoalGeneration: msg.topicGoalGeneration,
 		goalObjective:       msg.goalObjective,
@@ -3428,7 +3440,7 @@ func (e *Engine) finishBusyEnqueue(p Platform, msg *Message, replyText string, a
 
 // Reserve and publish a cold queue together. The busy fast path avoids
 // taking rotationMu while the current turn is finishing a handoff.
-func (e *Engine) tryLockSessionForQueueing(session *Session, sessions *SessionManager, sessionKey, interactiveKey string, p Platform, replyCtx any) bool {
+func (e *Engine) tryLockSessionForQueueing(session *Session, sessions *SessionManager, sessionKey, interactiveKey string, p Platform, msg *Message) bool {
 	if session.Busy() {
 		return false
 	}
@@ -3441,11 +3453,20 @@ func (e *Engine) tryLockSessionForQueueing(session *Session, sessions *SessionMa
 	}
 	locked := session.TryLock()
 	if locked {
-		e.ensureInteractiveStateForQueueingLocked(interactiveKey, p, replyCtx)
+		e.reserveInputLocked(interactiveKey, p, msg)
 	}
 	e.interactiveMu.Unlock()
 	e.rotationMu.Unlock()
 	return locked
+}
+
+// Bind even a warm input to its exact generation. OnAccepted and a visible
+// prompt copy can run concurrently with /new, before startup checks the map.
+// Caller holds interactiveMu and the session reservation.
+func (e *Engine) reserveInputLocked(key string, p Platform, msg *Message) {
+	e.ensureInteractiveStateForQueueingLocked(key, p, msg.ReplyCtx)
+	msg.queuePlaceholder = e.interactiveStates[key]
+	e.cancelAgentSessionIdleClose(msg.queuePlaceholder)
 }
 
 // ensureInteractiveStateForQueueing creates a placeholder interactiveState
@@ -3509,7 +3530,7 @@ func (e *Engine) retryReleasedQueue(session *Session, sm *SessionManager, key st
 	}
 	acquired := session.TryLock()
 	if acquired {
-		e.ensureInteractiveStateForQueueingLocked(key, p, msg.ReplyCtx)
+		e.reserveInputLocked(key, p, msg)
 	}
 	e.interactiveMu.Unlock()
 	e.rotationMu.Unlock()
@@ -4126,7 +4147,34 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		run.startMu.Unlock()
 	}
 	if state == nil || (msg.queuePlaceholder != nil && e.drainCanceled()) {
+		if msg.queuePlaceholder != nil && !e.drainCanceled() {
+			return fmt.Errorf("session %q is busy", msg.SessionKey)
+		}
 		return
+	}
+
+	// A queued mode belongs to exactly one input, including on a cold start.
+	state.mu.Lock()
+	backend := state.agentSession
+	state.mu.Unlock()
+	var restore func() error
+	if backend != nil && msg.ModeOverride != "" {
+		var modeErr error
+		restore, modeErr = e.beginInputMode(interactiveKey, state, backend, msg.ModeOverride, msg.fromPendingQueue)
+		if modeErr != nil {
+			e.reply(p, msg.ReplyCtx, modeErr.Error())
+			unlocked = true
+			e.releaseRotationReservation(session, sessions, interactiveKey)
+			return modeErr
+		}
+		defer func() {
+			if restore != nil {
+				if err := restore(); err != nil {
+					e.reply(p, msg.ReplyCtx, err.Error())
+					turnErr = err
+				}
+			}
+		}()
 	}
 
 	// A dequeued placeholder can lose ownership during startup. Only an
@@ -4168,16 +4216,26 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	state.replyCtx = msg.ReplyCtx
 	state.currentMessageID = msg.MessageID
 	state.currentTurnUserMessageTimeMs = msg.UserMessageTimeMs
+	if msg.queueItemID != "" && msg.queuePlaceholder == state {
+		state.patrolReserved = false
+		state.agentSessionIdleToken = 0
+	}
 	state.mu.Unlock()
 	stopRecallMonitor := e.startMessageRecallMonitor(interactiveKey)
 	defer stopRecallMonitor()
 
-	if state.agentSession == nil {
+	if backend == nil {
 		if msg.rotationState != nil {
 			slog.Info("rotation handoff cancelled before Send", "session", session.ID)
 			return
 		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgFailedToStartAgentSession))
+		if msg.queuePlaceholder != nil {
+			// The failed head has already been removed. Transfer only the
+			// tail, keeping the session locked until the final empty check.
+			unlocked = true
+			e.releaseRotationReservation(session, sessions, interactiveKey)
+		}
 		return
 	}
 	e.cancelAgentSessionIdleClose(state)
@@ -4186,24 +4244,6 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		ws := e.workspacePool.GetOrCreate(workspaceDir)
 		ws.BeginTurn()
 		defer ws.EndTurn()
-	}
-
-	// Apply per-message permission mode override (e.g. cron jobs with mode = "bypassPermissions").
-	// Defer restores only when SetLiveMode succeeds for the override.
-	if msg.ModeOverride != "" {
-		if switcher, ok := state.agentSession.(LiveModeSwitcher); ok {
-			if switcher.SetLiveMode(msg.ModeOverride) {
-				defer func() {
-					defaultMode := "default"
-					if ma, ok := e.agent.(interface{ GetMode() string }); ok {
-						if m := ma.GetMode(); m != "" {
-							defaultMode = m
-						}
-					}
-					switcher.SetLiveMode(defaultMode)
-				}()
-			}
-		}
 	}
 
 	// Start typing indicator if platform supports it.
@@ -4242,6 +4282,9 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	state.sideText = ""
 	as := state.agentSession // capture under lock to avoid race with cleanup
 	state.mu.Unlock()
+	if as == nil || as != backend || state.isStopped() {
+		return fmt.Errorf("session %q is busy", msg.SessionKey)
+	}
 
 	if first := session.FirstInput(); first != nil && first.State == "pending" {
 		if err := sessions.SetFirstInputState(session, "in_flight"); err != nil {
@@ -4296,6 +4339,15 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	marker := restartMarker
 	restartMarker = ""
 	turnErr = e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, interactiveTurnTracking{queueTurn: msg.queueTurn, restartMarker: marker, recoveryInput: newHistoryRecoveryInput(msg.goalObjective, promptContent, msg.Images, msg.Files)})
+	if restore != nil {
+		err := restore()
+		restore = nil
+		if err != nil {
+			stopTyping = nil
+			e.reply(p, msg.ReplyCtx, err.Error())
+			return err
+		}
+	}
 	if elapsed := time.Since(sendStart); elapsed >= slowAgentSend {
 		slog.Warn("slow agent send", "elapsed", elapsed, "session", msg.SessionKey, "content_len", len(msg.Content))
 	}
@@ -4757,6 +4809,10 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 				Error:      fmt.Sprintf("failed to start session: %v", err),
 			})
 			newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true}
+			if options.Placeholder != nil {
+				newState.placeholder = true
+				newState.logicalSessionID = session.ID
+			}
 			adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
 			state = newState
 			e.interactiveStates[sessionKey] = state
@@ -6789,9 +6845,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 			// Check for queued messages — if present, continue the event loop
-			// for the next turn instead of returning.
+			// for the next turn instead of returning. A mode boundary must
+			// go through the outer loop, which restores before the next Send.
 			state.mu.Lock()
-			if e.drainCanceled() {
+			if e.drainCanceled() || state.modeOverrideActive {
 				state.mu.Unlock()
 				return
 			}
@@ -6808,6 +6865,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 			if len(state.pendingMessages) > 0 {
 				queued := state.pendingMessages[0]
+				if queued.modeOverride != "" {
+					state.mu.Unlock()
+					return
+				}
 				state.pendingMessages = state.pendingMessages[1:]
 				remainingQueue := len(state.pendingMessages)
 				state.platform = queued.platform
@@ -7218,6 +7279,58 @@ func (e *Engine) notifyDroppedQueuedMessages(state *interactiveState, reason err
 	}
 }
 
+// Mode switches can update the agent's own GetMode. Snapshot the actual
+// session before changing it and fence both injection transports until reset.
+// Direct inputs retain their historical best-effort mode negotiation.
+func (e *Engine) beginInputMode(key string, state *interactiveState, as AgentSession, mode string, queued bool) (func() error, error) {
+	if mode == "" {
+		return nil, nil
+	}
+	switcher, ok := as.(LiveModeSwitcher)
+	if ok {
+		state.mu.Lock()
+		agent := state.agent
+		state.modeOverrideActive = true
+		state.mu.Unlock()
+		if agent == nil {
+			agent = e.agent
+		}
+		previous := ""
+		if m, ok := as.(interface{ CurrentMode() string }); ok {
+			previous = m.CurrentMode()
+		}
+		if previous == "" {
+			if m, ok := agent.(interface{ GetMode() string }); ok {
+				previous = m.GetMode()
+			}
+		}
+		if previous == "" {
+			previous = "default"
+		}
+		clear := func() {
+			state.mu.Lock()
+			state.modeOverrideActive = false
+			state.mu.Unlock()
+		}
+		if switcher.SetLiveMode(mode) {
+			return func() error {
+				if !switcher.SetLiveMode(previous) {
+					// A failed restore must never expose this backend to another turn.
+					e.cleanupInteractiveState(key, state)
+					return errors.New(e.i18n.Tf(MsgTurnModeRestoreFailed, previous))
+				}
+				clear()
+				return nil
+			}, nil
+		}
+		clear()
+	}
+	if queued {
+		return nil, errors.New(e.i18n.Tf(MsgQueuedModeFailed, mode))
+	}
+	return nil, nil
+}
+
 var errDrainCanceled = errors.New("drain canceled")
 
 // Check cancellation in the sending goroutine as well: shutdown can
@@ -7331,6 +7444,13 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			return false
 		}
 
+		restore, err := e.beginInputMode(sessionKey, state, as, queued.modeOverride, true)
+		if err != nil {
+			e.reply(queued.platform, queued.replyCtx, err.Error())
+			e.restartUnsolicitedReaderIfClean(state, session, sessions, sessionKey)
+			e.scheduleAgentSessionIdleClose(sessionKey, state)
+			continue
+		}
 		session.AddHistory("user", queued.content)
 
 		started := time.Now()
@@ -7354,6 +7474,12 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 
 		slog.Info("processing queued message", "session", sessionKey)
 		e.processInteractiveEvents(state, session, sessions, sessionKey, queued.messageID, started, stopTyping, sendDone, queued.replyCtx, interactiveTurnTracking{restartMarker: marker, recoveryInput: newHistoryRecoveryInput(queued.goalObjective, prompt, queued.images, queued.files)})
+		if restore != nil {
+			if err := restore(); err != nil {
+				e.reply(queued.platform, queued.replyCtx, err.Error())
+				return false
+			}
+		}
 		if e.finishScheduledRotation(state, session, sessions, sessionKey, state.workspaceDir, queued.msgSessionKey) {
 			session.Unlock()
 			return true
@@ -11507,8 +11633,9 @@ func (e *Engine) cmdCancel(p Platform, msg *Message) {
 
 	slog.Info("cmdCancel: stopping execution and creating new session", "session_key", msg.SessionKey)
 
-	// Stop the current execution (like /stop)
-	stopped := e.stopInteractiveSession(interactiveKey, p, msg.ReplyCtx)
+	// /cancel replaces the logical session. Even a backend capable of
+	// cancelling one turn cannot remain installed under the next owner.
+	stopped := e.stopMatchedInteractiveSession(interactiveKey, true, nil, func() {}, true)
 	if !stopped {
 		// No execution in progress, but still create a new session
 		slog.Debug("cmdCancel: no execution to stop, proceeding with new session", "session_key", msg.SessionKey)
@@ -12954,7 +13081,12 @@ func (e *Engine) resolveOutboundSessionTarget(sessionKey string, hasAttachments 
 		}
 	}
 	e.interactiveMu.Unlock()
+	return e.outboundTargetForState(sessionKey, state)
+}
 
+// Queue admission has already resolved its workspace. Never fall back to
+// another generation's platform/context just because it has a bare key.
+func (e *Engine) outboundTargetForState(sessionKey string, state *interactiveState) (*interactiveState, Platform, any, error) {
 	var p Platform
 	var replyCtx any
 	if state != nil {
@@ -17899,13 +18031,18 @@ func (e *Engine) workspaceFromLiveState(sessionKey string) string {
 	}
 	e.interactiveMu.Lock()
 	defer e.interactiveMu.Unlock()
+	return e.workspaceFromLiveStateLocked(sessionKey)
+}
+
+func (e *Engine) workspaceFromLiveStateLocked(sessionKey string) string {
 	suffix := ":" + sessionKey
+	var found string
 	for k := range e.interactiveStates {
-		if strings.HasSuffix(k, suffix) {
-			return strings.TrimSuffix(k, suffix)
+		if dir, ok := strings.CutSuffix(k, suffix); ok && (found == "" || dir < found) {
+			found = dir
 		}
 	}
-	return ""
+	return found
 }
 
 // interactiveKeyForSessionKey returns the interactive state key for a sessionKey.

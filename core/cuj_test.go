@@ -1291,6 +1291,37 @@ func TestCUJ_B2_ListShowsAllSessions(t *testing.T) {
 // CUJ-B4 · /switch creates a side session via NewSideSession;
 // main session's history is untouched.
 func TestCUJ_B4_SideSessionLeavesMainUntouched(t *testing.T) {
+	t.Run("patrol_releases_queued_timer", func(t *testing.T) {
+		e, p, a := qxEnv(t)
+		tfSend(e, p.tfPlatform, "", "MAIN-INPUT")
+		tfNext(t, a, "MAIN-INPUT").s.finish("MAIN-REPLY")
+		qxIdle(t, e, qxRoute)
+		if !tfSaw(p.tfPlatform, "MAIN-REPLY") {
+			t.Fatal("no reply to main input")
+		}
+		x, side, _, _ := qxPatrol(t, e, a, qxRoute)
+		qxFireTimer(t, e, qxRoute)
+		if !tfSaw(p.tfPlatform, e.i18n.T(MsgMessageQueued)) {
+			t.Fatalf("missing queue confirmation: %q", p.getSent())
+		}
+		side.s.finish("PATROL-REPLY")
+		tfNext(t, a, "FIRST").s.finish("TIMER-REPLY")
+		// No further input to dislodge the timer before observing its reply.
+		qxUntil(t, func() bool { return tfSaw(p.tfPlatform, "TIMER-REPLY") })
+		qxWaitReported(t, x)
+		qxIdle(t, e, qxRoute)
+		p.clearSent()
+		tfSend(e, p.tfPlatform, "", "/history 10")
+		if !tfSaw(p.tfPlatform, "MAIN-INPUT") || !tfSaw(p.tfPlatform, "FIRST") || tfSaw(p.tfPlatform, "PATROL-REPLY") {
+			t.Fatalf("main history: %q", p.getSent())
+		}
+		tfSend(e, p.tfPlatform, "", "/new")
+		p.clearSent()
+		tfSend(e, p.tfPlatform, "", "/history 10")
+		if !tfSaw(p.tfPlatform, e.i18n.T(MsgHistoryEmpty)) {
+			t.Fatalf("new history: %q", p.getSent())
+		}
+	})
 	env := newCUJEnv(t)
 	key := "test:b4"
 
@@ -1977,6 +2008,7 @@ func TestCUJ_H2_TwoPlatformsConcurrentNoBleed(t *testing.T) {
 	pB := &stubPlatformEngine{n: "platB"}
 	agent := &cujAgent{}
 	e := NewEngine("test", agent, []Platform{pA, pB}, dir+"/sessions.json", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
 
 	// Fire 5 messages on each platform concurrently.
 	var wg sync.WaitGroup
@@ -2025,7 +2057,9 @@ func TestCUJ_H2_TwoPlatformsConcurrentNoBleed(t *testing.T) {
 				userB++
 			}
 		}
-		if userA >= 5 && userB >= 5 {
+		// The last user entry precedes its reply and the final session Save.
+		// Wait for both writers before TempDir cleanup, even with -race.
+		if userA >= 5 && userB >= 5 && !e.sessions.LookupActive("platA:userA").Busy() && !e.sessions.LookupActive("platB:userB").Busy() {
 			break
 		}
 		select {

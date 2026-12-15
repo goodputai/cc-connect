@@ -490,7 +490,6 @@ func (e *Engine) processRotationFailureQueue(state *interactiveState, session *S
 	}
 	q := state.pendingMessages[0]
 	state.pendingMessages = state.pendingMessages[1:]
-	cold := state.agentSession == nil && (state.placeholder || state.rotationRecovery)
 	state.rotationRecovery = false
 	agent := state.agent
 	workspace := state.workspaceDir
@@ -514,9 +513,9 @@ func (e *Engine) processRotationFailureQueue(state *interactiveState, session *S
 		agent, _ = e.sessionContextForKey(route)
 	}
 	msg := q.foregroundMessage(route)
-	if cold {
-		msg.queuePlaceholder = state
-	}
+	// The tail can be handed off on a hot backend after a mode rejection.
+	// A lifecycle command must not let it recreate or take over a replacement.
+	msg.queuePlaceholder = state
 	e.processInteractiveMessageWith(q.platform, msg, session, agent, sm, key, workspace, msg.SessionKey)
 	return true
 }
