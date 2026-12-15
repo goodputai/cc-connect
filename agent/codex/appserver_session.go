@@ -216,6 +216,7 @@ type appServerSession struct {
 
 	queueDeliveryMu               sync.Mutex // serializes queue RPCs with clear/close
 	queueMu                       sync.Mutex
+	closing                       bool // guarded by queueMu; distinct from unexpected transport failure
 	messageQueue                  []*deferredMessage
 	queueWake                     chan struct{}
 	queueEpoch                    uint64
@@ -1073,6 +1074,7 @@ func (s *appServerSession) notifyWorkStateChanged() {
 
 func (s *appServerSession) Close() error {
 	s.queueMu.Lock()
+	s.closing = true
 	s.alive.Store(false)
 	s.cancel()
 	s.queueMu.Unlock()
@@ -2130,23 +2132,30 @@ func (s *appServerSession) request(method string, params any, out any) error {
 	return s.requestWithTimeout(method, params, out, appServerRequestTimeout)
 }
 
+func (s *appServerSession) startPendingLocked() bool {
+	for _, req := range s.pending {
+		if req.start {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *appServerSession) startPending() bool {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	return s.startPendingLocked()
+}
+
 func (s *appServerSession) requestWithTimeout(method string, params any, out any, timeout time.Duration) error {
 	id := s.nextID.Add(1)
 	ch := make(chan rpcResponseEnvelope, 1)
 
 	s.pendingMu.Lock()
 	start := method == "turn/start"
-	if start {
-		if s.GoalTurnRunning() {
-			s.pendingMu.Unlock()
-			return errTurnBusy
-		}
-		for _, req := range s.pending {
-			if req.start {
-				s.pendingMu.Unlock()
-				return errTurnBusy
-			}
-		}
+	if start && (s.GoalTurnRunning() || s.startPendingLocked()) {
+		s.pendingMu.Unlock()
+		return errTurnBusy
 	}
 	if s.pending == nil {
 		s.pending = make(map[int64]pendingRPC)
