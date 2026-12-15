@@ -433,8 +433,9 @@ func TestQueueExecutorNewSessionDrainsTimersAfterNew(t *testing.T) {
 }
 
 func TestQueueExecutorNewSessionDrainsTimersCold(t *testing.T) {
-	for _, mode := range []string{"cold", "reaped", "workspace"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, name := range []string{"cold", "reaped", "workspace", "cold_timer_only", "reaped_timer_only", "workspace_timer_only"} {
+		t.Run(name, func(t *testing.T) {
+			mode, onlyTimer := strings.CutSuffix(name, "_timer_only")
 			e, p, a := qxEnv(t)
 			const key = "test:chat:commander"
 			manager, workspace, stateKey := e.sessions, "", key
@@ -471,7 +472,9 @@ func TestQueueExecutorNewSessionDrainsTimersCold(t *testing.T) {
 				}
 			}
 			x, side, _, _ := qxPatrol(t, e, a, key)
-			tfSend(e, p.tfPlatform, "", "HUMAN")
+			if !onlyTimer {
+				tfSend(e, p.tfPlatform, "", "HUMAN")
+			}
 			qxFireTimer(t, e, key)
 			if len(a.started) != 0 {
 				t.Fatal("primary started during patrol")
@@ -482,11 +485,14 @@ func TestQueueExecutorNewSessionDrainsTimersCold(t *testing.T) {
 			if !active.Busy() || tfSaw(p.tfPlatform, "agent session ended") {
 				t.Fatalf("placeholder queue lost: %q", p.getSent())
 			}
-			main := tfNext(t, a, "HUMAN")
-			main.s.finish("HUMAN-DONE")
+			var main *tfSession
+			if !onlyTimer {
+				main = tfNext(t, a, "HUMAN").s
+				main.finish("HUMAN-DONE")
+			}
 			timer := tfNext(t, a, "FIRST")
-			if timer.s != main.s || main.s == side.s {
-				t.Fatal("timer did not follow the human turn on the primary backend")
+			if timer.s == side.s || (main != nil && timer.s != main) {
+				t.Fatal("timer did not run on the primary backend")
 			}
 			timer.s.finish("TIMER-DONE")
 			qxIdle(t, e, key)
@@ -570,7 +576,7 @@ func TestQueueExecutorNewSessionDrainsTimersShutdown(t *testing.T) {
 }
 
 func TestDrainOrphanedQueueOwnership(t *testing.T) {
-	for _, tc := range []string{"logical_mismatch", "empty", "stopped", "canceled", "dead"} {
+	for _, tc := range []string{"logical_mismatch", "deleted_session", "empty", "stopped", "canceled", "dead"} {
 		t.Run(tc, func(t *testing.T) {
 			e, p, a := qxEnv(t)
 			const key = "test:chat:commander"
@@ -586,6 +592,15 @@ func TestDrainOrphanedQueueOwnership(t *testing.T) {
 			switch tc {
 			case "logical_mismatch":
 				state.logicalSessionID = "foreign"
+			case "deleted_session":
+				if !e.sessions.DeleteByID(session.ID) || e.sessions.KeyForSession(session.ID) != "" {
+					t.Fatal("old session still routed")
+				}
+				replacement := e.sessions.GetOrCreateActive(key)
+				if replacement == session || !replacement.TryLock() {
+					t.Fatal("replacement not reserved")
+				}
+				defer replacement.Unlock()
 			case "stopped":
 				state.markStopped()
 			case "canceled":
@@ -631,13 +646,109 @@ func TestDrainOrphanedQueueReplacedBeforeStart(t *testing.T) {
 	current := e.interactiveStates[key]
 	// A lifecycle command replaced the state without changing the logical
 	// session. The already dequeued input may not adopt this new generation.
-	got, err := e.startInteractiveStateWith(key, p, nil, session, e.sessions, nil, key, interactiveStartOptions{Placeholder: old})
-	if err != nil || got != nil || e.interactiveStates[key] != current || a.count.Load() != 0 {
-		t.Fatal("stale dequeue replaced the new placeholder")
+	if !session.TryLock() {
+		t.Fatal("primary busy")
+	}
+	msg := &Message{SessionKey: key, Platform: p.Name(), Content: "STALE", queuePlaceholder: old}
+	e.processInteractiveMessageWith(p, msg, session, a, e.sessions, key, "", key)
+	onDisk := NewSessionManager(e.sessions.StorePath()).LookupActive(key)
+	if onDisk == nil || onDisk.HistoryLen() != 0 || session.HistoryAddedCount() != 0 || session.Busy() ||
+		e.interactiveStates[key] != current || a.count.Load() != 0 || len(p.getSent()) != 0 {
+		t.Fatalf("stale dequeue affected replacement or history: %+v", session.GetHistory(0))
 	}
 }
 
 func TestDrainPendingMessagesCancellation(t *testing.T) {
+	const key = "test:chat:commander"
+	t.Run("send_result", func(t *testing.T) {
+		e, p, _ := qxEnv(t)
+		session := e.sessions.GetOrCreateActive(key)
+		backend := newDrainTestSession("primary", "UNEXPECTED")
+		state := &interactiveState{agentSession: backend, platform: p, pendingMessages: []queuedMessage{{platform: p, content: "TAIL"}}}
+		// A live receiver makes the send result win deterministically over
+		// ctx.Done. Exercise the actual sending goroutine, not a mock error.
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		sender := &Engine{ctx: ctx}
+		send := make(chan error, 1)
+		go func() { send <- sender.sendQueuedInput(state, backend, queuedMessage{}, "FIRST") }()
+		e.SetEventIdleTimeout(2 * time.Second)
+		e.processInteractiveEvents(state, session, e.sessions, key, "", time.Now(), nil, send, nil)
+		if len(send) != 0 || len(backend.events) != 0 || !state.eventsNeedResync || len(state.pendingMessages) != 1 || len(p.getSent()) != 0 {
+			t.Fatalf("shutdown result: resync=%t pending=%d replies=%q", state.eventsNeedResync, len(state.pendingMessages), p.getSent())
+		}
+	})
+	for _, stage := range []string{"resume", "fresh_fallback", "late_success", "validate"} {
+		t.Run(stage, func(t *testing.T) {
+			e, p, _ := qxEnv(t)
+			session := e.sessions.GetOrCreateActive(key)
+			session.SetAgentSessionID("saved", "test")
+			e.sessions.Save()
+			if !session.TryLock() {
+				t.Fatal("primary busy")
+			}
+			e.ensureInteractiveStateForQueueing(key, p, nil)
+			state := e.interactiveStates[key]
+			state.pendingMessages = []queuedMessage{{platform: p, content: "TAIL"}}
+			entered := make(chan struct{})
+			a := &validatingAgent{}
+			calls := 0
+			a.validateFunc = func(ctx context.Context, id string) bool {
+				if stage != "validate" {
+					return true
+				}
+				close(entered)
+				<-ctx.Done()
+				return false
+			}
+			late := newControllableSession("late")
+			a.startSessionFn = func(ctx context.Context, id string) (AgentSession, error) {
+				calls++
+				if stage == "fresh_fallback" && calls == 1 {
+					return nil, errors.New("real resume failure")
+				}
+				if stage != "validate" && (calls == 1 || stage == "fresh_fallback") {
+					close(entered)
+				}
+				<-ctx.Done()
+				if stage == "late_success" {
+					return late, nil
+				}
+				return nil, ctx.Err()
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				msg := &Message{SessionKey: key, Content: "COLD", queuePlaceholder: state}
+				e.processInteractiveMessageWith(p, msg, session, a, e.sessions, key, "", key)
+			}()
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("start not reached")
+			}
+			markers, _ := filepath.Glob(filepath.Join(e.restartNoticeDir(), "*.json"))
+			e.cancel()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("canceled start stuck")
+			}
+			wantCalls, wantID := 1, "saved"
+			if stage == "validate" {
+				wantCalls = 0
+			}
+			if stage == "fresh_fallback" {
+				wantCalls, wantID = 2, ""
+			}
+			stored := NewSessionManager(e.sessions.StorePath()).LookupActive(key)
+			if calls != wantCalls || session.GetAgentSessionID() != wantID || stored == nil || stored.GetAgentSessionID() != wantID ||
+				session.HistoryAddedCount() != 0 || len(markers) != 0 || len(p.getSent()) != 0 || session.Busy() ||
+				e.interactiveStates[key] != state || len(state.pendingMessages) != 1 || (stage == "late_success" && late.Alive()) {
+				t.Fatalf("canceled start calls=%d id=%q history=%d markers=%d replies=%q", calls, session.GetAgentSessionID(), session.HistoryLen(), len(markers), p.getSent())
+			}
+		})
+	}
 	for _, stage := range []string{"before_dequeue", "after_dequeue"} {
 		t.Run(stage, func(t *testing.T) {
 			e, p, a := qxEnv(t)
@@ -666,5 +777,327 @@ func TestDrainPendingMessagesCancellation(t *testing.T) {
 				t.Fatal("canceled drain dequeued a timer")
 			}
 		})
+	}
+}
+
+func TestProcessRotationFailureQueuePlaceholder(t *testing.T) {
+	const route = "test:chat:commander"
+	for _, phase := range []string{"workspace", "replaced", "rebound"} {
+		t.Run(phase, func(t *testing.T) {
+			e, p, global := qxEnv(t)
+			e.SetMultiWorkspace(t.TempDir(), filepath.Join(t.TempDir(), "bindings.json"))
+			dir := t.TempDir()
+			key := dir + ":" + route
+			sm := NewSessionManager(filepath.Join(dir, "sessions.json"))
+			a := &tfAgent{started: make(chan tfStart, 4)}
+			ws := e.workspacePool.GetOrCreate(dir)
+			ws.mu.Lock()
+			ws.agent, ws.sessions = a, sm
+			ws.mu.Unlock()
+			e.workspaceBindings.Bind("project:test", workspaceChannelKey("test", "chat"), "chat", dir)
+			session := sm.GetOrCreateActive(route)
+			if !session.TryLock() {
+				t.Fatal("primary busy")
+			}
+			e.ensureInteractiveStateForQueueing(key, p, nil)
+			state := e.interactiveStates[key]
+			if err := e.ExecuteTimerJob(&TimerJob{ID: "late", SessionKey: route, Prompt: "LATE"}); !errors.Is(err, ErrQueuedForBusySession) {
+				t.Fatalf("late timer: %v", err)
+			}
+			if phase == "replaced" {
+				// The release check found work, then the original placeholder
+				// was replaced before the asynchronous continuation ran.
+				current := &interactiveState{placeholder: true, platform: p}
+				e.interactiveStates[key] = current
+				done := make(chan bool, 1)
+				go func() { done <- e.processRotationFailureQueue(state, session, sm, key) }()
+				select {
+				case took := <-done:
+					if !took {
+						session.Unlock()
+					}
+				case start := <-a.started:
+					start.s.finish("UNEXPECTED")
+					<-done
+					t.Fatal("stale queue started on replacement")
+				case <-time.After(3 * time.Second):
+					t.Fatal("replacement check stuck")
+				}
+				if e.interactiveStates[key] != current || session.HistoryAddedCount() != 0 || session.Busy() {
+					t.Fatal("replacement modified")
+				}
+				return
+			}
+			if phase == "rebound" {
+				other := t.TempDir()
+				foreign := e.workspacePool.GetOrCreate(other)
+				foreign.mu.Lock()
+				foreign.agent, foreign.sessions = global, e.sessions
+				foreign.mu.Unlock()
+				e.workspaceBindings.Bind("project:test", workspaceChannelKey("test", "chat"), "chat", other)
+			}
+			e.releaseRotationReservation(session, sm, key)
+			select {
+			case start := <-global.started:
+				start.s.finish("WRONG")
+				t.Fatal("late timer followed new binding")
+			case start := <-a.started:
+				if !strings.Contains(start.prompt, "LATE") {
+					t.Fatalf("unexpected input %q", start.prompt)
+				}
+				start.s.finish("DONE")
+			case <-time.After(3 * time.Second):
+				t.Fatal("late timer never started")
+			}
+			tfWait(t, func() bool { return !session.Busy() })
+			e.interactiveMu.Lock()
+			got := e.interactiveStates[key]
+			e.interactiveMu.Unlock()
+			if got == nil || got.workspaceDir != dir || got.agent != a || got.logicalSessionID != session.ID || len(a.started) != 0 {
+				t.Fatalf("late timer lost original workspace %q", dir)
+			}
+		})
+	}
+}
+
+func TestDrainOrphanedQueueTopicIdle(t *testing.T) {
+	for _, tc := range []string{"empty", "missing", "stopped", "switched", "foreign", "rotation_failure"} {
+		t.Run(tc, func(t *testing.T) {
+			e, p, a := qxEnv(t)
+			key := "test:chat:thread:one"
+			if tc == "rotation_failure" {
+				key = "missing:chat:thread:one"
+			}
+			session := e.sessions.GetOrCreateActive(key)
+			if !session.TryLock() {
+				t.Fatal("primary busy")
+			}
+			g := &topicGroup{limit: 1, running: map[string]*topicRun{key: {}}, waiting: map[string][]topicEnvelope{}}
+			e.topicGroups = map[string]*topicGroup{"g": g}
+			if tc != "missing" && tc != "rotation_failure" {
+				e.ensureInteractiveStateForQueueing(key, p, nil)
+				switch tc {
+				case "stopped":
+					e.interactiveStates[key].markStopped()
+				case "foreign":
+					e.interactiveStates[key].logicalSessionID = "foreign"
+				case "switched":
+					e.sessions.NewSession(key, "next")
+				}
+			}
+			if tc == "rotation_failure" {
+				if _, err := e.sessions.PrepareRotation(key, session.ID, "late", "next", "handoff"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e.drainOrphanedQueue(session, e.sessions, key, a, "")
+			released := func() bool {
+				e.topicMu.Lock()
+				defer e.topicMu.Unlock()
+				return g.running[key] == nil
+			}
+			if tc == "rotation_failure" {
+				tfWait(t, func() bool { op, _ := e.sessions.Rotation("late"); return op.Status == "FAILED" && !session.Busy() })
+				tfWait(t, released)
+			}
+			if session.Busy() || !released() {
+				t.Fatal("topic slot retained after releasing primary")
+			}
+		})
+	}
+}
+
+type qxAcceptGate struct {
+	*tqPlatform
+	entered, release chan struct{}
+}
+
+func (p *qxAcceptGate) ReconstructReplyCtx(key string) (any, error) {
+	close(p.entered)
+	<-p.release
+	return p.tqPlatform.ReconstructReplyCtx(key)
+}
+
+// Pause after LookupActive but before accept reserves its snapshot. The
+// lifecycle command can start or finish without any sleeps or test-only hook.
+func TestQueueExecutorAcceptLifecycle(t *testing.T) {
+	for _, tc := range []string{"new", "switching", "stop"} {
+		t.Run(tc, func(t *testing.T) {
+			const key = "test:chat:commander"
+			p := &qxAcceptGate{&tqPlatform{&tfPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}}, make(chan struct{}), make(chan struct{})}
+			a := &tfAgent{started: make(chan tfStart, 2)}
+			e := NewEngine("test", a, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+			e.dataDir = t.TempDir()
+			if tc != "stop" {
+				defer e.Stop()
+			}
+			old := e.sessions.GetOrCreateActive(key)
+			x := newQueueExecutor(&APIServer{engines: map[string]*Engine{"test": e}}, t.Context(), func(context.Context, string, string, queueTurnReport) error { return nil })
+			result := make(chan int, 1)
+			go func() {
+				_, code, _ := x.accept(queueTurnRequest{ItemID: "race", Project: "test", SessionKey: key, Prompt: "PATROL", NewSession: true})
+				result <- code
+			}()
+			select {
+			case <-p.entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("accept not reached")
+			}
+			want := http.StatusConflict
+			switch tc {
+			case "new":
+				e.cmdNew(p, &Message{SessionKey: key, Platform: "test", ReplyCtx: tfContext{"chat", "", "root"}}, nil)
+				if e.sessions.LookupActive(key) == old {
+					t.Fatal("/new did not switch")
+				}
+			case "switching":
+				defer e.beginRotationLifecycle(key)()
+			case "stop":
+				if err := e.Stop(); err != nil {
+					t.Fatal(err)
+				}
+				want = http.StatusServiceUnavailable
+			}
+			close(p.release)
+			select {
+			case code := <-result:
+				if code != want {
+					e.cancel()
+					qxWaitReported(t, x)
+					t.Fatalf("stale reservation accepted: got HTTP %d, want %d", code, want)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("accept deadlock")
+			}
+			if old.Busy() || len(e.interactiveStates) != 0 || len(x.items) != 0 || len(a.started) != 0 {
+				t.Fatal("rejected accept leaked a reservation")
+			}
+		})
+	}
+}
+
+// A live primary may already have an idle callback in flight when the
+// patrol takes the reservation. Simulate both the old and a re-armed token.
+func TestQueueExecutorNewSessionDrainsTimersIdleRace(t *testing.T) {
+	for _, withTimer := range []bool{true, false} {
+		name := "empty"
+		if withTimer {
+			name = "timer"
+		}
+		t.Run(name, func(t *testing.T) {
+			const key = "test:chat:commander"
+			e, p, a := qxEnv(t)
+			e.SetAgentSessionIdleTimeout(time.Hour)
+			tfSend(e, p.tfPlatform, "", "MAIN")
+			main := tfNext(t, a, "MAIN")
+			main.s.finish("READY")
+			qxIdle(t, e, key)
+			e.interactiveMu.Lock()
+			state := e.interactiveStates[key]
+			e.interactiveMu.Unlock()
+			token := func() uint64 { state.mu.Lock(); defer state.mu.Unlock(); return state.agentSessionIdleToken }
+			old := token()
+			if old == 0 {
+				t.Fatal("missing idle callback")
+			}
+			x, side, _, _ := qxPatrol(t, e, a, key)
+			e.cleanupInteractiveStateForIdleToken(key, state, old, time.Hour)
+			e.scheduleAgentSessionIdleClose(key, state)
+			if next := token(); next != 0 {
+				e.cleanupInteractiveStateForIdleToken(key, state, next, time.Hour)
+			}
+			if !main.s.Alive() {
+				t.Fatal("idle callback closed reserved primary")
+			}
+			if withTimer {
+				qxFireTimer(t, e, key)
+			}
+			side.s.finish("DONE")
+			if withTimer {
+				start := tfNext(t, a, "FIRST")
+				if start.s != main.s {
+					t.Fatal("primary changed during idle callback")
+				}
+				start.s.finish("DELIVERED")
+			}
+			qxWaitReported(t, x)
+			qxIdle(t, e, key)
+			if token() == 0 || token() == old {
+				t.Fatal("idle close was not re-armed")
+			}
+			e.cleanupInteractiveStateForIdleToken(key, state, token(), time.Hour)
+			if main.s.Alive() {
+				t.Fatal("idle callback blocked after patrol")
+			}
+		})
+	}
+}
+
+func TestDrainOrphanedQueueLateTimer(t *testing.T) {
+	const key = "test:chat:commander"
+	e, p, a := qxEnv(t)
+	session := e.sessions.GetOrCreateActive(key)
+	if !session.TryLock() {
+		t.Fatal("primary busy")
+	}
+	e.ensureInteractiveStateForQueueing(key, p, nil)
+	// The timer saw busy, but the empty drain won interactiveMu before
+	// the append. The retry must not turn a rejected/full queue into success.
+	if session.TryLock() {
+		t.Fatal("missing reservation")
+	}
+	e.drainOrphanedQueue(session, e.sessions, key, a, "")
+	done := make(chan error, 1)
+	go func() {
+		done <- e.queueScheduledForBusySession(p, &Message{SessionKey: key, Platform: "test", UserID: "timer", Content: "LATE"}, session, e.sessions, key, a, "")
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("timer lost after release: %v", err)
+	case start := <-a.started:
+		if !strings.Contains(start.prompt, "LATE") {
+			t.Fatal(start.prompt)
+		}
+		start.s.finish("ACK")
+	case <-time.After(3 * time.Second):
+		t.Fatal("late timer blocked")
+	}
+	if err := <-done; err != nil || session.Busy() || len(a.started) > 0 {
+		t.Fatalf("late timer did not finish once: %v", err)
+	}
+}
+
+// Inspect accept's postcondition immediately, without waiting for PATROL.
+// Mute and reply tracking belong to the side turn only.
+func TestQueueExecutorAcceptColdReservation(t *testing.T) {
+	e, p, a := qxEnv(t)
+	const key = "test:chat:commander"
+	active := e.sessions.GetOrCreateActive(key)
+	x := newQueueExecutor(&APIServer{engines: map[string]*Engine{"test": e}}, t.Context(), func(context.Context, string, string, queueTurnReport) error { return nil })
+	req := queueTurnRequest{ItemID: "q_cold", Project: "test", SessionKey: key, Prompt: "PATROL", NewSession: true, Mute: true}
+	if _, code, err := x.accept(req); err != nil || code != http.StatusAccepted {
+		t.Fatalf("accept: HTTP %d, %v", code, err)
+	}
+	e.interactiveMu.Lock()
+	primary := e.interactiveStates[key]
+	e.interactiveMu.Unlock()
+	if primary == nil || !active.Busy() {
+		t.Fatal("accept returned without reserving the primary queue")
+	}
+	primary.mu.Lock()
+	ok := primary.placeholder && primary.agentSession == nil && primary.platform == p && primary.replyCtx == (tfContext{"chat", "", "root"})
+	primary.mu.Unlock()
+	if !ok {
+		t.Fatal("missing primary placeholder or muted reply target")
+	}
+	qxFireTimer(t, e, key)
+	side := tfNext(t, a, "PATROL")
+	side.s.finish("MUTED")
+	first := tfNext(t, a, "FIRST")
+	first.s.finish("VISIBLE")
+	qxWaitReported(t, x)
+	qxIdle(t, e, key)
+	if side.s == first.s || tfSaw(p.tfPlatform, "MUTED") || !tfSaw(p.tfPlatform, "VISIBLE") || len(a.started) != 0 {
+		t.Fatalf("primary and patrol isolation failed: %q", p.getSent())
 	}
 }

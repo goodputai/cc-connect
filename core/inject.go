@@ -103,12 +103,19 @@ func agentTurnRunning(as AgentSession) bool {
 
 // sendForegroundMessage arms injection only after the initial input has been
 // written. Agents whose Send blocks for an entire turn never take this lock.
-func sendForegroundMessage(state *interactiveState, as AgentSession, prompt, messageID string, images []ImageAttachment, files []FileAttachment) error {
+func (e *Engine) sendForegroundMessage(state *interactiveState, as AgentSession, prompt, messageID string, images []ImageAttachment, files []FileAttachment) error {
 	if _, ok := as.(MidTurnMessageSender); !ok {
+		if e.drainCanceled() {
+			return errDrainCanceled
+		}
 		return as.Send(prompt, messageID, images, files)
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	// Waiting for a mid-turn writer can span Engine.Stop.
+	if e.drainCanceled() {
+		return errDrainCanceled
+	}
 	if state.stopped || state.agentSession != as {
 		return fmt.Errorf("agent session ended before send")
 	}

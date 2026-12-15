@@ -248,8 +248,9 @@ func (x *queueExecutor) accept(req queueTurnRequest) (queueTurnReport, int, erro
 			return queueTurnReport{}, http.StatusConflict, errors.New("session is busy")
 		}
 	}
-	if !active.TryLock() {
-		return queueTurnReport{}, http.StatusConflict, errors.New("session is busy")
+	key, code, err := engine.reserveQueueSession(req, manager, active, platform, replyCtx)
+	if err != nil {
+		return queueTurnReport{}, code, err
 	}
 	if req.StallAfter > 0 {
 		// The center owns the stall threshold; adopt it for non-queue turns on this executor too.
@@ -262,16 +263,49 @@ func (x *queueExecutor) accept(req queueTurnRequest) (queueTurnReport, int, erro
 		runDone:     make(chan struct{}), stopDone: make(chan struct{}),
 	}
 	x.items[req.ItemID] = entry
-	go x.run(engine, agent, manager, active, platform, replyCtx, entry)
+	go x.run(engine, agent, manager, active, platform, replyCtx, key, entry)
 	return start, http.StatusAccepted, nil
 }
 
-func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager, active *Session, platform Platform, replyCtx any, entry *queueExecution) {
+// Reserve and publish the primary queue before launching run. A timer
+// that sees Busy must find a queue even if the patrol hasn't started yet.
+// accept holds x.mu; lifecycle commands take rotationMu before interactiveMu.
+func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManager, active *Session, p Platform, replyCtx any) (string, int, error) {
+	e.rotationMu.Lock()
+	defer e.rotationMu.Unlock()
+	e.interactiveMu.Lock()
+	defer e.interactiveMu.Unlock()
+	if !active.TryLock() {
+		return "", http.StatusConflict, errors.New("session is busy")
+	}
+	if e.drainCanceled() {
+		active.UnlockWithoutUpdate()
+		return "", http.StatusServiceUnavailable, errors.New("engine is stopping")
+	}
+	if e.rotationLifecycle[req.SessionKey] > 0 || manager.LookupActive(req.SessionKey) != active {
+		active.UnlockWithoutUpdate()
+		return "", http.StatusConflict, errors.New("active session changed")
+	}
+	key := e.interactiveKeyForSessionKeyLocked(req.SessionKey)
+	if req.NewSession {
+		e.ensureInteractiveStateForQueueingLocked(key, p, replyCtx)
+		state := e.interactiveStates[key]
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		if state.stopped || (state.logicalSessionID != "" && state.logicalSessionID != active.ID) {
+			active.UnlockWithoutUpdate()
+			return "", http.StatusConflict, errors.New("primary session is changing")
+		}
+		state.patrolReserved = state.agentSession != nil
+	}
+	return key, http.StatusAccepted, nil
+}
+
+func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager, active *Session, platform Platform, replyCtx any, key string, entry *queueExecution) {
 	req, observation := entry.request, entry.observation
 	go x.reportTurn(entry)
 	defer close(entry.runDone)
 	defer observation.finish("failed", "error_or_interrupted", "")
-	key := engine.interactiveKeyForSessionKey(req.SessionKey)
 	workspace := strings.TrimSuffix(key, ":"+req.SessionKey)
 	if workspace == key {
 		workspace = ""

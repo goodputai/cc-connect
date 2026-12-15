@@ -477,27 +477,42 @@ func (e *Engine) runLatestRotation(state *interactiveState, old *Session, sm *Se
 // replacement handoff to the source conversation.
 func (e *Engine) processRotationFailureQueue(state *interactiveState, session *Session, sm *SessionManager, key string) bool {
 	e.rotationMu.Lock()
-	if sm.LookupActive(sm.KeyForSession(session.ID)) != session {
+	route := sm.KeyForSession(session.ID)
+	if route == "" || sm.LookupActive(route) != session {
 		e.rotationMu.Unlock()
 		return false
 	}
 	state.mu.Lock()
-	if e.drainCanceled() || state.stopped || len(state.pendingMessages) == 0 {
+	if e.drainCanceled() || state.stopped || (state.logicalSessionID != "" && state.logicalSessionID != session.ID) || len(state.pendingMessages) == 0 {
 		state.mu.Unlock()
 		e.rotationMu.Unlock()
 		return false
 	}
 	q := state.pendingMessages[0]
 	state.pendingMessages = state.pendingMessages[1:]
+	cold := state.agentSession == nil && (state.placeholder || state.rotationRecovery)
 	state.rotationRecovery = false
 	agent := state.agent
 	workspace := state.workspaceDir
 	state.mu.Unlock()
 	e.rotationMu.Unlock()
-	if agent == nil {
-		agent, _ = e.sessionContextForKey(sm.KeyForSession(session.ID))
+	// A placeholder created after the first empty check has no workspace
+	// metadata yet. Recover it from the reserved key, not a new binding.
+	if workspace == "" {
+		if dir, found := strings.CutSuffix(key, ":"+route); found {
+			workspace = dir
+		}
 	}
-	msg := q.foregroundMessage(sm.KeyForSession(session.ID))
+	if agent == nil && workspace != "" {
+		agent, _, _ = e.getOrCreateWorkspaceAgent(workspace)
+	}
+	if agent == nil {
+		agent, _ = e.sessionContextForKey(route)
+	}
+	msg := q.foregroundMessage(route)
+	if cold {
+		msg.queuePlaceholder = state
+	}
 	e.processInteractiveMessageWith(q.platform, msg, session, agent, sm, key, workspace, msg.SessionKey)
 	return true
 }
@@ -507,9 +522,10 @@ func (e *Engine) processRotationFailureQueue(state *interactiveState, session *S
 func (e *Engine) releaseRotationReservation(session *Session, sm *SessionManager, key string) {
 	e.rotationMu.Lock()
 	route := sm.KeyForSession(session.ID)
-	if e.drainCanceled() || sm.LookupActive(route) != session {
+	if e.drainCanceled() || route == "" || sm.LookupActive(route) != session {
 		session.Unlock()
 		e.rotationMu.Unlock()
+		e.idleAfterDrain(route)
 		return
 	}
 	op, pending := sm.PendingRotation(route, session.ID)
@@ -518,7 +534,11 @@ func (e *Engine) releaseRotationReservation(session *Session, sm *SessionManager
 	hasQueue := false
 	if state != nil {
 		state.mu.Lock()
-		hasQueue = !state.stopped && len(state.pendingMessages) > 0
+		owned := !state.stopped && (state.logicalSessionID == "" || state.logicalSessionID == session.ID)
+		hasQueue = owned && len(state.pendingMessages) > 0
+		if owned && !pending && !hasQueue && state.placeholder && state.agentSession == nil {
+			delete(e.interactiveStates, key)
+		}
 		state.mu.Unlock()
 	}
 	if pending {
@@ -556,6 +576,7 @@ func (e *Engine) releaseRotationReservation(session *Session, sm *SessionManager
 	session.Unlock()
 	e.interactiveMu.Unlock()
 	e.rotationMu.Unlock()
+	e.idleAfterDrain(route)
 }
 
 func (e *Engine) beginRotationLifecycle(route string) func() {
