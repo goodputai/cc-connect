@@ -2185,18 +2185,41 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 		}
 	}
 	if err != nil {
+		// Same lock order as armDeferredWatchdog. Claim only items still
+		// waiting; the delivery worker exclusively owns its in-flight batch.
+		var waiting []*deferredMessage
+		s.queueMu.Lock()
 		s.pendingMu.Lock()
 		_, unresolved := s.pending[id]
 		delete(s.pending, id)
-		if unresolved && (start || writeTimeout) && s.cancel != nil {
-			// Unknown turn ID after a lost response: never reuse this stream.
+		abort := unresolved && (start || writeTimeout)
+		if abort {
 			s.alive.Store(false)
-			s.cancel()
+			if !s.closing {
+				waiting, s.messageQueue = s.messageQueue, nil
+				s.stopDeferredWatchdogLocked()
+			}
+			if s.cancel != nil {
+				s.cancel()
+			}
 		}
 		s.pendingMu.Unlock()
+		s.queueMu.Unlock()
 		if unresolved {
-			if start || writeTimeout {
+			if abort {
 				s.abortTransport()
+			}
+			if len(waiting) > 0 {
+				// The caller may itself hold queueDeliveryMu. Platform
+				// callbacks can re-enter the queue and must run independently.
+				go func(failure error) {
+					s.notifyWorkStateChanged()
+					for _, m := range waiting {
+						if m.Notify != nil {
+							m.Notify("", failure)
+						}
+					}
+				}(err)
 			}
 			return err
 		}

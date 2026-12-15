@@ -433,3 +433,47 @@ func TestDeferredQueue_StartTimeoutAndClose(t *testing.T) {
 		})
 	}
 }
+
+func TestDeferredQueue_FailedTurnWaitingStartTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := newDeferredRPC(t)
+		s.currentTurn = ""
+		s.stdin = &steerRPCWriter{write: func([]byte) {}}
+		done := make(chan error, 1)
+		go func() { done <- s.Send("first", "first", nil, nil) }()
+		synctest.Wait()
+		startDeferredTurn(s, "foreground")
+		out := make(chan string, 6)
+		for _, id := range []string{"one", "two"} {
+			id := id
+			err := s.EnqueueMidTurn(core.DeferredMessage{Prompt: id, MessageID: id, Files: []core.FileAttachment{{FileName: "note", Data: []byte("text")}}, Notify: func(status string, err error) {
+				if err == nil || status == core.DeferredCanceled || s.PendingMidTurnMessages() != 0 {
+					out <- "missing error"
+					return
+				}
+				out <- id + ":" + err.Error()
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		s.handleNotification("turn/completed", []byte(`{"threadId":"thread-1","turn":{"id":"foreground","status":"failed"}}`))
+		synctest.Wait()
+		if s.PendingMidTurnMessages() != 2 || len(out) != 0 {
+			t.Fatal("messages left pending queue too soon")
+		}
+		time.Sleep(appServerRequestTimeout + time.Second)
+		synctest.Wait()
+		if err := <-done; err == nil || s.PendingMidTurnMessages() != 0 {
+			t.Fatal("timeout lost")
+		}
+		for _, id := range []string{"one", "two"} {
+			awaitDeferred(t, out, id+":turn/start timed out")
+		}
+		_ = s.Close()
+		synctest.Wait()
+		if len(out) != 0 {
+			t.Fatal("double notification on close")
+		}
+	})
+}

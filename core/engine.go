@@ -6790,7 +6790,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						break
 					}
 				}
-				e.send(p, replyCtx, userMsg)
+				if !event.Done || streamCard == nil || streamCard.Failed() || streamCard.Finalize(e.ctx, userMsg) != nil {
+					e.send(p, replyCtx, userMsg)
+				}
 				e.notifyTurnFailed(p, replyCtx, userMsg)
 			}
 			// A native failure can arrive before the turn/start response.
