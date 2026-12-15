@@ -75,7 +75,8 @@ func TestAppServerSession_HandleRateLimitsUpdatedCachesUsage(t *testing.T) {
 }
 
 func TestAppServerSession_HandleThreadTokenUsageUpdatedCachesContextUsage(t *testing.T) {
-	s := &appServerSession{}
+	s := &appServerSession{currentTurn: "turn-1"}
+	s.threadID.Store("thread-1")
 	raw, err := json.Marshal(appServerThreadTokenUsageNotification{
 		ThreadID: "thread-1",
 		TurnID:   "turn-1",
@@ -139,11 +140,10 @@ func TestAppServerSession_RequestTimeoutIncludesBlockedStdinWrite(t *testing.T) 
 	defer func() { _ = stdin.Close() }()
 
 	s := &appServerSession{
-		ctx:     ctx,
-		cancel:  cancel,
-		events:  make(chan core.Event),
-		stdin:   stdin,
-		pending: make(map[int64]chan rpcResponseEnvelope),
+		ctx:    ctx,
+		cancel: cancel,
+		events: make(chan core.Event),
+		stdin:  stdin,
 	}
 
 	done := make(chan error, 1)

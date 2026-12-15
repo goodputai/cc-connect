@@ -29,6 +29,7 @@ func TestSendMidTurn_UsesSteerAndPreservesGoal(t *testing.T) {
 		}
 		// Notifications can advance the turn while the RPC is in flight. The
 		// request must not hold stateMu or overwrite this newer turn on return.
+		s.completeTurn()
 		s.handleNotification("turn/started", json.RawMessage(`{"threadId":"thread-1","turn":{"id":"turn-2"}}`))
 		s.handleResponse(rpcResponseEnvelope{ID: request.ID, Result: json.RawMessage(`{"turnId":"turn-1"}`)})
 	}}

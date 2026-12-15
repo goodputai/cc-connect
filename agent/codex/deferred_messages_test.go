@@ -136,6 +136,7 @@ func TestDeferredQueue_RejectedReviewCompactOrExpiredTurnWaits(t *testing.T) {
 			r.reject["blocked-turn"] = true
 			out := make(chan string, 2)
 			_ = s.EnqueueMidTurn(core.DeferredMessage{Prompt: "marker", Attempted: true, Notify: deferredNotify(out)})
+			s.completeTurn()
 			startDeferredTurn(s, "blocked-turn")
 			if kind != "expired" {
 				s.stateMu.Lock()
@@ -150,6 +151,7 @@ func TestDeferredQueue_RejectedReviewCompactOrExpiredTurnWaits(t *testing.T) {
 				t.Fatalf("delivered to blocked turn: %s", got)
 			case <-time.After(30 * time.Millisecond):
 			}
+			s.completeTurn()
 			startDeferredTurn(s, "normal-turn")
 			awaitDeferred(t, out, core.DeferredInserted)
 			if s.PendingMidTurnMessages() != 0 {

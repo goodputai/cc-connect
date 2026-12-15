@@ -2,6 +2,7 @@ package codex
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,14 @@ import (
 
 	"github.com/chenhg5/cc-connect/core"
 )
+
+// Exactly one of the reader, cancellation or transport shutdown removes a
+// request under pendingMu. The reader binds its IDs before publishing a reply.
+type pendingRPC struct {
+	method   string
+	deadline time.Time
+	reply    chan rpcResponseEnvelope
+}
 
 type rpcResponseEnvelope struct {
 	ID     any             `json:"id"`
@@ -102,12 +111,16 @@ type threadGoalClearResponse struct {
 }
 
 type threadGoalNotification struct {
+	TurnID   string     `json:"turnId"`
 	ThreadID string     `json:"threadId"`
 	Goal     threadGoal `json:"goal"`
 }
 
 type errorNotification struct {
-	Message string `json:"message"`
+	ThreadID  string `json:"threadId"`
+	TurnID    string `json:"turnId"`
+	WillRetry bool   `json:"willRetry"`
+	Message   string `json:"message"`
 }
 
 type appServerRateLimitsResponse struct {
@@ -190,7 +203,7 @@ type appServerSession struct {
 	nextID atomic.Int64
 
 	pendingMu sync.Mutex
-	pending   map[int64]chan rpcResponseEnvelope
+	pending   map[int64]pendingRPC
 
 	approvalsMu      sync.Mutex
 	pendingApprovals map[string]chan core.PermissionResult
@@ -220,7 +233,8 @@ type appServerSession struct {
 	stateMu                sync.Mutex
 	pendingMsgs            []string
 	currentTurn            string
-	lastNativeTurnActivity time.Time // guarded by stateMu; also refreshed by a new goal
+	completedTurns         map[string]struct{} // session-local IDs only, guarded by stateMu
+	lastNativeTurnActivity time.Time           // guarded by stateMu; also refreshed by a new goal
 	preambleSent           bool
 
 	goalClearPending  int
@@ -260,7 +274,7 @@ func newAppServerSession(ctx context.Context, url, workDir, model, effort, mode,
 		events:           make(chan core.Event, 128),
 		ctx:              sessionCtx,
 		cancel:           cancel,
-		pending:          make(map[int64]chan rpcResponseEnvelope),
+		pending:          make(map[int64]pendingRPC),
 		pendingApprovals: make(map[string]chan core.PermissionResult),
 		preambleSent:     resumeID != "" && resumeID != core.ContinueSession,
 	}
@@ -384,11 +398,11 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 		if err := s.request("thread/resume", params, &resp); err != nil {
 			return err
 		}
-		if resp.Thread.ID == "" {
+		if strings.TrimSpace(resp.Thread.ID) == "" {
 			return fmt.Errorf("codex app-server resume returned empty thread id")
 		}
 		s.applyThreadRuntimeState(resp.Cwd, resp.Model, resp.ReasoningEffort)
-		s.threadID.Store(resp.Thread.ID)
+
 		slog.Info("codex app-server thread resumed", "thread_id", resp.Thread.ID)
 		if err := s.syncGoalAfterResume(); err != nil {
 			if core.IsGoalQuery(s.ctx) {
@@ -403,11 +417,11 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 	if err := s.request("thread/start", s.threadRequestParams(), &resp); err != nil {
 		return err
 	}
-	if resp.Thread.ID == "" {
+	if strings.TrimSpace(resp.Thread.ID) == "" {
 		return fmt.Errorf("codex app-server start returned empty thread id")
 	}
 	s.applyThreadRuntimeState(resp.Cwd, resp.Model, resp.ReasoningEffort)
-	s.threadID.Store(resp.Thread.ID)
+
 	slog.Info("codex app-server thread started", "thread_id", resp.Thread.ID)
 	return nil
 }
@@ -571,16 +585,8 @@ func (s *appServerSession) send(prompt string, messageID string, images []core.I
 	if err := s.request("turn/start", params, &resp); err != nil {
 		return fmt.Errorf("codex app-server turn/start: %w", err)
 	}
-	if resp.Turn.ID == "" {
-		return fmt.Errorf("codex app-server turn/start returned empty turn id")
-	}
-
-	s.stateMu.Lock()
-	s.currentTurn = resp.Turn.ID
-	s.lastNativeTurnActivity = time.Now()
-	s.pendingMsgs = s.pendingMsgs[:0]
-	s.stateMu.Unlock()
-
+	// The reader may already have delivered this turn and started another.
+	// Never reset its state from the sending goroutine.
 	return nil
 }
 
@@ -1136,7 +1142,9 @@ func (s *appServerSession) readLoop(r io.Reader) {
 		case hasID && !hasMethod:
 			// Response to one of our requests.
 			var resp rpcResponseEnvelope
-			if err := json.Unmarshal(data, &resp); err != nil {
+			decoder := json.NewDecoder(bytes.NewReader(data))
+			decoder.UseNumber()
+			if err := decoder.Decode(&resp); err != nil {
 				slog.Debug("codex app-server: bad response envelope", "error", err)
 				continue
 			}
@@ -1222,46 +1230,99 @@ func (s *appServerSession) waitLoop() {
 
 func (s *appServerSession) handleResponse(resp rpcResponseEnvelope) {
 	id, ok := rpcIDToInt64(resp.ID)
-	if !ok {
+	if !ok || id <= 0 {
 		return
 	}
 
 	s.pendingMu.Lock()
-	ch := s.pending[id]
-	delete(s.pending, id)
-	s.pendingMu.Unlock()
-
-	if ch == nil {
+	req, ok := s.pending[id]
+	if !ok || !time.Now().Before(req.deadline) || (s.ctx != nil && s.ctx.Err() != nil) {
+		s.pendingMu.Unlock()
 		return
 	}
-
-	select {
-	case ch <- resp:
-	default:
+	delete(s.pending, id)
+	started := false
+	if resp.Error == nil {
+		switch req.method {
+		case "thread/start", "thread/resume":
+			var init threadStartResponse
+			if json.Unmarshal(resp.Result, &init) == nil && strings.TrimSpace(init.Thread.ID) != "" {
+				s.threadID.Store(init.Thread.ID)
+			}
+		case "turn/start":
+			var start turnStartResponse
+			if json.Unmarshal(resp.Result, &start) != nil || strings.TrimSpace(start.Turn.ID) == "" {
+				resp.Error = &rpcError{Message: "codex app-server turn/start returned empty turn id"}
+			} else {
+				var conflict bool
+				started, conflict = s.beginTurn(start.Turn.ID)
+				if conflict {
+					resp.Error = &rpcError{Message: "turn/start: conflicting turn id"}
+				}
+			}
+		}
 	}
+	req.reply <- resp
+	s.pendingMu.Unlock()
+	if started {
+		s.wakeTurn()
+	}
+}
+
+func (s *appServerSession) ownsThread(id string) bool {
+	return strings.TrimSpace(id) != "" && id == s.CurrentSessionID()
+}
+
+func (s *appServerSession) ownsTurn(threadID, turnID string) bool {
+	if !s.ownsThread(threadID) || strings.TrimSpace(turnID) == "" {
+		return false
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return turnID == s.currentTurn
+}
+
+// Either turn/started or the turn/start response may arrive first. A delayed
+// receipt for a finished turn still belongs to its sender, even during a
+// subsequent autonomous goal turn. Neither duplicate may clear buffered text.
+func (s *appServerSession) beginTurn(id string) (started, conflict bool) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if _, done := s.completedTurns[id]; done || id == s.currentTurn {
+		return false, false
+	}
+	if s.currentTurn != "" {
+		return false, true
+	}
+	s.currentTurn = id
+	s.lastNativeTurnActivity = time.Now()
+	s.turnSequence++
+	s.turnUnsteerable = false
+	s.pendingMsgs = s.pendingMsgs[:0]
+	return true, false
+}
+
+func (s *appServerSession) wakeTurn() {
+	s.storeContextUsage(nil)
+	s.stopDeferredWatchdog()
+	s.signalDeferredMessages()
 }
 
 func (s *appServerSession) handleNotification(method string, paramsRaw json.RawMessage) {
 	switch method {
 	case "turn/started":
 		var notif turnNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
-			s.stateMu.Lock()
-			s.currentTurn = notif.Turn.ID
-			s.lastNativeTurnActivity = time.Now()
-			s.turnSequence++
-			s.turnUnsteerable = false
-			s.pendingMsgs = s.pendingMsgs[:0]
-			s.stateMu.Unlock()
-			s.storeContextUsage(nil)
-			s.stopDeferredWatchdog()
-			s.signalDeferredMessages()
+		if json.Unmarshal(paramsRaw, &notif) != nil || !s.ownsThread(notif.ThreadID) || strings.TrimSpace(notif.Turn.ID) == "" {
+			return
+		}
+		if started, _ := s.beginTurn(notif.Turn.ID); started {
+			s.wakeTurn()
 			s.notifyWorkStateChanged()
 		}
 
 	case "item/started":
 		var notif itemNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+		if json.Unmarshal(paramsRaw, &notif) == nil && s.ownsTurn(notif.ThreadID, notif.TurnID) {
 			kind, _ := notif.Item["type"].(string)
 			if kind == "enteredReviewMode" || kind == "contextCompaction" {
 				s.stateMu.Lock()
@@ -1273,39 +1334,36 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 
 	case "item/completed":
 		var notif itemNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+		if json.Unmarshal(paramsRaw, &notif) == nil && s.ownsTurn(notif.ThreadID, notif.TurnID) {
 			s.handleItemCompleted(notif.Item)
 		}
 
 	case "turn/completed":
 		var notif turnNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
-			s.completeTurn()
+		if json.Unmarshal(paramsRaw, &notif) != nil || !s.ownsTurn(notif.ThreadID, notif.Turn.ID) {
+			return
 		}
+		s.completeTurn()
 
 	case "thread/status/changed":
-		var notif struct {
-			ThreadID string `json:"threadId"`
-			Status   struct {
-				Type string `json:"type"`
-			} `json:"status"`
-		}
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil && notif.Status.Type == "idle" {
-			// In codex 0.125+, thread going idle signals turn completion.
-			s.completeTurn()
-		}
+		// Idle carries no turn ID. It can precede the final answer or belong
+		// to a previous turn. Only turn/completed may finish the parent.
+		return
 
 	case "thread/goal/updated":
 		var notif threadGoalNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
-			s.handleGoalUpdated(notif.Goal)
+		if json.Unmarshal(paramsRaw, &notif) != nil || !s.ownsThread(notif.ThreadID) ||
+			(notif.Goal.ThreadID != "" && notif.Goal.ThreadID != notif.ThreadID) ||
+			(notif.TurnID != "" && !s.ownsTurn(notif.ThreadID, notif.TurnID)) {
+			return
 		}
+		s.handleGoalUpdated(notif.Goal)
 
 	case "thread/goal/cleared":
 		var notif struct {
 			ThreadID string `json:"threadId"`
 		}
-		if json.Unmarshal(paramsRaw, &notif) != nil || notif.ThreadID != s.CurrentSessionID() {
+		if json.Unmarshal(paramsRaw, &notif) != nil || !s.ownsThread(notif.ThreadID) {
 			return
 		}
 		s.goalMu.Lock()
@@ -1333,13 +1391,14 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 
 	case "thread/tokenUsage/updated":
 		var notif appServerThreadTokenUsageNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+		if json.Unmarshal(paramsRaw, &notif) == nil && s.ownsTurn(notif.ThreadID, notif.TurnID) {
 			s.storeContextUsage(mapAppServerTokenUsage(notif))
 		}
 
 	case "error":
 		var notif errorNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil && strings.TrimSpace(notif.Message) != "" {
+		if json.Unmarshal(paramsRaw, &notif) == nil && !notif.WillRetry &&
+			s.ownsTurn(notif.ThreadID, notif.TurnID) && strings.TrimSpace(notif.Message) != "" {
 			s.emitError(fmt.Errorf("%s", notif.Message))
 		}
 	}
@@ -1680,7 +1739,7 @@ func toInt(v any) (int, bool) {
 func rpcIDToInt64(v any) (int64, bool) {
 	switch id := v.(type) {
 	case float64:
-		return int64(id), true
+		return int64(id), id > 0 && float64(int64(id)) == id
 	case int64:
 		return id, true
 	case int:
@@ -1698,6 +1757,10 @@ func (s *appServerSession) completeTurn() {
 		s.stateMu.Unlock()
 		return
 	}
+	if s.completedTurns == nil {
+		s.completedTurns = make(map[string]struct{})
+	}
+	s.completedTurns[s.currentTurn] = struct{}{}
 	s.currentTurn = ""
 	s.turnCompletions++
 	s.lastTurnCompletedAt = time.Now()
@@ -1960,14 +2023,23 @@ func (s *appServerSession) emitError(err error) {
 }
 
 func (s *appServerSession) rejectPending(err error) {
+	// Only readLoop and waitLoop call this, on terminal transport failure.
+	// A local rejection releases the waiter and its timer, so we must also
+	// interrupt a pending Write. Never wait for writeMu to close the pipe.
+	s.procMu.Lock()
+	stdin := s.stdin
+	s.stdin = nil
+	s.procMu.Unlock()
+
 	s.pendingMu.Lock()
-	defer s.pendingMu.Unlock()
-	for id, ch := range s.pending {
+	for id, req := range s.pending {
 		delete(s.pending, id)
-		select {
-		case ch <- rpcResponseEnvelope{ID: id, Error: &rpcError{Message: err.Error()}}:
-		default:
-		}
+		req.reply <- rpcResponseEnvelope{ID: id, Error: &rpcError{Message: err.Error()}}
+	}
+	s.pendingMu.Unlock()
+
+	if stdin != nil {
+		_ = stdin.Close()
 	}
 }
 
@@ -1977,44 +2049,68 @@ func (s *appServerSession) request(method string, params any, out any) error {
 
 func (s *appServerSession) requestWithTimeout(method string, params any, out any, timeout time.Duration) error {
 	id := s.nextID.Add(1)
-	ch := make(chan rpcResponseEnvelope, 1)
-
+	req := pendingRPC{method: method, deadline: time.Now().Add(timeout), reply: make(chan rpcResponseEnvelope, 1)}
 	s.pendingMu.Lock()
 	if s.pending == nil {
-		s.pending = make(map[int64]chan rpcResponseEnvelope)
+		s.pending = make(map[int64]pendingRPC)
 	}
-	s.pending[id] = ch
+	s.pending[id] = req
 	s.pendingMu.Unlock()
 
-	payload := map[string]any{
-		"jsonrpc": "2.0",
-		"id":      id,
-		"method":  method,
-		"params":  params,
-	}
-
-	deadline := time.Now().Add(timeout)
-	if err := s.writeJSONWithTimeout(method, payload, timeout); err != nil {
-		s.pendingMu.Lock()
-		delete(s.pending, id)
-		s.pendingMu.Unlock()
-		return err
-	}
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		s.pendingMu.Lock()
-		delete(s.pending, id)
-		s.pendingMu.Unlock()
-		return fmt.Errorf("%s timed out", method)
-	}
-
-	timer := time.NewTimer(remaining)
+	payload := map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}
+	written := make(chan error, 1)
+	go func() { written <- s.writeRequest(payload, id, req) }()
+	timer := time.NewTimer(time.Until(req.deadline))
 	defer timer.Stop()
-	ctxDone := s.contextDone()
-	select {
-	case resp := <-ch:
+
+	// A peer can reply before Write returns. The receipt wins if the reader
+	// has already committed it, including when the deadline is also ready.
+	var resp rpcResponseEnvelope
+	for {
+		var failure error
+		abort := false
+		select {
+		case resp = <-req.reply:
+		case err := <-written:
+			if err == nil {
+				written = nil
+				continue
+			}
+			failure = err
+		case <-s.contextDone():
+			failure = s.contextErr()
+		case <-timer.C:
+			// If both signals are ready, the write has already returned.
+			select {
+			case err := <-written:
+				if err != nil {
+					failure = err
+				}
+				written = nil
+			default:
+			}
+			abort = written != nil
+			if abort {
+				failure = fmt.Errorf("%s write timed out", method)
+			} else if failure == nil {
+				failure = fmt.Errorf("%s timed out", method)
+			}
+		}
+		if failure != nil {
+			s.pendingMu.Lock()
+			_, withdrawn := s.pending[id]
+			delete(s.pending, id)
+			s.pendingMu.Unlock()
+			if withdrawn {
+				if abort {
+					s.abortTransport()
+				}
+				return failure
+			}
+			resp = <-req.reply
+		}
 		if resp.Error != nil {
-			return fmt.Errorf("%s", strings.TrimSpace(resp.Error.Message))
+			return errors.New(strings.TrimSpace(resp.Error.Message))
 		}
 		if out != nil {
 			if err := json.Unmarshal(resp.Result, out); err != nil {
@@ -2022,36 +2118,6 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 			}
 		}
 		return nil
-	case <-ctxDone:
-		return s.contextErr()
-	case <-timer.C:
-		s.pendingMu.Lock()
-		delete(s.pending, id)
-		s.pendingMu.Unlock()
-		return fmt.Errorf("%s timed out", method)
-	}
-}
-
-func (s *appServerSession) writeJSONWithTimeout(method string, v any, timeout time.Duration) error {
-	done := make(chan error, 1)
-	go func() {
-		done <- s.writeJSON(v)
-	}()
-
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-
-	ctxDone := s.contextDone()
-	select {
-	case err := <-done:
-		return err
-	case <-ctxDone:
-		return s.contextErr()
-	case <-timer.C:
-		err := fmt.Errorf("%s write timed out", method)
-		slog.Warn("codex app-server write timed out, closing session", "method", method, "timeout", timeout)
-		s.abortTransport()
-		return err
 	}
 }
 
@@ -2101,20 +2167,47 @@ func (s *appServerSession) notify(method string, params any) error {
 }
 
 func (s *appServerSession) writeJSON(v any) error {
+	return s.writeRequest(v, 0, pendingRPC{})
+}
+
+func (s *appServerSession) writeRequest(v any, id int64, call pendingRPC) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("codex app-server encode: %w", err)
 	}
 
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	// A writer may have waited behind another RPC. Authorize it only now,
+	// with a current pipe and a still-live request. No short lock spans I/O.
+	if id != 0 {
+		s.pendingMu.Lock()
+	}
 	s.procMu.Lock()
 	stdin := s.stdin
+	if id != 0 {
+		req, ok := s.pending[id]
+		switch {
+		case !ok || req.reply != call.reply:
+			err = context.Canceled
+		case s.ctx != nil && s.ctx.Err() != nil:
+			err = s.ctx.Err()
+		case !time.Now().Before(req.deadline):
+			err = context.DeadlineExceeded
+		}
+	}
 	s.procMu.Unlock()
+	if id != 0 {
+		s.pendingMu.Unlock()
+	}
+	if err != nil {
+		return err
+	}
 	if stdin == nil {
 		return fmt.Errorf("codex app-server connection is closed")
 	}
 
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
 	if _, err := stdin.Write(append(b, '\n')); err != nil {
 		return fmt.Errorf("codex app-server write: %w", err)
 	}
