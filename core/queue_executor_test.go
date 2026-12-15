@@ -853,7 +853,13 @@ func TestProcessRotationFailureQueuePlaceholder(t *testing.T) {
 			e.interactiveMu.Lock()
 			got := e.interactiveStates[key]
 			e.interactiveMu.Unlock()
-			if got == nil || got.workspaceDir != dir || got.agent != a || got.logicalSessionID != session.ID || len(a.started) != 0 {
+			if got == nil {
+				t.Fatal("missing primary")
+			}
+			got.mu.Lock()
+			valid := got.workspaceDir == dir && got.agent == a && got.logicalSessionID == session.ID
+			got.mu.Unlock()
+			if !valid || len(a.started) != 0 {
 				t.Fatalf("late timer lost original workspace %q", dir)
 			}
 		})
@@ -1034,6 +1040,37 @@ func TestQueueExecutorNewSessionDrainsTimersIdleRace(t *testing.T) {
 }
 
 func TestDrainOrphanedQueueLateTimer(t *testing.T) {
+	for _, kind := range []string{"full", "dead", "stopped", "shutdown"} {
+		t.Run(kind, func(t *testing.T) {
+			e, p, a := qxEnv(t)
+			active := e.sessions.GetOrCreateActive(qxRoute)
+			state := &interactiveState{platform: p}
+			want := "is busy"
+			switch kind {
+			case "full":
+				e.maxQueuedMessages = 0
+				state.placeholder = true
+				want = "queue refused the prompt"
+			case "dead":
+				state.agentSession = &tfSession{closed: true}
+			case "stopped":
+				state.stopped = true
+			case "shutdown":
+				e.cancel()
+				state = nil
+			}
+			if state != nil {
+				e.interactiveStates[qxRoute] = state
+			}
+			err := e.queueScheduledForBusySession(p, &Message{SessionKey: qxRoute, Content: "REJECT"}, active, e.sessions, qxRoute, a, "")
+			if err == nil || !strings.Contains(err.Error(), want) || active.Busy() || len(a.started) != 0 || qxPrimary(e) != state {
+				t.Fatalf("refused prompt retried or accepted: %v", err)
+			}
+			if state != nil && len(state.pendingMessages) > 0 {
+				t.Fatal("refused prompt queued")
+			}
+		})
+	}
 	const key = "test:chat:commander"
 	e, p, a := qxEnv(t)
 	session := e.sessions.GetOrCreateActive(key)

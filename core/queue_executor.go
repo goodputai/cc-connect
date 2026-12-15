@@ -225,7 +225,11 @@ func (x *queueExecutor) accept(req queueTurnRequest) (queueTurnReport, int, erro
 	if engine == nil {
 		return queueTurnReport{}, http.StatusNotFound, errors.New("session not found")
 	}
-	agent, manager := engine.sessionContextForKey(req.SessionKey)
+	agent, manager, expectedWorkspace := engine.sessionContextWithWorkspaceForKey(req.SessionKey)
+	expectedKey := req.SessionKey
+	if expectedWorkspace != "" {
+		expectedKey = expectedWorkspace + ":" + req.SessionKey
+	}
 	active := manager.LookupActive(req.SessionKey)
 	if active == nil {
 		return queueTurnReport{}, http.StatusNotFound, errors.New("session not found")
@@ -248,7 +252,7 @@ func (x *queueExecutor) accept(req queueTurnRequest) (queueTurnReport, int, erro
 			return queueTurnReport{}, http.StatusConflict, errors.New("session is busy")
 		}
 	}
-	key, code, err := engine.reserveQueueSession(req, manager, active, platform, replyCtx)
+	key, code, err := engine.reserveQueueSession(req, manager, active, platform, replyCtx, expectedKey, expectedWorkspace)
 	if err != nil {
 		return queueTurnReport{}, code, err
 	}
@@ -270,7 +274,7 @@ func (x *queueExecutor) accept(req queueTurnRequest) (queueTurnReport, int, erro
 // Reserve and publish the primary queue before launching run. A timer
 // that sees Busy must find a queue even if the patrol hasn't started yet.
 // accept holds x.mu; lifecycle commands take rotationMu before interactiveMu.
-func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManager, active *Session, p Platform, replyCtx any) (string, int, error) {
+func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManager, active *Session, p Platform, replyCtx any, expectedKey, expectedWorkspace string) (string, int, error) {
 	e.rotationMu.Lock()
 	defer e.rotationMu.Unlock()
 	e.interactiveMu.Lock()
@@ -287,18 +291,79 @@ func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManag
 		return "", http.StatusConflict, errors.New("active session changed")
 	}
 	key := e.interactiveKeyForSessionKeyLocked(req.SessionKey)
-	if req.NewSession {
+	if key != expectedKey || (expectedWorkspace == "" && manager != e.sessions) {
+		active.UnlockWithoutUpdate()
+		return "", http.StatusConflict, errors.New("session workspace changed")
+	}
+	if !req.NewSession {
+		return key, http.StatusAccepted, nil
+	}
+	state := e.interactiveStates[key]
+	if state == nil {
 		e.ensureInteractiveStateForQueueingLocked(key, p, replyCtx)
-		state := e.interactiveStates[key]
-		state.mu.Lock()
-		defer state.mu.Unlock()
-		if state.stopped || (state.logicalSessionID != "" && state.logicalSessionID != active.ID) {
-			active.UnlockWithoutUpdate()
-			return "", http.StatusConflict, errors.New("primary session is changing")
-		}
-		state.patrolReserved = state.agentSession != nil
+		return key, http.StatusAccepted, nil
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.stopped || state.rotationFinalizing || state.modelSwitch != nil || state.toolLimitStopped ||
+		(state.deleteMode != nil && state.deleteMode.phase == "deleting") ||
+		(state.logicalSessionID != "" && state.logicalSessionID != active.ID) {
+		active.UnlockWithoutUpdate()
+		return "", http.StatusConflict, errors.New("primary session is changing")
+	}
+	switch {
+	case state.agentSession != nil && state.agentSession.Alive():
+		state.patrolReserved = true
+	case state.agentSession == nil && (state.placeholder || state.rotationRecovery):
+		state.patrolReserved = false
+	default:
+		e.interactiveStates[key] = state.replaceForPatrolLocked(p, replyCtx, req.SessionKey, expectedWorkspace)
 	}
 	return key, http.StatusAccepted, nil
+}
+
+// A failed start, card-only state or dead backend has no consumer. Transfer
+// its queue while both interactiveMu and the old state's mu are held. The
+// old reader may need those locks to exit: signal it, never wait or Close.
+func (state *interactiveState) replaceForPatrolLocked(p Platform, replyCtx any, route, workspace string) *interactiveState {
+	state.markStoppedLocked()
+	state.agentSession = nil
+	if state.agentSessionIdleCancel != nil {
+		state.agentSessionIdleCancel()
+		state.agentSessionIdleCancel = nil
+	}
+	state.agentSessionIdleToken = 0
+	if state.unsolicitedCancel != nil {
+		state.unsolicitedCancel()
+		state.unsolicitedCancel = nil
+	}
+	state.unsolicitedDone = nil
+	if pp := state.pending; pp != nil {
+		state.pending = nil
+		pp.resolve()
+	}
+	if state.rotationRouteKey != "" {
+		route = state.rotationRouteKey
+	}
+	if state.workspaceDir != "" {
+		workspace = state.workspaceDir
+	}
+	replacement := &interactiveState{
+		placeholder: true, platform: p, replyCtx: replyCtx, eventsNeedResync: true,
+		logicalSessionID:               state.logicalSessionID,
+		rotationRouteKey:               route,
+		workspaceDir:                   workspace,
+		agent:                          state.agent,
+		goalSeq:                        state.goalSeq,
+		pendingMessages:                state.pendingMessages,
+		lastCompletedUserMessageTimeMs: state.lastCompletedUserMessageTimeMs,
+		deleteMode:                     state.deleteMode,
+		pendingProviderAdd:             state.pendingProviderAdd,
+	}
+	state.pendingMessages = nil
+	state.deleteMode = nil
+	state.pendingProviderAdd = nil
+	return replacement
 }
 
 func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager, active *Session, platform Platform, replyCtx any, key string, entry *queueExecution) {

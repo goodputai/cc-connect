@@ -1926,14 +1926,19 @@ func (e *Engine) queueScheduledForBusySession(p Platform, msg *Message, session 
 	switch e.queueMessageForBusySessionResult(p, msg, iKey) {
 	case busyQueueQueued:
 	case busyQueueDropped:
-		// Queue full (or stale): the prompt is NOT in the queue, so the
-		// scheduler must see a failure instead of counting it as delivered.
 		return fmt.Errorf("session %q is busy and its queue refused the prompt", msg.SessionKey)
-	default:
-		if e.retryReleasedQueue(session, sessions, iKey, p, msg) {
-			return e.processInteractiveMessageWith(p, msg, session, agent, sessions, iKey, workspaceDir, msg.SessionKey)
-		}
+	case busyQueueRejected:
 		return fmt.Errorf("session %q is busy", msg.SessionKey)
+	case busyQueueMissing:
+		switch e.retryReleasedQueue(session, sessions, iKey, p, msg) {
+		case releasedQueueAcquired:
+			return e.processInteractiveMessageWith(p, msg, session, agent, sessions, iKey, workspaceDir, msg.SessionKey)
+		case releasedQueueQueued:
+		case releasedQueueDropped:
+			return fmt.Errorf("session %q is busy and its queue refused the prompt", msg.SessionKey)
+		case releasedQueueUnavailable:
+			return fmt.Errorf("session %q is busy", msg.SessionKey)
+		}
 	}
 	// Same race guard as the platform path: the drain loop may have finished
 	// between the failed TryLock and the append; if nobody holds the lock now,
@@ -3158,22 +3163,30 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		if !msg.goalObjective && e.injectUserMessageForBusySession(p, msg, interactiveKey, session, sessions) {
 			return
 		}
-		// Session is busy — try to queue the message for the running turn
-		// so the agent processes it immediately after the current turn ends.
-		if e.queueMessageForBusySession(p, msg, interactiveKey) {
-			// Race guard: the drain loop in processInteractiveMessageWith may
-			// have just finished (session unlocked) between our TryLock failure
-			// and the queue append. Re-try TryLock — if it succeeds, no one is
-			// draining the queue so we must start a processor ourselves.
-			if session.TryLock() {
-				go e.drainOrphanedQueue(session, sessions, interactiveKey, agent, resolvedWorkspace)
-			}
+		switch e.queueMessageForBusySessionResult(p, msg, interactiveKey) {
+		case busyQueueQueued:
+		case busyQueueDropped:
 			return
-		}
-		if !e.retryReleasedQueue(session, sessions, interactiveKey, p, msg) {
+		case busyQueueRejected:
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
 			return
+		case busyQueueMissing:
+			switch e.retryReleasedQueue(session, sessions, interactiveKey, p, msg) {
+			case releasedQueueAcquired:
+				goto sessionLocked
+			case releasedQueueQueued:
+			case releasedQueueDropped:
+				return
+			case releasedQueueUnavailable:
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+				return
+			}
 		}
+		// Either append can race the last unlock of the winning turn.
+		if session.TryLock() {
+			go e.drainOrphanedQueue(session, sessions, interactiveKey, agent, resolvedWorkspace)
+		}
+		return
 	}
 
 sessionLocked:
@@ -3293,9 +3306,10 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions 
 // queueMessageForBusySession queues a message for later delivery when the
 // session is busy. The message is NOT sent to agent stdin at queue time;
 // the event loop sends it after the current turn's EventResult is received.
-// Returns true if the message was successfully queued, false otherwise.
+// Platform callers consider a full or stale queue handled as well.
 func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiveKey string) bool {
-	return e.queueMessageForBusySessionResult(p, msg, interactiveKey) != busyQueueRejected
+	res := e.queueMessageForBusySessionResult(p, msg, interactiveKey)
+	return res == busyQueueQueued || res == busyQueueDropped
 }
 
 // busyQueueResult distinguishes "appended to the queue" from "handled without
@@ -3308,6 +3322,7 @@ const (
 	busyQueueRejected busyQueueResult = iota
 	busyQueueQueued
 	busyQueueDropped
+	busyQueueMissing // only a missing map entry can race an empty release
 )
 
 func (e *Engine) queueMessageForBusySessionResult(p Platform, msg *Message, interactiveKey string) busyQueueResult {
@@ -3315,35 +3330,47 @@ func (e *Engine) queueMessageForBusySessionResult(p Platform, msg *Message, inte
 	state, hasState := e.interactiveStates[interactiveKey]
 	if !hasState || state == nil {
 		e.interactiveMu.Unlock()
-		return busyQueueRejected
+		return busyQueueMissing
 	}
-	// Keep interactiveMu until state.mu is held. Otherwise a starting session can
-	// replace a placeholder state between lookup and queue append, losing the
-	// queued message before adoptPendingFromPlaceholder sees it.
+	// Pin the state until the append so a cold start cannot adopt an empty
+	// queue and replace the placeholder just before we write to it.
 	state.mu.Lock()
 	e.interactiveMu.Unlock()
-	defer state.mu.Unlock()
+	return e.enqueueBusyMessageAndUnlock(state, p, msg, interactiveKey)
+}
 
-	// Allow queueing when agentSession is nil (session is starting up,
-	// issue #565). Only reject if the session was established and died.
-	if (state.placeholder && state.stopped) || (state.agentSession != nil && !state.agentSession.Alive()) {
-		return busyQueueRejected
+// Takes ownership of state.mu. Both the initial and retry paths must release
+// all locks before callbacks, logging or platform I/O.
+func (e *Engine) enqueueBusyMessageAndUnlock(state *interactiveState, p Platform, msg *Message, interactiveKey string) busyQueueResult {
+	res, replyText, accepted := e.enqueueBusyMessageLocked(state, p, msg, interactiveKey)
+	depth := len(state.pendingMessages)
+	stale := res == busyQueueDropped && replyText == ""
+	var snap userMessageWatermarkSnapshot
+	if stale {
+		snap = userMessageWatermarkSnapshotLocked(state)
 	}
-
-	// Only queue metadata — do NOT send to agent stdin yet.
-	// The agent CLI may treat a mid-turn stdin message as part of the
-	// current turn, causing the event loop to hang waiting for a second
-	// EventResult that never arrives. Instead, the event loop sends the
-	// message after the current turn's EventResult is received.
-	if e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs) {
-		snap := userMessageWatermarkSnapshotLocked(state)
+	state.mu.Unlock()
+	if stale {
 		e.logStaleUserMessageDropped("reject_before_queue", msg, interactiveKey, snap)
-		return busyQueueDropped
+	} else if res == busyQueueQueued {
+		slog.Debug("user message accepted into queue", "session", msg.SessionKey, "interactive_key", interactiveKey,
+			"msg_id", msg.MessageID, "msg_create_time_ms", msg.UserMessageTimeMs, "queue_depth", depth)
+		slog.Info("message queued for busy session", "session", msg.SessionKey, "user", msg.UserName, "queue_depth", depth)
+	}
+	e.finishBusyEnqueue(p, msg, replyText, accepted)
+	return res
+}
+
+// Append metadata only. The event loop sends stdin after the current turn.
+func (e *Engine) enqueueBusyMessageLocked(state *interactiveState, p Platform, msg *Message, interactiveKey string) (res busyQueueResult, replyText string, accepted func()) {
+	if state.stopped || (state.agentSession != nil && !state.agentSession.Alive()) {
+		return busyQueueRejected, "", nil
+	}
+	if e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs) {
+		return busyQueueDropped, "", nil
 	}
 	if len(state.pendingMessages) >= e.maxQueuedMessages {
-		depth := len(state.pendingMessages)
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgQueueFull), depth))
-		return busyQueueDropped // handled: queue-full reply sent
+		return busyQueueDropped, fmt.Sprintf(e.i18n.T(MsgQueueFull), len(state.pendingMessages)), nil
 	}
 	state.pendingMessages = append(state.pendingMessages, queuedMessage{
 		topicGoalSet:        msg.topicGoalSet,
@@ -3365,28 +3392,20 @@ func (e *Engine) queueMessageForBusySessionResult(p Platform, msg *Message, inte
 		channelKey:          msg.ChannelKey,
 		userMessageTimeMs:   msg.UserMessageTimeMs,
 	})
-	runMessageAccepted(msg)
-	queueDepth := len(state.pendingMessages)
-
-	slog.Debug("user message accepted into queue",
-		"session", msg.SessionKey,
-		"interactive_key", interactiveKey,
-		"msg_id", msg.MessageID,
-		"msg_create_time_ms", msg.UserMessageTimeMs,
-		"queue_depth", queueDepth,
-	)
-
-	slog.Info("message queued for busy session",
-		"session", msg.SessionKey,
-		"user", msg.UserName,
-		"queue_depth", queueDepth,
-	)
+	accepted, msg.OnAccepted = msg.OnAccepted, nil
 	if msg.goalObjective {
-		e.reply(p, msg.ReplyCtx, "这一轮结束后开始执行 goal。")
-	} else {
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageQueued))
+		return busyQueueQueued, "这一轮结束后开始执行 goal。", accepted
 	}
-	return busyQueueQueued
+	return busyQueueQueued, e.i18n.T(MsgMessageQueued), accepted
+}
+
+func (e *Engine) finishBusyEnqueue(p Platform, msg *Message, replyText string, accepted func()) {
+	if accepted != nil {
+		accepted()
+	}
+	if replyText != "" {
+		e.reply(p, msg.ReplyCtx, replyText)
+	}
 }
 
 // ensureInteractiveStateForQueueing creates a placeholder interactiveState
@@ -3401,7 +3420,7 @@ func (e *Engine) ensureInteractiveStateForQueueing(key string, p Platform, reply
 }
 
 func (e *Engine) ensureInteractiveStateForQueueingLocked(key string, p Platform, replyCtx any) {
-	if _, ok := e.interactiveStates[key]; !ok {
+	if e.interactiveStates[key] == nil {
 		e.interactiveStates[key] = &interactiveState{
 			placeholder:      true,
 			platform:         p,
@@ -3411,19 +3430,53 @@ func (e *Engine) ensureInteractiveStateForQueueingLocked(key string, p Platform,
 	}
 }
 
-// A busy observation can precede the last empty-placeholder removal. Retry
-// only a missing queue on the same route, never a stale or full queue.
-func (e *Engine) retryReleasedQueue(session *Session, sm *SessionManager, key string, p Platform, msg *Message) bool {
+type releasedQueueResult int
+
+const (
+	releasedQueueUnavailable releasedQueueResult = iota
+	releasedQueueAcquired
+	releasedQueueQueued
+	releasedQueueDropped
+)
+
+// The empty drain may have removed the queue after we observed Busy.
+// Reserve the now-idle session or append to a winner's queue atomically.
+func (e *Engine) retryReleasedQueue(session *Session, sm *SessionManager, key string, p Platform, msg *Message) releasedQueueResult {
 	e.rotationMu.Lock()
-	defer e.rotationMu.Unlock()
 	e.interactiveMu.Lock()
-	defer e.interactiveMu.Unlock()
-	if e.drainCanceled() || e.rotationLifecycle[msg.SessionKey] > 0 ||
-		sm.LookupActive(msg.SessionKey) != session || e.interactiveStates[key] != nil || !session.TryLock() {
-		return false
+	if e.drainCanceled() || e.rotationLifecycle[msg.SessionKey] > 0 || sm.LookupActive(msg.SessionKey) != session {
+		e.interactiveMu.Unlock()
+		e.rotationMu.Unlock()
+		return releasedQueueUnavailable
 	}
-	e.ensureInteractiveStateForQueueingLocked(key, p, msg.ReplyCtx)
-	return true
+	if state := e.interactiveStates[key]; state != nil {
+		state.mu.Lock()
+		e.interactiveMu.Unlock()
+		e.rotationMu.Unlock()
+		if (state.logicalSessionID != "" && state.logicalSessionID != session.ID) ||
+			(state.agentSession == nil && !state.placeholder && !state.rotationRecovery) {
+			state.mu.Unlock()
+			return releasedQueueUnavailable
+		}
+		switch e.enqueueBusyMessageAndUnlock(state, p, msg, key) {
+		case busyQueueQueued:
+			return releasedQueueQueued
+		case busyQueueDropped:
+			return releasedQueueDropped
+		default:
+			return releasedQueueUnavailable
+		}
+	}
+	acquired := session.TryLock()
+	if acquired {
+		e.ensureInteractiveStateForQueueingLocked(key, p, msg.ReplyCtx)
+	}
+	e.interactiveMu.Unlock()
+	e.rotationMu.Unlock()
+	if !acquired {
+		return releasedQueueUnavailable
+	}
+	return releasedQueueAcquired
 }
 
 func (e *Engine) drainCanceled() bool {
@@ -4415,6 +4468,13 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 	}
 	existing.mu.Lock()
 	newState.goalSeq = existing.goalSeq
+	if existing.placeholder {
+		// A patrol can convert a card-only state into a cold queue. Starting
+		// its first queued turn must preserve the same cards and watermark.
+		newState.deleteMode, existing.deleteMode = existing.deleteMode, nil
+		newState.pendingProviderAdd, existing.pendingProviderAdd = existing.pendingProviderAdd, nil
+		newState.lastCompletedUserMessageTimeMs = existing.lastCompletedUserMessageTimeMs
+	}
 	if len(existing.pendingMessages) > 0 {
 		newState.pendingMessages = existing.pendingMessages
 		existing.pendingMessages = nil
@@ -17719,18 +17779,26 @@ func (e *Engine) commandContextWithWorkspace(p Platform, msg *Message) (Agent, *
 // sessionContextForKey resolves the agent and session manager for a sessionKey.
 // It uses existing workspace bindings and falls back to global context if unresolved.
 func (e *Engine) sessionContextForKey(sessionKey string) (Agent, *SessionManager) {
+	agent, sessions, _ := e.sessionContextWithWorkspaceForKey(sessionKey)
+	return agent, sessions
+}
+
+// Resolve the workspace alongside the manager so callers can validate the
+// binding again when they reserve its interactive key.
+func (e *Engine) sessionContextWithWorkspaceForKey(sessionKey string) (Agent, *SessionManager, string) {
 	if workspace := e.sendWorkDirForSession(sessionKey); workspace != "" {
 		if wsAgent, wsSessions, err := e.getOrCreateWorkspaceAgent(workspace); err == nil {
-			return wsAgent, wsSessions
+			return wsAgent, wsSessions, workspace
 		}
 	}
 	if !e.multiWorkspace || e.workspaceBindings == nil {
-		return e.agent, e.sessions
+		return e.agent, e.sessions, ""
 	}
 	if channelKey := extractWorkspaceChannelKey(sessionKey); channelKey != "" {
 		if b, _, usable := e.lookupEffectiveWorkspaceBinding(channelKey); usable {
-			if wsAgent, wsSessions, err := e.getOrCreateWorkspaceAgent(normalizeWorkspacePath(b.Workspace)); err == nil {
-				return wsAgent, wsSessions
+			workspace := normalizeWorkspacePath(b.Workspace)
+			if wsAgent, wsSessions, err := e.getOrCreateWorkspaceAgent(workspace); err == nil {
+				return wsAgent, wsSessions, workspace
 			}
 		}
 	}
@@ -17743,10 +17811,10 @@ func (e *Engine) sessionContextForKey(sessionKey string) (Agent, *SessionManager
 	// to the same agent session.
 	if workspace := e.workspaceFromLiveState(sessionKey); workspace != "" {
 		if wsAgent, wsSessions, err := e.getOrCreateWorkspaceAgent(workspace); err == nil {
-			return wsAgent, wsSessions
+			return wsAgent, wsSessions, workspace
 		}
 	}
-	return e.agent, e.sessions
+	return e.agent, e.sessions, ""
 }
 
 func (e *Engine) bindSendWorkDir(sessionKey, workDir string) {

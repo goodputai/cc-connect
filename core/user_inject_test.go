@@ -82,7 +82,8 @@ func TestHandleMessage_InterjectionFallbackKeepsQueue(t *testing.T) {
 			session.TryLock()
 			defer session.UnlockWithoutUpdate()
 			state := &interactiveState{agentSession: as, platform: p, midTurnReady: true}
-			msg := &Message{SessionKey: key, MessageID: "new", Content: "followup", ReplyCtx: "new"}
+			accepted := 0
+			msg := &Message{SessionKey: key, MessageID: "new", Content: "followup", ReplyCtx: "new", OnAccepted: func() { accepted++ }}
 			switch scenario {
 			case "unsupported":
 				state.agentSession = as.queuingAgentSession
@@ -103,6 +104,16 @@ func TestHandleMessage_InterjectionFallbackKeepsQueue(t *testing.T) {
 			e.ReceiveMessage(p, msg)
 			if len(as.sendCalls) != 0 {
 				t.Fatal("unexpected immediate write")
+			}
+			if scenario == "stopped" {
+				got := p.getSent()
+				if len(state.pendingMessages) != 0 || accepted != 0 || len(got) != 1 || got[0] != e.i18n.T(MsgPreviousProcessing) {
+					t.Fatalf("stopped queue accepted=%d replies=%v", accepted, got)
+				}
+				return
+			}
+			if accepted != 1 {
+				t.Fatalf("accepted %d times", accepted)
 			}
 			if len(state.pendingMessages) == 0 || state.pendingMessages[len(state.pendingMessages)-1].messageID != "new" {
 				t.Fatal("message lost from fallback queue")
