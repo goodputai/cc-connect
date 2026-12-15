@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -198,7 +199,7 @@ func (s *appServerSession) dispatchDeferredHead() (bool, func()) {
 	attachment := len(head.Images)+len(head.Files) > 0
 	idleSince := deferredIdleSince(head, completed)
 	watchdog := goal.Active() && turn == "" && time.Since(idleSince) >= deferredIdleWatchdogTimeout
-	fallback := watchdog || (!goal.Active() && turn == "") || (attachment && ended > head.afterCompletion)
+	fallback := watchdog || (!goal.Active() && turn == "") || (attachment && turn == "" && ended > head.afterCompletion)
 	if !fallback && (turn == "" || blocked || attachment || head.lastAttempt == seq) {
 		return false, nil
 	}
@@ -250,12 +251,15 @@ func (s *appServerSession) dispatchDeferredHead() (bool, func()) {
 	s.queueMu.Lock()
 	s.queueInFlight -= len(batch)
 	canceled := head.epoch != s.queueEpoch || !s.alive.Load()
-	if err != nil && !fallback && !canceled {
-		s.messageQueue = append([]*deferredMessage{head}, s.messageQueue...)
+	// A native turn can win the gap between the snapshot and registration.
+	// Only a local pre-write refusal is safe to requeue, never a remote error.
+	retry := !canceled && err != nil && (!fallback || errors.Is(err, errTurnBusy))
+	if retry {
+		s.messageQueue = append(batch, s.messageQueue...)
 		s.queueMisses++
 	}
 	s.queueMu.Unlock()
-	if err != nil && !fallback && !canceled {
+	if retry {
 		slog.Info("codex queued steer deferred to next turn", "msg_id", head.MessageID, "turn_id", turn, "error", err)
 		return false, nil
 	}

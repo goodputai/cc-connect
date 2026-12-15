@@ -458,7 +458,7 @@ type Event struct {
 	SessionID                string         // agent-managed session ID for conversation continuity
 	RequestID                string         // unique request ID for EventPermissionRequest
 	Questions                []UserQuestion // populated when ToolName == "AskUserQuestion"
-	Done                     bool
+	Done                     bool           // EventError with Done marks a failed turn with a clean stream boundary.
 	Error                    error
 	ContextUsage             *ContextUsage // optional snapshot from this result's last model invocation
 	InputTokens              int           // token usage from agent result events

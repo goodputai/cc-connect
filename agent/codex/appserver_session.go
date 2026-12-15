@@ -102,13 +102,18 @@ type threadGoalClearResponse struct {
 }
 
 type threadGoalNotification struct {
+	TurnID   string     `json:"turnId"`
 	ThreadID string     `json:"threadId"`
 	Goal     threadGoal `json:"goal"`
 }
 
-type errorNotification struct {
-	Message string `json:"message"`
+type pendingRPC struct {
+	ch       chan rpcResponseEnvelope
+	start    bool
+	deadline time.Time
 }
+
+var errTurnBusy = errors.New("codex app-server: another turn is active")
 
 type appServerRateLimitsResponse struct {
 	RateLimits          appServerRateLimitSnapshot            `json:"rateLimits"`
@@ -189,8 +194,13 @@ type appServerSession struct {
 
 	nextID atomic.Int64
 
-	pendingMu sync.Mutex
-	pending   map[int64]chan rpcResponseEnvelope
+	pendingMu      sync.Mutex
+	pending        map[int64]pendingRPC
+	eventMu        sync.Mutex
+	overflow       []core.Event
+	deliveryStop   chan struct{}
+	deliveryDone   chan struct{}
+	deliveryClosed bool
 
 	approvalsMu      sync.Mutex
 	pendingApprovals map[string]chan core.PermissionResult
@@ -220,7 +230,8 @@ type appServerSession struct {
 	stateMu                sync.Mutex
 	pendingMsgs            []string
 	currentTurn            string
-	lastNativeTurnActivity time.Time // guarded by stateMu; also refreshed by a new goal
+	finishedTurns          map[string]struct{} // only IDs of completed turns on this session's own thread
+	lastNativeTurnActivity time.Time           // guarded by stateMu; also refreshed by a new goal
 	preambleSent           bool
 
 	goalClearPending  int
@@ -260,7 +271,7 @@ func newAppServerSession(ctx context.Context, url, workDir, model, effort, mode,
 		events:           make(chan core.Event, 128),
 		ctx:              sessionCtx,
 		cancel:           cancel,
-		pending:          make(map[int64]chan rpcResponseEnvelope),
+		pending:          make(map[int64]pendingRPC),
 		pendingApprovals: make(map[string]chan core.PermissionResult),
 		preambleSent:     resumeID != "" && resumeID != core.ContinueSession,
 	}
@@ -567,20 +578,11 @@ func (s *appServerSession) send(prompt string, messageID string, images []core.I
 		params["approvalPolicy"] = approval
 	}
 
-	var resp turnStartResponse
-	if err := s.request("turn/start", params, &resp); err != nil {
+	// The reader binds the response in wire order. Writing currentTurn here
+	// could erase output or resurrect a turn that finished before Send woke.
+	if err := s.request("turn/start", params, nil); err != nil {
 		return fmt.Errorf("codex app-server turn/start: %w", err)
 	}
-	if resp.Turn.ID == "" {
-		return fmt.Errorf("codex app-server turn/start returned empty turn id")
-	}
-
-	s.stateMu.Lock()
-	s.currentTurn = resp.Turn.ID
-	s.lastNativeTurnActivity = time.Now()
-	s.pendingMsgs = s.pendingMsgs[:0]
-	s.stateMu.Unlock()
-
 	return nil
 }
 
@@ -1098,6 +1100,16 @@ func (s *appServerSession) Close() error {
 	}
 
 	s.closeOnce.Do(func() {
+		s.eventMu.Lock()
+		s.deliveryClosed = true
+		done := s.deliveryDone
+		if done != nil {
+			close(s.deliveryStop)
+		}
+		s.eventMu.Unlock()
+		if done != nil {
+			<-done
+		}
 		close(s.events)
 	})
 	s.notifyWorkStateChanged()
@@ -1227,41 +1239,88 @@ func (s *appServerSession) handleResponse(resp rpcResponseEnvelope) {
 	}
 
 	s.pendingMu.Lock()
-	ch := s.pending[id]
-	delete(s.pending, id)
-	s.pendingMu.Unlock()
-
-	if ch == nil {
+	req, ok := s.pending[id]
+	if !ok || time.Now().After(req.deadline) || s.ctx != nil && s.ctx.Err() != nil {
+		// Cancellation/timeout still owns removal and transport cleanup.
+		s.pendingMu.Unlock()
 		return
 	}
-
-	select {
-	case ch <- resp:
-	default:
+	started := false
+	if req.start && resp.Error == nil {
+		var result turnStartResponse
+		if err := json.Unmarshal(resp.Result, &result); err != nil || strings.TrimSpace(result.Turn.ID) == "" {
+			resp.Error = &rpcError{Message: "invalid turn/start response: missing turn id"}
+		} else if fresh, err := s.beginTurn(result.Turn.ID); err != nil {
+			resp.Error = &rpcError{Message: err.Error()}
+		} else {
+			started = fresh
+		}
+	}
+	delete(s.pending, id)
+	req.ch <- resp // one producer, one buffered slot, before releasing ownership
+	s.pendingMu.Unlock()
+	if started {
+		s.wakeTurn()
+		// Send or the deferred worker publishes work state outside delivery locks.
 	}
 }
 
+// A native Goal turn may not have a local turn/start request. Both paths
+// run on readLoop; neither can displace a running turn or replay a closed ID.
+func (s *appServerSession) beginTurn(id string) (bool, error) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if _, done := s.finishedTurns[id]; done || id == s.currentTurn {
+		return false, nil
+	}
+	if s.currentTurn != "" {
+		return false, errTurnBusy
+	}
+	s.currentTurn = id
+	s.lastNativeTurnActivity = time.Now()
+	s.turnSequence++
+	s.turnUnsteerable = false
+	s.pendingMsgs = s.pendingMsgs[:0]
+	return true, nil
+}
+
+func (s *appServerSession) wakeTurn() {
+	s.storeContextUsage(nil)
+	s.stopDeferredWatchdog()
+	s.signalDeferredMessages()
+}
+
+func (s *appServerSession) ownsThread(id string) bool {
+	return id != "" && id == s.CurrentSessionID()
+}
+
+func (s *appServerSession) ownsTurn(thread, turn string) bool {
+	if !s.ownsThread(thread) || turn == "" {
+		return false
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.currentTurn == turn
+}
+
 func (s *appServerSession) handleNotification(method string, paramsRaw json.RawMessage) {
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return
+	}
 	switch method {
 	case "turn/started":
 		var notif turnNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
-			s.stateMu.Lock()
-			s.currentTurn = notif.Turn.ID
-			s.lastNativeTurnActivity = time.Now()
-			s.turnSequence++
-			s.turnUnsteerable = false
-			s.pendingMsgs = s.pendingMsgs[:0]
-			s.stateMu.Unlock()
-			s.storeContextUsage(nil)
-			s.stopDeferredWatchdog()
-			s.signalDeferredMessages()
+		if json.Unmarshal(paramsRaw, &notif) != nil || !s.ownsThread(notif.ThreadID) || strings.TrimSpace(notif.Turn.ID) == "" {
+			return
+		}
+		if fresh, _ := s.beginTurn(notif.Turn.ID); fresh {
+			s.wakeTurn()
 			s.notifyWorkStateChanged()
 		}
 
 	case "item/started":
 		var notif itemNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.ownsTurn(notif.ThreadID, notif.TurnID) {
 			kind, _ := notif.Item["type"].(string)
 			if kind == "enteredReviewMode" || kind == "contextCompaction" {
 				s.stateMu.Lock()
@@ -1273,39 +1332,48 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 
 	case "item/completed":
 		var notif itemNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.ownsTurn(notif.ThreadID, notif.TurnID) {
 			s.handleItemCompleted(notif.Item)
 		}
 
 	case "turn/completed":
 		var notif turnNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
-			s.completeTurn()
+		if json.Unmarshal(paramsRaw, &notif) != nil || !s.ownsTurn(notif.ThreadID, notif.Turn.ID) {
+			return
 		}
+		var failure error
+		if notif.Turn.Error != nil || strings.EqualFold(strings.TrimSpace(notif.Turn.Status), "failed") {
+			msg := ""
+			if notif.Turn.Error != nil {
+				msg = strings.TrimSpace(notif.Turn.Error.Message)
+			}
+			if msg == "" {
+				msg = "turn failed (no details)"
+			}
+			failure = errors.New(msg)
+		}
+		s.finishTurn(failure)
 
-	case "thread/status/changed":
-		var notif struct {
-			ThreadID string `json:"threadId"`
-			Status   struct {
-				Type string `json:"type"`
-			} `json:"status"`
-		}
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil && notif.Status.Type == "idle" {
-			// In codex 0.125+, thread going idle signals turn completion.
-			s.completeTurn()
-		}
+	case "thread/status/changed", "error":
+		// Idle has no turn identity or outcome. Per-turn errors may retry.
+		// Only turn/completed carries the authoritative outcome. Transport
+		// failures are reported separately by readLoop and waitLoop.
+		return
 
 	case "thread/goal/updated":
 		var notif threadGoalNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
-			s.handleGoalUpdated(notif.Goal)
+		if json.Unmarshal(paramsRaw, &notif) != nil || !s.ownsThread(notif.ThreadID) ||
+			(notif.Goal.ThreadID != "" && notif.Goal.ThreadID != notif.ThreadID) ||
+			(notif.TurnID != "" && !s.ownsTurn(notif.ThreadID, notif.TurnID)) {
+			return
 		}
+		s.handleGoalUpdated(notif.Goal)
 
 	case "thread/goal/cleared":
 		var notif struct {
 			ThreadID string `json:"threadId"`
 		}
-		if json.Unmarshal(paramsRaw, &notif) != nil || notif.ThreadID != s.CurrentSessionID() {
+		if json.Unmarshal(paramsRaw, &notif) != nil || !s.ownsThread(notif.ThreadID) {
 			return
 		}
 		s.goalMu.Lock()
@@ -1333,15 +1401,10 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 
 	case "thread/tokenUsage/updated":
 		var notif appServerThreadTokenUsageNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.ownsTurn(notif.ThreadID, notif.TurnID) {
 			s.storeContextUsage(mapAppServerTokenUsage(notif))
 		}
 
-	case "error":
-		var notif errorNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil && strings.TrimSpace(notif.Message) != "" {
-			s.emitError(fmt.Errorf("%s", notif.Message))
-		}
 	}
 }
 
@@ -1692,19 +1755,30 @@ func rpcIDToInt64(v any) (int64, bool) {
 	return 0, false
 }
 
-func (s *appServerSession) completeTurn() {
+func (s *appServerSession) finishTurn(failure error) {
 	s.stateMu.Lock()
 	if s.currentTurn == "" {
 		s.stateMu.Unlock()
 		return
 	}
+	if s.finishedTurns == nil {
+		s.finishedTurns = make(map[string]struct{})
+	}
+	s.finishedTurns[s.currentTurn] = struct{}{}
 	s.currentTurn = ""
+	if failure != nil {
+		s.pendingMsgs = nil
+	}
 	s.turnCompletions++
 	s.lastTurnCompletedAt = time.Now()
 	s.lastNativeTurnActivity = s.lastTurnCompletedAt
 	s.stateMu.Unlock()
-	s.flushPendingAsText()
-	s.emit(core.Event{Type: core.EventResult, SessionID: s.CurrentSessionID(), Done: true})
+	if failure != nil {
+		s.emit(core.Event{Type: core.EventError, Error: failure, Done: true})
+	} else {
+		s.flushPendingAsText()
+		s.emit(core.Event{Type: core.EventResult, SessionID: s.CurrentSessionID(), Done: true})
+	}
 	// A goal status change that arrived mid-turn must be announced only after
 	// this turn's text has been delivered: codex marks the goal complete a few
 	// seconds before the (check) turn itself completes.
@@ -1944,11 +2018,55 @@ func (s *appServerSession) flushPendingAsText() {
 	}
 }
 
+// Keep the RPC reader available even when the platform is slow. Progress
+// can be lossy; replies and terminal events must not overtake one another.
 func (s *appServerSession) emit(event core.Event) {
-	select {
-	case s.events <- event:
-	default:
-		slog.Warn("codex appserver: event channel full, dropping event", "type", event.Type)
+	s.eventMu.Lock()
+	defer s.eventMu.Unlock()
+	if s.deliveryClosed {
+		return
+	}
+	if s.deliveryDone == nil {
+		select {
+		case s.events <- event:
+			return
+		default:
+		}
+	}
+	switch event.Type {
+	case core.EventThinking, core.EventToolUse, core.EventToolResult:
+		slog.Debug("codex appserver: dropping progress under backpressure", "type", event.Type)
+		return
+	}
+	s.overflow = append(s.overflow, event)
+	if s.deliveryDone == nil {
+		s.deliveryStop = make(chan struct{})
+		s.deliveryDone = make(chan struct{})
+		go s.drainOverflow(s.deliveryStop, s.deliveryDone)
+	}
+}
+
+// An aborted transport must not discard the preceding turn's terminal
+// event. Only explicit Close (consumer detached) interrupts delivery.
+func (s *appServerSession) drainOverflow(stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	for {
+		s.eventMu.Lock()
+		if len(s.overflow) == 0 || s.deliveryClosed {
+			s.overflow = nil
+			s.deliveryDone = nil
+			s.eventMu.Unlock()
+			return
+		}
+		event := s.overflow[0]
+		s.overflow[0] = core.Event{}
+		s.overflow = s.overflow[1:]
+		s.eventMu.Unlock()
+		select {
+		case s.events <- event:
+		case <-stop:
+			return
+		}
 	}
 }
 
@@ -1962,10 +2080,10 @@ func (s *appServerSession) emitError(err error) {
 func (s *appServerSession) rejectPending(err error) {
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
-	for id, ch := range s.pending {
+	for id, req := range s.pending {
 		delete(s.pending, id)
 		select {
-		case ch <- rpcResponseEnvelope{ID: id, Error: &rpcError{Message: err.Error()}}:
+		case req.ch <- rpcResponseEnvelope{ID: id, Error: &rpcError{Message: err.Error()}}:
 		default:
 		}
 	}
@@ -1980,10 +2098,24 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 	ch := make(chan rpcResponseEnvelope, 1)
 
 	s.pendingMu.Lock()
-	if s.pending == nil {
-		s.pending = make(map[int64]chan rpcResponseEnvelope)
+	start := method == "turn/start"
+	if start {
+		if s.GoalTurnRunning() {
+			s.pendingMu.Unlock()
+			return errTurnBusy
+		}
+		for _, req := range s.pending {
+			if req.start {
+				s.pendingMu.Unlock()
+				return errTurnBusy
+			}
+		}
 	}
-	s.pending[id] = ch
+	if s.pending == nil {
+		s.pending = make(map[int64]pendingRPC)
+	}
+	deadline := time.Now().Add(timeout)
+	s.pending[id] = pendingRPC{ch: ch, start: start, deadline: deadline}
 	s.pendingMu.Unlock()
 
 	payload := map[string]any{
@@ -1993,43 +2125,47 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 		"params":  params,
 	}
 
-	deadline := time.Now().Add(timeout)
-	if err := s.writeJSONWithTimeout(method, payload, timeout); err != nil {
-		s.pendingMu.Lock()
-		delete(s.pending, id)
-		s.pendingMu.Unlock()
-		return err
-	}
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		s.pendingMu.Lock()
-		delete(s.pending, id)
-		s.pendingMu.Unlock()
-		return fmt.Errorf("%s timed out", method)
-	}
-
-	timer := time.NewTimer(remaining)
-	defer timer.Stop()
-	ctxDone := s.contextDone()
-	select {
-	case resp := <-ch:
-		if resp.Error != nil {
-			return fmt.Errorf("%s", strings.TrimSpace(resp.Error.Message))
+	var resp rpcResponseEnvelope
+	err := s.writeJSONWithTimeout(method, payload, time.Until(deadline))
+	if err == nil {
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		select {
+		case resp = <-ch:
+		case <-s.contextDone():
+			err = s.contextErr()
+		case <-timer.C:
+			err = fmt.Errorf("%s timed out", method)
 		}
-		if out != nil {
-			if err := json.Unmarshal(resp.Result, out); err != nil {
-				return fmt.Errorf("decode %s response: %w", method, err)
+	}
+	if err != nil {
+		s.pendingMu.Lock()
+		_, unresolved := s.pending[id]
+		delete(s.pending, id)
+		if unresolved && start && s.cancel != nil {
+			// Unknown turn ID after a lost response: never reuse this stream.
+			s.alive.Store(false)
+			s.cancel()
+		}
+		s.pendingMu.Unlock()
+		if unresolved {
+			if start {
+				s.abortTransport()
 			}
+			return err
 		}
-		return nil
-	case <-ctxDone:
-		return s.contextErr()
-	case <-timer.C:
-		s.pendingMu.Lock()
-		delete(s.pending, id)
-		s.pendingMu.Unlock()
-		return fmt.Errorf("%s timed out", method)
+		// A response (or rejectPending) won while the waiter was waking.
+		resp = <-ch
 	}
+	if resp.Error != nil {
+		return errors.New(strings.TrimSpace(resp.Error.Message))
+	}
+	if out != nil {
+		if err := json.Unmarshal(resp.Result, out); err != nil {
+			return fmt.Errorf("decode %s response: %w", method, err)
+		}
+	}
+	return nil
 }
 
 func (s *appServerSession) writeJSONWithTimeout(method string, v any, timeout time.Duration) error {

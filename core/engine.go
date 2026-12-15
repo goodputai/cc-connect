@@ -4912,6 +4912,37 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 	var textParts []string
 	var toolsUsed []string
 
+	finishBackground := func(done, delivered bool) {
+		// Reset for potential subsequent unsolicited turn.
+		textParts = nil
+		toolsUsed = nil
+		turnActive = false
+		if workspaceDir != "" && e.workspacePool != nil {
+			if ws := e.workspacePool.Get(workspaceDir); ws != nil {
+				ws.EndTurn()
+			}
+		}
+
+		// Mark clean exit so next foreground turn preserves events.
+		state.mu.Lock()
+		state.eventsNeedResync = false
+		state.mu.Unlock()
+
+		// Reset the per-session idle close timer so a series of
+		// background task completions does not get cut short by the
+		// idle timeout armed at the end of the last foreground turn.
+		// Without this, a long-running background turn (e.g. cron task
+		// that reports progress every minute) can be killed mid-flight
+		// when the original idle timer fires. See #1686 P1-C P1-1.
+		e.scheduleAgentSessionIdleClose(sessionKey, state)
+
+		if done {
+			e.topicDeliveryFinished(state)
+			e.finishNativeRotation(state, session, sessions, sessionKey, done, delivered)
+		}
+
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -5033,33 +5064,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				session.AddHistory("assistant", fullResponse)
 				sessions.Save()
 
-				// Reset for potential subsequent unsolicited turn.
-				textParts = nil
-				toolsUsed = nil
-				turnActive = false
-				if workspaceDir != "" && e.workspacePool != nil {
-					if ws := e.workspacePool.Get(workspaceDir); ws != nil {
-						ws.EndTurn()
-					}
-				}
-
-				// Mark clean exit so next foreground turn preserves events.
-				state.mu.Lock()
-				state.eventsNeedResync = false
-				state.mu.Unlock()
-
-				// Reset the per-session idle close timer so a series of
-				// background task completions does not get cut short by the
-				// idle timeout armed at the end of the last foreground turn.
-				// Without this, a long-running background turn (e.g. cron task
-				// that reports progress every minute) can be killed mid-flight
-				// when the original idle timer fires. See #1686 P1-C P1-1.
-				e.scheduleAgentSessionIdleClose(sessionKey, state)
-
-				if event.Done {
-					e.topicDeliveryFinished(state)
-					e.finishNativeRotation(state, session, sessions, sessionKey, event.Done, delivered)
-				}
+				finishBackground(event.Done, delivered)
 				slog.Info("unsolicited turn complete",
 					"session", sessionKey,
 					"response_len", len(fullResponse))
@@ -5109,6 +5114,12 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				if event.Error != nil {
 					slog.Error("unsolicited agent error", "error", event.Error, "session", sessionKey)
 					e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), event.Error))
+				}
+				if event.Done {
+					// A failed native turn has a known boundary. Later Goal
+					// or queued turns still use this live event stream.
+					finishBackground(true, false)
+					continue
 				}
 				state.mu.Lock()
 				state.eventsNeedResync = true
@@ -6734,7 +6745,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			cp.Finalize(ProgressCardStateFailed)
 			sp.discard()
 			state.mu.Lock()
-			state.eventsNeedResync = true
+			state.eventsNeedResync = !event.Done
+			if event.Done {
+				state.midTurnReady = false
+				state.rotationOutcome = rotationTurnOutcome{Complete: true, Delivered: false}
+				defer e.topicDeliveryFinished(state)
+			}
 			state.mu.Unlock()
 			if hasRichCard && cardMessageID != nil {
 				errCard := buildResolvedRichCard(CardStatusError, "", toolSteps, partialText, false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))

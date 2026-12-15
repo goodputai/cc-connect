@@ -15,7 +15,7 @@ func (w *steerRPCWriter) Write(b []byte) (int, error) { w.write(b); return len(b
 func (w *steerRPCWriter) Close() error                { return nil }
 
 func TestSendMidTurn_UsesSteerAndPreservesGoal(t *testing.T) {
-	s := &appServerSession{currentTurn: "turn-1", goalObjective: "original", goalStatus: "active"}
+	s := &appServerSession{events: make(chan core.Event, 2), currentTurn: "turn-1", goalObjective: "original", goalStatus: "active"}
 	s.alive.Store(true)
 	s.threadID.Store("thread-1")
 	var request struct {
@@ -29,6 +29,7 @@ func TestSendMidTurn_UsesSteerAndPreservesGoal(t *testing.T) {
 		}
 		// Notifications can advance the turn while the RPC is in flight. The
 		// request must not hold stateMu or overwrite this newer turn on return.
+		s.handleNotification("turn/completed", json.RawMessage(`{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`))
 		s.handleNotification("turn/started", json.RawMessage(`{"threadId":"thread-1","turn":{"id":"turn-2"}}`))
 		s.handleResponse(rpcResponseEnvelope{ID: request.ID, Result: json.RawMessage(`{"turnId":"turn-1"}`)})
 	}}
