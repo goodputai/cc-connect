@@ -147,6 +147,11 @@ func (e *Engine) injectUserMessageForBusySession(p Platform, msg *Message, key s
 	status, err := injectIntoStateLocked(state, prompt, msg.MessageID, msg.Images, msg.Files)
 	if err != nil || status != InjectInjected {
 		state.mu.Unlock()
+		var uncertain interface{ DeliveryUncertain() bool }
+		if errors.As(err, &uncertain) && uncertain.DeliveryUncertain() {
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
+			return true
+		}
 		if err != nil && !errors.Is(err, ErrInjectUnsupported) {
 			slog.Warn("user message injection failed; falling back to queue", "session", msg.SessionKey, "msg_id", msg.MessageID, "error", err)
 		}

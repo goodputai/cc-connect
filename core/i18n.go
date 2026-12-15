@@ -182,6 +182,7 @@ const (
 	MsgPreviousProcessing        MsgKey = "previous_processing"
 	MsgQueueFull                 MsgKey = "queue_full"
 	MsgMessageQueued             MsgKey = "message_queued"
+	MsgGoalInputPending          MsgKey = "goal_input_pending"
 	MsgDeferredMessageQueued     MsgKey = "deferred_message_queued"
 	MsgDeferredAttachmentQueued  MsgKey = "deferred_attachment_queued"
 	MsgDeferredMessageSent       MsgKey = "deferred_message_sent"
@@ -790,6 +791,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "⏳ 上一個請求仍在處理中。使用 `/ps <訊息>` 可向正在執行的任務追加補充資訊。",
 		LangJapanese:           "⏳ 前のリクエストを処理中です。`/ps <メッセージ>` で実行中のタスクに補足情報を送れます。",
 		LangSpanish:            "⏳ La solicitud anterior aún se está procesando. Use `/ps <mensaje>` para enviar un P.S. a la tarea en curso.",
+	},
+	MsgGoalInputPending: {
+		LangEnglish:            "Wait for queued messages to finish before setting another goal.",
+		LangChinese:            "请等排队的消息处理完再设置新目标。",
+		LangTraditionalChinese: "請等排隊的訊息處理完再設定新目標。",
+		LangJapanese:           "キューのメッセージの処理が終わってから新しい目標を設定してください。",
+		LangSpanish:            "Espera a que se procesen los mensajes en cola antes de fijar otro objetivo.",
 	},
 	MsgDeferredMessageQueued: {
 		LangEnglish:            "📬 Queued; will insert at the next available step.",

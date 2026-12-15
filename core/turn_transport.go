@@ -45,6 +45,11 @@ func normalizeTurnSend(err error) error {
 		slog.Warn("turn completed before start acknowledgement failed")
 		return nil
 	}
+	var accepted interface{ TurnAccepted() bool }
+	if errors.As(err, &accepted) && accepted.TurnAccepted() {
+		slog.Warn("native turn started before acknowledgement failed")
+		return nil
+	}
 	return err
 }
 

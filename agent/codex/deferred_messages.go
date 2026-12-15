@@ -43,7 +43,10 @@ func (s *appServerSession) EnqueueMidTurn(m core.DeferredMessage) error {
 			s.notifyWorkStateChanged()
 		}
 	}()
-	if !s.alive.Load() {
+	s.pendingMu.Lock()
+	sealed := s.sealed
+	s.pendingMu.Unlock()
+	if sealed || !s.alive.Load() {
 		return fmt.Errorf("codex: session is closed")
 	}
 	if len(s.messageQueue)+s.queueInFlight >= maxDeferredMessages {
@@ -262,7 +265,8 @@ func (s *appServerSession) dispatchDeferredHead() (bool, func()) {
 	}
 	// A native turn can win the gap between the snapshot and registration.
 	// Only a local pre-write refusal is safe to requeue, never a remote error.
-	retry := !canceled && s.alive.Load() && err != nil && (!fallback || errors.Is(err, errTurnBusy))
+	var uncertain uncertainDelivery
+	retry := !canceled && s.alive.Load() && err != nil && !errors.As(err, &uncertain) && (!fallback || errors.Is(err, errTurnBusy))
 	if retry {
 		s.messageQueue = append(batch, s.messageQueue...)
 		s.queueMisses++

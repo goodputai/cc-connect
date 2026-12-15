@@ -23,6 +23,7 @@ import (
 type rpcResponseEnvelope struct {
 	failure   error // local transport rejection, never decoded from the wire
 	completed bool
+	accepted  bool            // matched a started notification before the RPC response
 	ID        any             `json:"id"`
 	Result    json.RawMessage `json:"result"`
 	Error     *rpcError       `json:"error"`
@@ -112,7 +113,9 @@ type threadGoalNotification struct {
 type pendingRPC struct {
 	ch        chan rpcResponseEnvelope
 	start     bool
-	native    bool // this RPC may initiate a new foreground turn
+	native    bool // only one unresolved start may claim a turn
+	goal      bool
+	turnID    string
 	completed bool
 	deadline  time.Time
 }
@@ -203,6 +206,7 @@ type appServerSession struct {
 	pendingMu      sync.Mutex
 	pending        map[int64]pendingRPC
 	transportEnded bool  // pendingMu
+	sealed         bool  // pendingMu, admission closed before rotation or protocol failure
 	transportErr   error // queueMu, nil on explicit shutdown
 	eventMu        sync.Mutex
 	overflow       []core.Event
@@ -1261,28 +1265,67 @@ func (s *appServerSession) handleResponse(resp rpcResponseEnvelope) {
 		return
 	}
 	started := false
-	if req.start && resp.Error == nil {
-		var result turnStartResponse
-		if err := json.Unmarshal(resp.Result, &result); err != nil || strings.TrimSpace(result.Turn.ID) == "" {
-			resp.Error = &rpcError{Message: "invalid turn/start response: missing turn id"}
-		} else if fresh, err := s.beginTurn(result.Turn.ID); err != nil {
-			resp.Error = &rpcError{Message: err.Error()}
-		} else {
-			started = fresh
+	if resp.Error == nil {
+		switch {
+		case req.start:
+			var result turnStartResponse
+			if err := json.Unmarshal(resp.Result, &result); err != nil || strings.TrimSpace(result.Turn.ID) == "" {
+				resp.failure = errors.New("invalid turn/start response: missing turn id")
+			} else if req.turnID != "" && req.turnID != result.Turn.ID {
+				resp.failure = errors.New("invalid turn/start response: unexpected turn id")
+			} else if fresh, err := s.beginTurn(result.Turn.ID); err != nil {
+				// This is a response to a written request, not a safe local retry.
+				resp.failure = errors.New(err.Error())
+			} else {
+				started = fresh
+			}
+		case req.goal:
+			resp.failure = s.acceptGoalResponse(resp.Result)
 		}
 	}
+	// Do not let a future start adopt a late turn whose response was invalid.
+	unknown := req.native && req.turnID == "" && resp.failure != nil
+	if unknown {
+		s.sealed = true
+	}
+	resp.accepted = req.turnID != ""
 	delete(s.pending, id)
 	resp.completed = req.completed
-	req.ch <- resp // one producer, one buffered slot, before releasing ownership
 	s.pendingMu.Unlock()
+	if unknown {
+		s.stopTransport(resp.failure)
+	}
+	// Only the owner removing this ID can publish its response.
+	req.ch <- resp
 	if started {
 		s.wakeTurn()
 		// Send or the deferred worker publishes work state outside delivery locks.
-	} else if req.start {
+	} else if req.native {
 		// A completed turn may already have woken a worker that then
 		// requeued its input behind this still-pending start request.
 		s.signalDeferredMessages()
 	}
+}
+
+// A notification may precede either kind of start response. Registration,
+// first binding and completion share pendingMu, always before stateMu.
+func (s *appServerSession) beginNotifiedTurn(id string) bool {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	if s.transportEnded || s.sealed {
+		return false
+	}
+	fresh, _ := s.beginTurn(id)
+	if fresh {
+		for key, req := range s.pending {
+			if req.native && req.turnID == "" {
+				req.turnID = id
+				s.pending[key] = req
+				break
+			}
+		}
+	}
+	return fresh
 }
 
 // A native Goal turn may not have a local turn/start request. Both paths
@@ -1333,7 +1376,7 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 		if json.Unmarshal(paramsRaw, &notif) != nil || !s.ownsThread(notif.ThreadID) || strings.TrimSpace(notif.Turn.ID) == "" {
 			return
 		}
-		if fresh, _ := s.beginTurn(notif.Turn.ID); fresh {
+		if s.beginNotifiedTurn(notif.Turn.ID) {
 			s.wakeTurn()
 			s.notifyWorkStateChanged()
 		}
@@ -1786,7 +1829,8 @@ func (s *appServerSession) finishTurn(failure error) {
 	if s.finishedTurns == nil {
 		s.finishedTurns = make(map[string]struct{})
 	}
-	s.finishedTurns[s.currentTurn] = struct{}{}
+	turnID := s.currentTurn
+	s.finishedTurns[turnID] = struct{}{}
 	s.currentTurn = ""
 	if failure != nil {
 		s.pendingMsgs = nil
@@ -1796,7 +1840,7 @@ func (s *appServerSession) finishTurn(failure error) {
 	s.lastNativeTurnActivity = s.lastTurnCompletedAt
 	s.stateMu.Unlock()
 	for id, req := range s.pending {
-		if req.native {
+		if req.native && req.turnID == turnID {
 			req.completed = true
 			s.pending[id] = req
 		}
@@ -1872,15 +1916,28 @@ func (s *appServerSession) setGoal(objective string) (core.GoalInfo, error) {
 	if err := s.request("thread/goal/set", params, &resp); err != nil {
 		return core.GoalInfo{}, err
 	}
+	return core.GoalInfo{Objective: resp.Goal.Objective, Status: resp.Goal.Status, TokensUsed: resp.Goal.TokensUsed}, nil
+}
+
+// Update the cache in wire order before releasing the start reservation. A
+// later goal/updated notification must not be undone when SetGoal wakes.
+func (s *appServerSession) acceptGoalResponse(raw json.RawMessage) error {
+	var resp threadGoalSetResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return fmt.Errorf("decode thread/goal/set response: %w", err)
+	}
+	g := resp.Goal
+	if strings.TrimSpace(g.Objective) == "" || strings.TrimSpace(g.Status) == "" || (g.ThreadID != "" && g.ThreadID != s.CurrentSessionID()) {
+		return errors.New("invalid thread/goal/set response: missing or mismatched goal")
+	}
 	s.goalMu.Lock()
 	s.goalSetAfterClear = true
-	s.goalObjective, s.goalStatus, s.goalTokensUsed = resp.Goal.Objective, resp.Goal.Status, resp.Goal.TokensUsed
-	info := core.GoalInfo{Objective: s.goalObjective, Status: s.goalStatus, TokensUsed: s.goalTokensUsed}
+	s.goalObjective, s.goalStatus, s.goalTokensUsed = g.Objective, g.Status, g.TokensUsed
 	s.goalMu.Unlock()
 	s.stateMu.Lock()
 	s.lastNativeTurnActivity = time.Now()
 	s.stateMu.Unlock()
-	return info, nil
+	return nil
 }
 
 // GetGoal returns the cached state; it never performs a round-trip.
@@ -2146,7 +2203,7 @@ func (s *appServerSession) request(method string, params any, out any) error {
 
 func (s *appServerSession) startPendingLocked() bool {
 	for _, req := range s.pending {
-		if req.start {
+		if req.native {
 			return true
 		}
 	}
@@ -2164,15 +2221,16 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 	ch := make(chan rpcResponseEnvelope, 1)
 
 	s.pendingMu.Lock()
-	start := method == "turn/start"
-	if s.transportEnded || (s.ctx != nil && s.ctx.Err() != nil) {
+	start, goal := method == "turn/start", method == "thread/goal/set"
+	if s.sealed || s.transportEnded || (s.ctx != nil && s.ctx.Err() != nil) {
 		s.pendingMu.Unlock()
 		if err := s.TransportError(); err != nil {
 			return err
 		}
 		return context.Canceled
 	}
-	if start && (s.GoalTurnRunning() || s.startPendingLocked()) {
+	running := s.GoalTurnRunning()
+	if (start && running) || ((start || goal) && s.startPendingLocked()) {
 		s.pendingMu.Unlock()
 		return errTurnBusy
 	}
@@ -2180,8 +2238,8 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 		s.pending = make(map[int64]pendingRPC)
 	}
 	deadline := time.Now().Add(timeout)
-	native := start || (method == "thread/goal/set" && !s.GoalTurnRunning() && !s.startPendingLocked())
-	s.pending[id] = pendingRPC{ch: ch, start: start, native: native, deadline: deadline}
+	native := start || (goal && !running)
+	s.pending[id] = pendingRPC{ch: ch, start: start, goal: goal, native: native, deadline: deadline}
 	s.pendingMu.Unlock()
 
 	payload := map[string]any{
@@ -2207,24 +2265,28 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 	}
 	if err != nil {
 		// A response already buffered for this ID wins even if Write blocked.
-		s.endTransport(err, id, start || writeErr != nil || (s.ctx != nil && s.ctx.Err() != nil))
+		s.endTransport(err, id, native || writeErr != nil || (s.ctx != nil && s.ctx.Err() != nil))
 		resp = <-ch
 	}
 	if resp.Error != nil {
 		resp.failure = errors.New(strings.TrimSpace(resp.Error.Message))
+	} else if resp.failure != nil && method == "turn/steer" {
+		return uncertainDelivery{resp.failure}
+	}
+	if resp.failure == nil && out != nil {
+		if err := json.Unmarshal(resp.Result, out); err != nil {
+			resp.failure = fmt.Errorf("decode %s response: %w", method, err)
+		}
 	}
 	if resp.failure != nil {
 		if resp.completed {
 			return completedTurnError{resp.failure}
 		}
-		return resp.failure
-	}
-	if out != nil {
-		if err := json.Unmarshal(resp.Result, out); err != nil {
-			return fmt.Errorf("decode %s response: %w", method, err)
+		if resp.accepted {
+			return acceptedTurnError{resp.failure}
 		}
 	}
-	return nil
+	return resp.failure
 }
 
 func (s *appServerSession) writeJSONWithTimeout(method string, v any, timeout time.Duration) error {

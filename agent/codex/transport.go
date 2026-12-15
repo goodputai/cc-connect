@@ -15,6 +15,33 @@ type completedTurnError struct{ error }
 func (completedTurnError) TurnCompleted() bool { return true }
 func (e completedTurnError) Unwrap() error     { return e.error }
 
+type acceptedTurnError struct{ error }
+
+func (acceptedTurnError) TurnAccepted() bool { return true }
+func (e acceptedTurnError) Unwrap() error    { return e.error }
+
+// A lost acknowledgement is not a refusal. Neither the engine nor the
+// deferred worker can safely send the same text to another turn.
+type uncertainDelivery struct{ error }
+
+func (uncertainDelivery) DeliveryUncertain() bool { return true }
+func (e uncertainDelivery) Unwrap() error         { return e.error }
+
+// SealForRotation is the last admission check before closing this adapter.
+// Preserve the source if native work arrived during candidate preparation.
+func (s *appServerSession) SealForRotation(acked uint64) bool {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	completed, running := s.NativeTurnProgress()
+	if running || completed > acked || len(s.messageQueue) > 0 || s.queueInFlight > 0 || s.startPendingLocked() || (s.alive.Load() && s.GetGoal().Active()) {
+		return false
+	}
+	s.sealed = true
+	return true
+}
+
 // TransportDone wakes a permission prompt independently of Events backpressure.
 func (s *appServerSession) TransportDone() <-chan struct{} { return s.contextDone() }
 

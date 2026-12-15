@@ -3111,6 +3111,10 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 			return
 		}
 		if gc := e.liveGoalController(interactiveKey); gc != nil {
+			if q, ok := gc.(DeferredMessageSender); !msg.goalAuto && ok && q.PendingMidTurnMessages() > 0 {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgGoalInputPending))
+				return
+			}
 			if gc.GetGoal().Active() {
 				e.reply(p, msg.ReplyCtx, "当前 goal 还在执行，先发 /goal clear 再设新目标。")
 				return
@@ -3539,7 +3543,8 @@ found:
 	as := state.agentSession
 	if state.pending != pending || state.stopped || pending.responding || as == nil || (pending.backend != nil && pending.backend != as) || transportStopped(as) {
 		state.mu.Unlock()
-		return true
+		// A duplicate button is stale, but ordinary input must still be routed.
+		return msg.IsPermissionResponse
 	}
 
 	var result PermissionResult
@@ -4857,7 +4862,7 @@ func (e *Engine) startUnsolicitedReader(state *interactiveState, session *Sessio
 func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.CancelFunc, done chan struct{}, state *interactiveState, agentSession AgentSession, session *Session, sessions *SessionManager, sessionKey string, workspaceDir string) {
 	defer close(done)
 	defer cancel()
-	e.consumeBackgroundEvents(ctx, state, agentSession, session, sessions, sessionKey, workspaceDir, transportFailure(agentSession) != nil)
+	e.consumeBackgroundEvents(ctx, state, agentSession, session, sessions, sessionKey, workspaceDir, false)
 }
 
 func (e *Engine) consumeBackgroundEvents(ctx context.Context, state *interactiveState, agentSession AgentSession, session *Session, sessions *SessionManager, sessionKey, workspaceDir string, draining bool) {
@@ -4912,8 +4917,14 @@ func (e *Engine) consumeBackgroundEvents(ctx context.Context, state *interactive
 		e.scheduleAgentSessionIdleClose(sessionKey, state)
 
 		if done {
+			if !delivered && e.rejectNativeRotation(state, agentSession, session, sessions, sessionKey) {
+				e.topicDeliveryFinished(state)
+				return
+			}
 			e.topicDeliveryFinished(state)
-			e.finishNativeRotation(state, session, sessions, sessionKey, done, delivered)
+			if !nativeTurnOutstanding(state) {
+				e.finishNativeRotation(state, session, sessions, sessionKey, done, delivered)
+			}
 		}
 	}
 
@@ -5105,7 +5116,13 @@ func (e *Engine) consumeBackgroundEvents(ctx context.Context, state *interactive
 				}
 				state.mu.Lock()
 				state.eventsNeedResync = true
+				if draining {
+					state.rotationOutcome.Delivered = false
+				}
 				state.mu.Unlock()
+				if !draining && transportFailure(agentSession) != nil {
+					e.rejectNativeRotation(state, agentSession, session, sessions, sessionKey)
+				}
 				return
 			}
 		}
@@ -6592,6 +6609,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					return
 				}
 				terminal = false
+				// The next input must earn its own delivery receipt, even on early exits.
+				state.rotationOutcome = rotationTurnOutcome{}
 				queued := state.pendingMessages[0]
 				state.pendingMessages = state.pendingMessages[1:]
 				remainingQueue := len(state.pendingMessages)
@@ -7251,23 +7270,41 @@ func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
 		return
 	}
 	iKey := e.interactiveKeyForSessionKey(msg.SessionKey)
-	e.interactiveMu.Lock()
-	state, ok := e.interactiveStates[iKey]
-	e.interactiveMu.Unlock()
-	if !ok || state == nil || state.agentSession == nil || !state.agentSession.Alive() {
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsNoSession))
-		return
-	}
-	// /ps is only meaningful as a supplement to a turn already in flight.
-	// When the session is idle, injecting via agentSession.Send bypasses the
-	// session lock and races with concurrent normal messages on the CLI's
-	// stdin, so reject instead.
 	_, sessions := e.sessionContextForKey(msg.SessionKey)
-	if session := sessions.GetOrCreateActive(msg.SessionKey); !session.Busy() {
+	session := sessions.LookupActive(msg.SessionKey)
+	if session == nil || !session.Busy() {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsNoSession))
 		return
 	}
-	if err := state.agentSession.Send(text, "", nil, nil); err != nil {
+	e.interactiveMu.Lock()
+	state := e.interactiveStates[iKey]
+	if state == nil {
+		e.interactiveMu.Unlock()
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsNoSession))
+		return
+	}
+	state.mu.Lock()
+	e.interactiveMu.Unlock()
+	as := state.agentSession
+	if state.stopped || state.rotationFinalizing || as == nil || !as.Alive() || !session.Busy() || sessions.LookupActive(msg.SessionKey) != session || (state.logicalSessionID != "" && state.logicalSessionID != session.ID) {
+		state.mu.Unlock()
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsNoSession))
+		return
+	}
+	var err error
+	if _, ok := as.(MidTurnMessageSender); ok {
+		var status string
+		status, err = injectIntoStateLocked(state, text, msg.MessageID, nil, nil)
+		state.mu.Unlock()
+		if err == nil && status != InjectInjected {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsNoSession))
+			return
+		}
+	} else {
+		state.mu.Unlock()
+		err = as.Send(text, "", nil, nil)
+	}
+	if err != nil {
 		slog.Error("ps: send failed", "error", err)
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsSendFailed))
 		return

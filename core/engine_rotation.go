@@ -64,11 +64,7 @@ func (e *Engine) SetRotationAlertCommand(argv []string) {
 	}
 }
 
-// reportRotationFailure makes a failed switch visible and wakes the retained
-// source conversation: a plain notice in the chat (retried once), the optional
-// alert command, and a wake-up message queued at the front of the source FIFO
-// so the agent continues instead of waiting for a handoff that never arrives.
-func (e *Engine) reportRotationFailure(state *interactiveState, ccKey string, op RotationOperation, reason string) {
+func (e *Engine) notifyRotationFailure(state *interactiveState, ccKey string, op RotationOperation, reason string) {
 	text := e.i18n.Tf(MsgRotationFailed, reason)
 	state.mu.Lock()
 	p, rc := state.platform, state.replyCtx
@@ -83,6 +79,23 @@ func (e *Engine) reportRotationFailure(state *interactiveState, ccKey string, op
 	}
 	if e.rotationAlert != nil {
 		e.rotationAlert(ccKey, fmt.Sprintf("[cc-connect %s] %s (session=%s request_id=%s)", e.name, text, ccKey, op.RequestID))
+	}
+}
+
+// reportRotationFailure makes a failed switch visible and wakes the retained
+// source conversation: a plain notice in the chat (retried once), the optional
+// alert command, and a wake-up message queued at the front of the source FIFO
+// so the agent continues instead of waiting for a handoff that never arrives.
+func (e *Engine) reportRotationFailure(state *interactiveState, ccKey string, op RotationOperation, reason string) {
+	e.notifyRotationFailure(state, ccKey, op, reason)
+	state.mu.Lock()
+	p, rc := state.platform, state.replyCtx
+	state.mu.Unlock()
+	// A synthetic foreground wake would take the reader away from a native
+	// successor, or try to resume a transport whose remaining frames belong
+	// to the previous reader. The platform notice above is sufficient here.
+	if nativeTurnOutstanding(state) || failedTurnTransport(state) {
+		return
 	}
 	wake := fmt.Sprintf("[cc-connect] session switch failed (request_id=%s): %s. Your current conversation was kept and the handoff was NOT delivered to a new session. Continue the work here; run `cc-connect session new --handoff` again if you still need a fresh session.\n[cc-connect] 会话切换失败（request_id=%s）：%s。当前会话已保留，交接没有投递到新会话。请在本会话继续工作；仍需换新就重新执行 cc-connect session new --handoff。", op.RequestID, reason, op.RequestID, reason)
 	state.mu.Lock()
@@ -232,7 +245,7 @@ func (e *Engine) finishScheduledRotation(state *interactiveState, old *Session, 
 	state.mu.Lock()
 	outcome := state.rotationOutcome
 	state.mu.Unlock()
-	if !outcome.Complete || !outcome.Delivered {
+	if !outcome.Complete || !outcome.Delivered || nativeTurnOutstanding(state) {
 		reason := "turn or final reply delivery was not confirmed; old conversation retained"
 		if err := sm.FinishRotation(op.RequestID, "FAILED", reason); err != nil {
 			slog.Error("rotation failure receipt", "error", err)
@@ -269,9 +282,23 @@ func (e *Engine) performRotation(state *interactiveState, old *Session, sm *Sess
 	generation := e.rotationGeneration[key]
 	e.rotationMu.Unlock()
 	defer func() { e.rotationMu.Lock(); delete(e.rotationWorkers, key); e.rotationMu.Unlock(); e.topicIdle(ccKey) }()
+	// Freeze the delivery watermark before preparation. A reader may already
+	// hold a partial reply. Do not stop it until admission is atomically sealed.
+	state.mu.Lock()
+	source, watcher := state.agentSession, state.topicWork
+	state.mu.Unlock()
+	sealer, guarded := source.(rotationSealer)
+	var acked uint64
+	if guarded && watcher != nil && watcher.as == source {
+		acked = watcher.baseCompleted + watcher.resultsAcked.Load()
+	}
+	sealed := false
 	fail := func(err error) (bool, error) {
 		if saveErr := sm.FinishRotation(op.RequestID, "FAILED", err.Error()); saveErr != nil {
 			slog.Error("rotation failure receipt", "error", saveErr)
+		}
+		if guarded && !sealed {
+			return false, err
 		}
 		e.rotationMu.Lock()
 		if e.rotationGeneration[key] == generation && sm.LookupActive(ccKey) == old {
@@ -296,7 +323,9 @@ func (e *Engine) performRotation(state *interactiveState, old *Session, sm *Sess
 	}
 	unlockWork()
 	defer func() { state.mu.Lock(); state.rotationFinalizing = false; state.mu.Unlock() }()
-	e.stopUnsolicitedReader(state)
+	if !guarded {
+		e.stopUnsolicitedReader(state)
+	}
 	state.mu.Lock()
 	agent := state.agent
 	p := state.platform
@@ -337,6 +366,14 @@ func (e *Engine) performRotation(state *interactiveState, old *Session, sm *Sess
 		discard()
 		return false, nil
 	} // latest registration wins
+	if guarded {
+		if source != oldAS || !sealer.SealForRotation(acked) {
+			discard()
+			return fail(ErrRotationNativeBusy)
+		}
+		sealed = true
+		e.stopUnsolicitedReader(state)
+	}
 	// Close the quiescent old process before publishing the candidate. The logical
 	// source remains resumable if close/commit fails.
 	if oldAS != nil && oldAS.Alive() {
@@ -636,7 +673,60 @@ func (e *Engine) sendGoalForState(state *interactiveState, as AgentSession, obje
 	if finalizing {
 		return fmt.Errorf("session rotation is finalizing; goal was not started")
 	}
+	if q, ok := as.(DeferredMessageSender); ok && q.PendingMidTurnMessages() > 0 {
+		return errGoalBusy
+	}
 	return e.sendGoal(as, objective, p, rc)
+}
+
+// The adapter serializes the last delivery check with native starts.
+type rotationSealer interface{ SealForRotation(acked uint64) bool }
+
+func failedTurnTransport(state *interactiveState) bool {
+	state.mu.Lock()
+	as := state.agentSession
+	state.mu.Unlock()
+	return transportFailure(as) != nil
+}
+
+// A transport may have exited with the next turn still buffered or cut off.
+func nativeTurnOutstanding(state *interactiveState) bool {
+	state.mu.Lock()
+	as, w := state.agentSession, state.topicWork
+	state.mu.Unlock()
+	if _, ok := as.(turnTransport); !ok {
+		return false
+	}
+	return agentTurnRunning(as) || (w != nil && w.as == as && w.deliveryOutstanding())
+}
+
+// A failed native reply must fail its reservation before acknowledging the
+// event. The session can still be locked by the foreground owner here.
+func (e *Engine) rejectNativeRotation(state *interactiveState, as AgentSession, session *Session, sm *SessionManager, key string) bool {
+	if _, ok := as.(turnTransport); !ok {
+		return false
+	}
+	route := rotationSessionKey(key)
+	e.rotationMu.Lock()
+	op, pending := sm.PendingRotation(route, session.ID)
+	state.mu.Lock()
+	current := !state.stopped && state.agentSession == as
+	if current {
+		state.rotationOutcome.Delivered = false
+	}
+	state.mu.Unlock()
+	failed := current && pending && sm.LookupActive(route) == session
+	const reason = "native reply delivery was not confirmed; source retained"
+	if failed {
+		if err := sm.FinishRotation(op.RequestID, "FAILED", reason); err != nil {
+			slog.Error("native rotation failure receipt", "error", err)
+		}
+	}
+	e.rotationMu.Unlock()
+	if failed {
+		e.notifyRotationFailure(state, route, op, reason)
+	}
+	return true
 }
 
 func (e *Engine) nativeDeliveryOutstanding(route string) bool {
