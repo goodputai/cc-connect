@@ -155,7 +155,7 @@ func (s *appServerSession) armDeferredWatchdog() {
 	s.stateMu.Lock()
 	turn, completed := s.currentTurn, s.lastTurnCompletedAt
 	s.stateMu.Unlock()
-	if len(s.messageQueue) == 0 || turn != "" || !s.GetGoal().Active() || !s.alive.Load() {
+	if len(s.messageQueue) == 0 || turn != "" || s.startPending() || !s.GetGoal().Active() || !s.alive.Load() {
 		s.stopDeferredWatchdogLocked()
 		return
 	}
@@ -195,6 +195,11 @@ func (s *appServerSession) dispatchDeferredHead() (bool, func()) {
 	turn, seq, ended, blocked := s.currentTurn, s.turnSequence, s.turnCompletions, s.turnUnsteerable
 	completed := s.lastTurnCompletedAt
 	s.stateMu.Unlock()
+	// A response arriving after its completion will signal us again.
+	// Do not spin an expired watchdog or restage files until then.
+	if turn == "" && s.startPending() {
+		return false, nil
+	}
 	goal := s.GetGoal()
 	attachment := len(head.Images)+len(head.Files) > 0
 	idleSince := deferredIdleSince(head, completed)
@@ -250,10 +255,10 @@ func (s *appServerSession) dispatchDeferredHead() (bool, func()) {
 	}
 	s.queueMu.Lock()
 	s.queueInFlight -= len(batch)
-	canceled := head.epoch != s.queueEpoch || !s.alive.Load()
+	canceled := head.epoch != s.queueEpoch || s.closing || (!s.alive.Load() && err == nil)
 	// A native turn can win the gap between the snapshot and registration.
 	// Only a local pre-write refusal is safe to requeue, never a remote error.
-	retry := !canceled && err != nil && (!fallback || errors.Is(err, errTurnBusy))
+	retry := !canceled && s.alive.Load() && err != nil && (!fallback || errors.Is(err, errTurnBusy))
 	if retry {
 		s.messageQueue = append(batch, s.messageQueue...)
 		s.queueMisses++

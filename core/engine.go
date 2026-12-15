@@ -6609,6 +6609,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				e.send(p, replyCtx, userMsg)
 				e.notifyTurnFailed(p, replyCtx, userMsg)
 			}
+			// A native failure can arrive before the turn/start response.
+			// Keep ownership until the original bounded Send settles so
+			// the next queued request cannot collide with a pending start.
+			if event.Done && pendingSend != nil {
+				select {
+				case <-pendingSend:
+				case <-e.ctx.Done():
+					return
+				}
+			}
 			// Only drop queued messages if the agent session is dead.
 			// Some agents (e.g. Codex) emit EventError for per-turn failures
 			// while keeping the session alive for subsequent turns.

@@ -362,3 +362,74 @@ func TestAppServerSession_OverflowResync(t *testing.T) {
 		})
 	}
 }
+
+func TestDeferredWatchdog_WaitsForStartSettlement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, r := newDeferredRPC(t)
+		s.currentTurn = ""
+		r.holdMethod = "turn/start"
+		r.holdStarted = make(chan struct{})
+		r.releaseReply = make(chan struct{})
+		done := make(chan error, 1)
+		go func() { done <- s.Send("first", "first", nil, nil) }()
+		<-r.holdStarted
+		startDeferredTurn(s, "sent-turn")
+		out := make(chan string, 1)
+		if err := s.EnqueueMidTurn(core.DeferredMessage{Prompt: "follow-up", Attempted: true, Notify: deferredNotify(out)}); err != nil {
+			t.Fatal(err)
+		}
+		s.completeTurn()
+		synctest.Wait()
+		time.Sleep(65 * time.Second)
+		synctest.Wait()
+		if s.queueWatchdogTriggers != 0 || s.PendingMidTurnMessages() != 1 {
+			t.Fatal("watchdog fired before the previous start settled")
+		}
+		r.holdMethod = ""
+		s.stdin = &steerRPCWriter{write: func(b []byte) {
+			var req struct{ ID int64 }
+			_ = json.Unmarshal(b, &req)
+			s.handleResponse(rpcResponseEnvelope{ID: req.ID, Result: json.RawMessage(`{"turn":{"id":"next"}}`)})
+		}}
+		close(r.releaseReply)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		awaitDeferred(t, out, core.DeferredSent)
+		if appServerCurrentTurn(s) != "next" || s.queueWatchdogTriggers != 1 {
+			t.Fatal("no single wake after settlement")
+		}
+	})
+}
+
+func TestDeferredQueue_StartTimeoutAndClose(t *testing.T) {
+	for _, shutdown := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			s, _ := newDeferredRPC(t)
+			sent := 0
+			s.stdin = &steerRPCWriter{write: func([]byte) { sent++ }}
+			out := make(chan string, 2)
+			for _, id := range []string{"one", "two"} {
+				if err := s.EnqueueMidTurn(core.DeferredMessage{Prompt: id, MessageID: id, Files: []core.FileAttachment{{FileName: "x", Data: []byte("data")}}, Notify: deferredNotify(out)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s.completeTurn()
+			synctest.Wait()
+			want := "codex app-server turn/start: turn/start timed out"
+			if shutdown {
+				want = core.DeferredCanceled
+				_ = s.Close()
+			} else {
+				time.Sleep(appServerRequestTimeout + time.Second)
+			}
+			synctest.Wait()
+			for range 2 {
+				awaitDeferred(t, out, want)
+			}
+			if sent != 1 || s.PendingMidTurnMessages() != 0 {
+				t.Fatalf("sent=%d pending=%d", sent, s.PendingMidTurnMessages())
+			}
+		})
+	}
+}

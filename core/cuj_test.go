@@ -37,6 +37,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -2793,4 +2794,58 @@ func TestFailedNativeTurnsKeepReaderForSubsequentAnswer(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
+}
+
+type lateStartSession struct {
+	*queuingAgentSession
+	release chan struct{}
+}
+
+func (s *lateStartSession) Send(prompt, id string, images []ImageAttachment, files []FileAttachment) error {
+	if err := s.queuingAgentSession.Send(prompt, id, images, files); err != nil {
+		return err
+	}
+	if strings.Contains(prompt, "initial-work") {
+		<-s.release
+	}
+	return nil
+}
+
+func TestTerminalErrorWaitsForStartBeforeDrainingQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &stubPlatformEngine{n: "test"}
+		as := &lateStartSession{newQueuingSession("late-response"), make(chan struct{})}
+		e := NewEngine("test", &controllableAgent{nextSession: as}, []Platform{p}, t.TempDir()+"/sessions.json", LangEnglish)
+		defer e.Stop()
+		e.SetMaxQueuedMessages(8)
+		env := &cujEnv{t: t, engine: e, plat: p}
+		key := env.userSends("late", "initial-work")
+		synctest.Wait()
+		env.userSends("late", "request-two")
+		env.userSends("late", "request-three")
+		synctest.Wait()
+		as.events <- Event{Type: EventError, Done: true, Error: errors.New("native-failure")}
+		synctest.Wait()
+		if !env.sentContains("native-failure") || queuedSendCount(as.queuingAgentSession) != 1 || !env.activeSession(key).Busy() {
+			t.Fatalf("released before response: %v", p.getSent())
+		}
+		close(as.release)
+		for i, expected := range []string{"request-two", "request-three"} {
+			synctest.Wait()
+			as.sendMu.Lock()
+			calls := append([]string(nil), as.sendCalls...)
+			as.sendMu.Unlock()
+			if len(calls) != i+2 || !strings.Contains(calls[i+1], expected) {
+				t.Fatalf("out of order: %v", calls)
+			}
+			as.events <- Event{Type: EventResult, Done: true, Content: "answer-" + expected}
+		}
+		synctest.Wait()
+		got := strings.Join(p.getSent(), "\n")
+		for _, marker := range []string{"native-failure", "answer-request-two", "answer-request-three"} {
+			if strings.Count(got, marker) != 1 {
+				t.Fatalf("missing or duplicate %s: %s", marker, got)
+			}
+		}
+	})
 }
