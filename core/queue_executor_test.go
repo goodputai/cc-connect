@@ -227,3 +227,119 @@ func TestQueueExecutorMuteSuppressesPromptAndReply(t *testing.T) {
 		t.Fatalf("muted turn posted to chat: %q", got)
 	}
 }
+
+// A center new_per_run turn reserves the primary session but executes on a
+// side session. The scheduler considers queued jobs fired, so the handoff
+// must work without another message, even when the side turn fails or stops.
+func TestQueueExecutorNewSessionDrainsTimers(t *testing.T) {
+	for _, exit := range []string{"result", "error", "stop", "concurrent"} {
+		t.Run(exit, func(t *testing.T) {
+			e, p, a := qxEnv(t)
+			const key = "test:chat:commander"
+			tfSend(e, p.tfPlatform, "", "MAIN")
+			main := tfNext(t, a, "MAIN")
+			main.s.finish("MAIN-DONE")
+			qxIdle(t, e, key)
+
+			finished := make(chan queueTurnReport, 1)
+			x := newQueueExecutor(&APIServer{engines: map[string]*Engine{"test": e}}, t.Context(),
+				func(_ context.Context, _, event string, report queueTurnReport) error {
+					if event == "finished" {
+						finished <- report
+					}
+					return nil
+				})
+			req := queueTurnRequest{ItemID: "q_side", Attempt: "attempt", Project: "test", SessionKey: key, Prompt: "PATROL", NewSession: true}
+			start, code, err := x.accept(req)
+			if code != http.StatusAccepted || err != nil {
+				t.Fatalf("accept: HTTP %d, %v", code, err)
+			}
+			side := tfNext(t, a, "PATROL")
+			if side.s == main.s {
+				t.Fatal("expected a separate patrol session")
+			}
+
+			store, err := NewTimerStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			scheduler := NewTimerScheduler(store)
+			scheduler.RegisterEngine("test", e)
+			if err := store.Add(&TimerJob{ID: "first", Project: "test", SessionKey: key, Prompt: "FIRST"}); err != nil {
+				t.Fatal(err)
+			}
+			scheduler.executeJob("first")
+			if job := store.Get("first"); !job.Fired || job.LastError != "" {
+				t.Fatalf("timer not accepted: %+v", job)
+			}
+			select {
+			case got := <-a.started:
+				t.Fatalf("started %q during patrol", got.prompt)
+			default:
+			}
+
+			want := queueReportDone
+			var queued chan error
+			switch exit {
+			case "concurrent":
+				// Race a second timer against the handoff. FIRST is not
+				// released until SECOND has joined the same queue.
+				queued = make(chan error, 1)
+				go func() {
+					queued <- e.ExecuteTimerJob(&TimerJob{ID: "second", SessionKey: key, Prompt: "SECOND"})
+				}()
+				side.s.finish("PATROL-DONE")
+			case "result":
+				side.s.finish("PATROL-DONE")
+			case "error":
+				want = queueReportFailed
+				side.s.events <- Event{Type: EventError, Error: errors.New("patrol failed")}
+			case "stop":
+				want = queueReportFailed
+				stop := queueStopRequest{ItemID: req.ItemID, Attempt: req.Attempt, TurnID: start.TurnID, LastEventAt: time.Now()}
+				if code, err := x.stop(t.Context(), stop); code != http.StatusAccepted || err != nil {
+					t.Fatalf("stop: HTTP %d, %v", code, err)
+				}
+			}
+
+			first := tfNext(t, a, "FIRST")
+			if first.s != main.s || side.s.Alive() {
+				t.Fatal("timer must resume the original session after the side session closes")
+			}
+			// The stop acknowledgement waits for runDone. A slow timer must
+			// not keep the side turn open or change its result.
+			select {
+			case report := <-finished:
+				if report.Status != want {
+					t.Fatalf("side status = %q, want %q", report.Status, want)
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("side report blocked behind timer")
+			}
+			if queued != nil {
+				select {
+				case err := <-queued:
+					if !errors.Is(err, ErrQueuedForBusySession) {
+						t.Fatalf("second timer: got %v, want queued", err)
+					}
+				case <-time.After(4 * time.Second):
+					t.Fatal("second timer blocked during handoff")
+				}
+			}
+			first.s.finish("FIRST-DONE")
+			if queued != nil {
+				second := tfNext(t, a, "SECOND")
+				if second.s != main.s {
+					t.Fatal("second timer left the original session")
+				}
+				second.s.finish("SECOND-DONE")
+			}
+			qxIdle(t, e, key)
+			select {
+			case got := <-a.started:
+				t.Fatalf("duplicate start: %q", got.prompt)
+			default:
+			}
+		})
+	}
+}

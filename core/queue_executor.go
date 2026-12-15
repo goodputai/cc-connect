@@ -277,22 +277,21 @@ func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager
 		workspace = ""
 	}
 
-	session := active
+	session, turnKey := active, key
 	if req.NewSession {
 		session = manager.NewSideSession(req.SessionKey, "queue-"+req.ItemID)
 		session.TryLock()
-		sideKey := key + "#queue:" + session.ID
+		turnKey = key + "#queue:" + session.ID
 		defer func() {
-			engine.cleanupInteractiveState(sideKey)
-			active.Unlock()
-			if active.TryLock() {
-				engine.drainOrphanedQueue(active, manager, key, agent, workspace)
-			}
+			engine.cleanupInteractiveState(turnKey)
+			// Transfer accept's primary reservation directly to the drain.
+			// Releasing it here lets a new turn overtake queued timers.
+			// A stop report waits for runDone, not for those timers to finish.
+			go engine.drainOrphanedQueue(active, manager, key, agent, workspace)
 		}()
-		key = sideKey
 	}
 	observation.mu.Lock()
-	entry.key = key
+	entry.key = turnKey
 	observation.mu.Unlock()
 	if req.Mute {
 		platform = &mutePlatform{platform}
@@ -321,7 +320,7 @@ func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager
 		SessionKey: req.SessionKey, Platform: platform.Name(), UserID: "center_queue",
 		Content: prompt, ReplyCtx: replyCtx, queueItemID: req.ItemID, queueTurn: observation,
 	}
-	engine.processInteractiveMessageWith(platform, msg, session, agent, manager, key, workspace, req.SessionKey)
+	engine.processInteractiveMessageWith(platform, msg, session, agent, manager, turnKey, workspace, req.SessionKey)
 }
 
 func (x *queueExecutor) reportTurn(entry *queueExecution) {

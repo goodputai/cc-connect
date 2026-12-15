@@ -3409,15 +3409,17 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 	state, hasState := e.interactiveStates[interactiveKey]
 	e.interactiveMu.Unlock()
 
+	var backend AgentSession
 	recovering := false
 	if hasState && state != nil {
 		state.mu.Lock()
+		backend = state.agentSession // cleanup can clear this while the session is reserved
 		recovering = state.rotationRecovery && !state.stopped && len(state.pendingMessages) > 0
 		state.mu.Unlock()
 	}
 	// A dead process whose queue was retained for --resume is recovered by
 	// drainPendingMessages; only drop when there is nothing to recover.
-	if !recovering && (!hasState || state == nil || state.agentSession == nil || !state.agentSession.Alive()) {
+	if !recovering && (backend == nil || !backend.Alive()) {
 		if hasState && state != nil {
 			e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent session ended"))
 		}
