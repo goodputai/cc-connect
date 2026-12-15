@@ -415,6 +415,7 @@ type Message struct {
 	UserMessageTimeMs int64
 
 	goalAuto      bool
+	queuedGoalSeq uint64 // generation at enqueue, checked under goalControlMu
 	goalObjective bool
 	goalStarted   func()
 }

@@ -24,7 +24,7 @@ func (e *Engine) handleDeferredMessage(p Platform, msg *Message, key string, ses
 	queue, ok := as.(DeferredMessageSender)
 	ready := state.midTurnReady
 	backlog := len(state.pendingMessages)
-	stopped := state.stopped || state.rotationFinalizing
+	stopped := state.stopped || state.rotationFinalizing || state.modeOverrideActive
 	state.mu.Unlock()
 	if !ok || stopped || as == nil || !as.Alive() {
 		return false

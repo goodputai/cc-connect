@@ -35,7 +35,7 @@ func TestCleanupCAS_ReservationDuringClose(t *testing.T) {
 	go func() { defer close(done); e.cleanupInteractiveState(qxRoute) }()
 	check := func(stage string) {
 		req := queueTurnRequest{SessionKey: qxRoute, NewSession: true}
-		_, code, _ := e.reserveQueueSession(req, e.sessions, active, p, nil, qxRoute, "")
+		_, code, _ := e.reserveQueueSession(req, e.sessions, active, p, nil, qxRoute, "", queueBindingSnapshot{})
 		if code == http.StatusAccepted {
 			active.UnlockWithoutUpdate()
 		}

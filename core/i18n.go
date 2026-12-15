@@ -208,6 +208,7 @@ const (
 	MsgQuietGlobalOn             MsgKey = "quiet_global_on"
 	MsgQuietGlobalOff            MsgKey = "quiet_global_off"
 	MsgModeChanged               MsgKey = "mode_changed"
+	MsgTemporaryModeBusy         MsgKey = "temporary_mode_busy"
 	MsgQueuedModeFailed          MsgKey = "queued_mode_failed"
 	MsgTurnModeRestoreFailed     MsgKey = "turn_mode_restore_failed"
 	MsgModeNotSupported          MsgKey = "mode_not_supported"
@@ -994,6 +995,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "🔄 權限模式已切換為 **%s**，新會話將使用此模式。",
 		LangJapanese:           "🔄 権限モードを **%s** に切り替えました。新しいセッションで有効になります。",
 		LangSpanish:            "🔄 Modo de permisos cambiado a **%s**. Las nuevas sesiones usarán este modo.",
+	},
+	MsgTemporaryModeBusy: {
+		LangEnglish:            "A temporary permission mode is active. Retry this command after the turn finishes.",
+		LangChinese:            "本轮正在使用临时权限模式，请在回合结束后重试该命令。",
+		LangTraditionalChinese: "本輪正在使用臨時權限模式，請在回合結束後重試該命令。",
+		LangJapanese:           "一時的な権限モードが有効です。このターンが終わってから再度お試しください。",
+		LangSpanish:            "Hay un modo de permisos temporal activo. Vuelve a intentarlo cuando termine el turno.",
 	},
 	MsgQueuedModeFailed: {
 		LangEnglish:            "Could not set permission mode %s. The queued input was not sent.",

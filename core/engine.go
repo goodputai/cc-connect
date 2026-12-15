@@ -553,7 +553,7 @@ func (q queuedMessage) foregroundMessage(route string) *Message {
 	}
 	return &Message{
 		Platform: q.msgPlatform, SessionKey: route, ChannelKey: q.channelKey,
-		ModeOverride: q.modeOverride, fromPendingQueue: true,
+		ModeOverride: q.modeOverride, fromPendingQueue: true, queuedGoalSeq: q.goalSeq,
 		UserID: q.userID, UserName: q.userName, Content: q.content, MessageID: q.messageID,
 		Images: q.images, Files: q.files, FromVoice: q.fromVoice, ReplyCtx: q.replyCtx,
 		UserMessageTimeMs: q.userMessageTimeMs, goalObjective: q.goalObjective, goalAuto: q.goalAuto,
@@ -563,6 +563,7 @@ func (q queuedMessage) foregroundMessage(route string) *Message {
 
 // interactiveState tracks a running interactive agent session and its permission state.
 type interactiveState struct {
+	ordinaryCommands         int                   // protected by mu; /mode and /ps cannot overlap a temporary mode
 	modeOverrideActive       bool                  // guarded by mu; no mid-turn input until restoration
 	queueTurn                *queueTurnObservation // guarded by mu
 	topicWork                *topicWorkWatcher     // native delivery tracking; admission wake only for topic_only
@@ -3451,7 +3452,10 @@ func (e *Engine) tryLockSessionForQueueing(session *Session, sessions *SessionMa
 		e.rotationMu.Unlock()
 		return false
 	}
-	locked := session.TryLock()
+	// Idle cleanup detaches the backend before its (possibly slow) Close.
+	// Do not acknowledge an input that startup would reject as stopped.
+	current := e.interactiveStates[interactiveKey]
+	locked := (current == nil || !current.isStopped()) && session.TryLock()
 	if locked {
 		e.reserveInputLocked(interactiveKey, p, msg)
 	}
@@ -4162,6 +4166,13 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		var modeErr error
 		restore, modeErr = e.beginInputMode(interactiveKey, state, backend, msg.ModeOverride, msg.fromPendingQueue)
 		if modeErr != nil {
+			if msg.queuePlaceholder != nil && state != msg.queuePlaceholder {
+				// A newly spawned backend that never sent its first input
+				// has neither a reader nor an idle timer. Retire it now.
+				e.retireUnusedBackend(interactiveKey, state, backend, msg, workspaceDir)
+			} else if msg.queuePlaceholder != nil {
+				e.scheduleAgentSessionIdleClose(interactiveKey, state)
+			}
 			e.reply(p, msg.ReplyCtx, modeErr.Error())
 			unlocked = true
 			e.releaseRotationReservation(session, sessions, interactiveKey)
@@ -4309,7 +4320,9 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		var err error
 		if msg.goalObjective {
 			state.goalControlMu.Lock()
-			if !e.topicGoalCurrent(msg) {
+			// A cold queued goal is already a foreground operation. Check the
+			// same sequence as hot queued goals without deferring it again.
+			if (msg.fromPendingQueue && !state.goalSequenceCurrent(msg.queuedGoalSeq)) || !e.topicGoalCurrent(msg) {
 				err = errGoalCanceled
 			} else {
 				err = e.sendGoalForState(state, as, msg.Content, p, msg.ReplyCtx)
@@ -7279,6 +7292,47 @@ func (e *Engine) notifyDroppedQueuedMessages(state *interactiveState, reason err
 	}
 }
 
+func (e *Engine) retireUnusedBackend(key string, state *interactiveState, as AgentSession, msg *Message, workspace string) {
+	e.interactiveMu.Lock()
+	state.mu.Lock()
+	owned := e.interactiveStates[key] == state && !state.stopped && state.agentSession == as
+	if owned {
+		e.interactiveStates[key] = state.replaceForPatrolLocked(state.platform, state.replyCtx, msg.SessionKey, workspace)
+	}
+	state.mu.Unlock()
+	e.interactiveMu.Unlock()
+	if owned {
+		e.closeAgentSessionWithTimeout(key, as)
+	}
+}
+
+// Register under the state lock, but never hold it during a command or Send.
+// A nil release means a temporary mode is in use. A command in flight also
+// prevents an override from being applied between its check and its write.
+func (state *interactiveState) beginOrdinaryCommand() func() {
+	if state == nil {
+		return func() {}
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.modeOverrideActive || state.stopped {
+		return nil
+	}
+	state.ordinaryCommands++
+	return func() {
+		state.mu.Lock()
+		state.ordinaryCommands--
+		state.mu.Unlock()
+	}
+}
+
+func (e *Engine) beginModeCommand(key string) (*interactiveState, func()) {
+	e.interactiveMu.Lock()
+	defer e.interactiveMu.Unlock()
+	state := e.interactiveStates[key]
+	return state, state.beginOrdinaryCommand()
+}
+
 // Mode switches can update the agent's own GetMode. Snapshot the actual
 // session before changing it and fence both injection transports until reset.
 // Direct inputs retain their historical best-effort mode negotiation.
@@ -7289,6 +7343,10 @@ func (e *Engine) beginInputMode(key string, state *interactiveState, as AgentSes
 	switcher, ok := as.(LiveModeSwitcher)
 	if ok {
 		state.mu.Lock()
+		if state.ordinaryCommands > 0 || state.stopped || state.agentSession != as || e.drainCanceled() {
+			state.mu.Unlock()
+			return nil, errors.New(e.i18n.Tf(MsgQueuedModeFailed, mode))
+		}
 		agent := state.agent
 		state.modeOverrideActive = true
 		state.mu.Unlock()
@@ -7460,6 +7518,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 		marker := e.recordInterruptibleTurn(restartKey, started)
 		state.mu.Lock()
+		state.queueTurn = nil // no longer owned by the preceding center item
 		session.setQueueTurn(started, queued.userID, "", e.queueStallThreshold())
 		state.mu.Unlock()
 		sendDone := make(chan error, 1)
@@ -7572,7 +7631,20 @@ func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
 	e.interactiveMu.Lock()
 	state, ok := e.interactiveStates[iKey]
 	e.interactiveMu.Unlock()
-	if !ok || state == nil || state.agentSession == nil || !state.agentSession.Alive() {
+	if !ok || state == nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsNoSession))
+		return
+	}
+	done := state.beginOrdinaryCommand()
+	if done == nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgTemporaryModeBusy))
+		return
+	}
+	defer done()
+	state.mu.Lock()
+	backend := state.agentSession
+	state.mu.Unlock()
+	if backend == nil || !backend.Alive() {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsNoSession))
 		return
 	}
@@ -7585,7 +7657,7 @@ func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsNoSession))
 		return
 	}
-	if err := state.agentSession.Send(text, "", nil, nil); err != nil {
+	if err := backend.Send(text, "", nil, nil); err != nil {
 		slog.Error("ps: send failed", "error", err)
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsSendFailed))
 		return
@@ -7643,12 +7715,17 @@ func (e *Engine) handleMessageForActiveGoal(p Platform, msg *Message, interactiv
 var errGoalBusy = errors.New("queued goal is busy")
 var errGoalCanceled = errors.New("queued goal canceled")
 
+// Caller holds goalControlMu through both the check and the SetGoal.
+func (state *interactiveState) goalSequenceCurrent(seq uint64) bool {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return seq == state.goalSeq && !state.stopped
+}
+
 func (e *Engine) sendQueuedGoal(state *interactiveState, as AgentSession, seq uint64, objective string, p Platform, replyCtx any, queued ...queuedMessage) error {
 	state.goalControlMu.Lock()
 	defer state.goalControlMu.Unlock()
-	state.mu.Lock()
-	canceled := seq != state.goalSeq
-	state.mu.Unlock()
+	canceled := !state.goalSequenceCurrent(seq)
 	if !canceled && len(queued) > 0 {
 		q := queued[0]
 		canceled = !e.topicGoalCurrent(&Message{SessionKey: q.msgSessionKey, topicGoalSet: q.topicGoalSet, topicGoalGeneration: q.topicGoalGeneration})
@@ -11393,7 +11470,7 @@ func (e *Engine) cmdMode(p Platform, msg *Message, args []string) {
 		done := e.beginRotationLifecycle(msg.SessionKey)
 		defer done()
 	}
-	agent, _, _, err := e.commandContext(p, msg)
+	agent, _, interactiveKey, err := e.commandContext(p, msg)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
@@ -11451,13 +11528,21 @@ func (e *Engine) cmdMode(p Platform, msg *Message, args []string) {
 		return
 	}
 
+	modeState, release := e.beginModeCommand(interactiveKey)
+	if release == nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgTemporaryModeBusy))
+		return
+	}
+	defer release()
 	target := strings.ToLower(args[0])
 	switcher.SetMode(target)
 	newMode := switcher.GetMode()
-	appliedLive := e.applyLiveModeChange(msg.SessionKey, newMode)
+	appliedLive := applyLiveModeChange(modeState, newMode)
 
 	if !appliedLive {
-		e.cleanupInteractiveState(e.interactiveKeyForSessionKey(msg.SessionKey))
+		if modeState != nil {
+			e.cleanupInteractiveState(interactiveKey, modeState)
+		}
 	}
 
 	modes := switcher.PermissionModes()
@@ -11488,15 +11573,17 @@ func (e *Engine) modeUsageText(modes []PermissionModeInfo) string {
 	return e.i18n.Tf(MsgModeUsage, strings.Join(keys, " / "))
 }
 
-func (e *Engine) applyLiveModeChange(sessionKey, mode string) bool {
-	iKey := e.interactiveKeyForSessionKey(sessionKey)
-	e.interactiveMu.Lock()
-	state, ok := e.interactiveStates[iKey]
-	e.interactiveMu.Unlock()
-	if !ok || state == nil || state.agentSession == nil || !state.agentSession.Alive() {
+func applyLiveModeChange(state *interactiveState, mode string) bool {
+	if state == nil {
 		return false
 	}
-	switcher, ok := state.agentSession.(LiveModeSwitcher)
+	state.mu.Lock()
+	backend, stopped := state.agentSession, state.stopped
+	state.mu.Unlock()
+	if stopped || backend == nil || !backend.Alive() {
+		return false
+	}
+	switcher, ok := backend.(LiveModeSwitcher)
 	if !ok {
 		return false
 	}
@@ -13571,7 +13658,13 @@ func (e *Engine) handleCardNav(action string, sessionKey string) *Card {
 	}
 
 	if prefix == "act" {
-		e.executeCardAction(cmd, args, sessionKey)
+		if cmd == "/mode" && args != "" {
+			if !e.applyModeCard(sessionKey, args) {
+				return NewCard().Markdown(e.i18n.T(MsgTemporaryModeBusy)).Build()
+			}
+		} else {
+			e.executeCardAction(cmd, args, sessionKey)
+		}
 	}
 
 	switch cmd {
@@ -13719,6 +13812,35 @@ func workspaceFromInteractiveKey(interactiveKey, sessionKey string) string {
 	return strings.TrimSuffix(interactiveKey, suffix)
 }
 
+func (e *Engine) applyModeCard(sessionKey, args string) bool {
+	agent, sessions, dir := e.sessionContextWithWorkspaceForKey(sessionKey)
+	key := sessionKey
+	if dir != "" {
+		key = dir + ":" + sessionKey
+	}
+	switcher, ok := agent.(ModeSwitcher)
+	if !ok {
+		return true
+	}
+	state, release := e.beginModeCommand(key)
+	if release == nil {
+		return false
+	}
+	defer release()
+	switcher.SetMode(strings.ToLower(args))
+	applied := applyLiveModeChange(state, switcher.GetMode())
+	if state != nil {
+		e.cleanupInteractiveState(key, state)
+	}
+	if !applied {
+		s := sessions.GetOrCreateActive(sessionKey)
+		s.SetAgentSessionID("", "")
+		s.ClearHistory()
+		sessions.Save()
+	}
+	return true
+}
+
 // executeCardAction performs the side-effect for act: prefixed actions
 // (e.g. switching model/mode/lang) before the card is re-rendered.
 func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
@@ -13785,25 +13907,9 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 		}
 
 	case "/mode":
-		if args == "" {
-			return
+		if args != "" {
+			e.applyModeCard(sessionKey, args)
 		}
-		switcher, ok := e.agent.(ModeSwitcher)
-		if !ok {
-			return
-		}
-		newMode := strings.ToLower(args)
-		switcher.SetMode(newMode)
-		if e.applyLiveModeChange(sessionKey, switcher.GetMode()) {
-			e.cleanupInteractiveState(interactiveKey)
-			return
-		}
-		e.cleanupInteractiveState(interactiveKey)
-		// Mode change requires a new session to take effect
-		s := e.sessions.GetOrCreateActive(sessionKey)
-		s.SetAgentSessionID("", "")
-		s.ClearHistory()
-		e.sessions.Save()
 
 	case "/lang":
 		if args == "" {

@@ -242,6 +242,7 @@ func (x *queueExecutor) accept(req queueTurnRequest) (queueTurnReport, int, erro
 		return queueTurnReport{}, http.StatusServiceUnavailable, errors.New("session reply target unavailable")
 	}
 
+	binding := engine.snapshotQueueBinding(req.SessionKey)
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	if existing := x.items[req.ItemID]; existing != nil {
@@ -255,7 +256,7 @@ func (x *queueExecutor) accept(req queueTurnRequest) (queueTurnReport, int, erro
 			return queueTurnReport{}, http.StatusConflict, errors.New("session is busy")
 		}
 	}
-	primary, code, err := engine.reserveQueueSession(req, manager, active, platform, replyCtx, expectedKey, expectedWorkspace)
+	primary, code, err := engine.reserveQueueSession(req, manager, active, platform, replyCtx, expectedKey, expectedWorkspace, binding)
 	if err != nil {
 		return queueTurnReport{}, code, err
 	}
@@ -274,28 +275,62 @@ func (x *queueExecutor) accept(req queueTurnRequest) (queueTurnReport, int, erro
 	return start, http.StatusAccepted, nil
 }
 
-// Match sessionContextWithWorkspaceForKey's precedence, including when
-// an earlier global turn is still alive. Only re-read in-memory bindings
-// here; resolution and workspace creation take place before reservation.
-func (e *Engine) queueWorkspaceLocked(route string) string {
-	if dir := e.sendWorkDirForSession(route); dir != "" {
-		return dir
-	}
-	if !e.multiWorkspace || e.workspaceBindings == nil {
-		return ""
-	}
-	if ch := extractWorkspaceChannelKey(route); ch != "" {
-		if b, _ := e.workspaceBindings.LookupEffective("project:"+e.name, ch); b != nil {
-			return normalizeWorkspacePath(b.Workspace)
+// Filesystem refresh, stat and path canonicalization belong outside the
+// executor and engine locks. Bind replaces the pointer rather than mutating it.
+type queueBindingSnapshot struct {
+	forced, channel, usableDir string
+	binding                    *WorkspaceBinding
+}
+
+func (e *Engine) snapshotQueueBinding(route string) queueBindingSnapshot {
+	snap := queueBindingSnapshot{forced: e.sendWorkDirForSession(route)}
+	if snap.forced == "" && e.multiWorkspace && e.workspaceBindings != nil {
+		snap.channel = extractWorkspaceChannelKey(route)
+		b, _, usable := e.lookupEffectiveWorkspaceBinding(snap.channel)
+		snap.binding = b
+		if usable {
+			snap.usableDir = normalizeWorkspacePath(b.Workspace)
 		}
 	}
-	return e.workspaceFromLiveStateLocked(route)
+	return snap
+}
+
+// Check only memory here. If a writer is refreshing or publishing a binding,
+// reject this reservation instead of waiting for its disk I/O. An unusable
+// shared binding remains registered, but resolution falls through to live/global.
+func (e *Engine) queueBindingMatchesLocked(route, expected string, snap queueBindingSnapshot) bool {
+	if forced := e.sendWorkDirForSession(route); forced != snap.forced {
+		return false
+	} else if forced != "" {
+		return forced == expected
+	}
+	m := e.workspaceBindings
+	if !e.multiWorkspace || m == nil {
+		return expected == ""
+	}
+	if ch := snap.channel; ch != "" {
+		if !m.mu.TryRLock() {
+			return false
+		}
+		b := m.lookupLocked("project:"+e.name, ch)
+		if b == nil {
+			b = m.lookupLocked(sharedWorkspaceBindingsKey, ch)
+		}
+		m.mu.RUnlock()
+		if b != snap.binding {
+			return false
+		}
+		if snap.usableDir != "" {
+			return snap.usableDir == expected
+		}
+	}
+	return e.workspaceFromLiveStateLocked(route) == expected
 }
 
 // Reserve and publish the primary queue before launching run. A timer
 // that sees Busy must find a queue even if the patrol hasn't started yet.
 // accept holds x.mu; lifecycle commands take rotationMu before interactiveMu.
-func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManager, active *Session, p Platform, replyCtx any, key, expectedWorkspace string) (*interactiveState, int, error) {
+func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManager, active *Session, p Platform, replyCtx any, key, expectedWorkspace string, binding queueBindingSnapshot) (*interactiveState, int, error) {
 	e.rotationMu.Lock()
 	defer e.rotationMu.Unlock()
 	e.interactiveMu.Lock()
@@ -311,7 +346,7 @@ func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManag
 		active.UnlockWithoutUpdate()
 		return nil, http.StatusConflict, errors.New("active session changed")
 	}
-	if e.queueWorkspaceLocked(req.SessionKey) != expectedWorkspace || (expectedWorkspace == "" && manager != e.sessions) {
+	if !e.queueBindingMatchesLocked(req.SessionKey, expectedWorkspace, binding) || (expectedWorkspace == "" && manager != e.sessions) {
 		active.UnlockWithoutUpdate()
 		return nil, http.StatusConflict, errors.New("session workspace changed")
 	}

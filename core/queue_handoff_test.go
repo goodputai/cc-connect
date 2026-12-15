@@ -326,3 +326,235 @@ func TestQueueExecutorNewSessionDrainsTimersMode(t *testing.T) {
 		})
 	}
 }
+
+func TestQueueExecutorAcceptDuringIdleClose(t *testing.T) {
+	e, p, a := qxEnv(t)
+	s := e.sessions.GetOrCreateActive(qxRoute)
+	backend := &qxClosingBackend{&tfSession{a: a, events: make(chan Event, 4)}, make(chan struct{}), make(chan struct{})}
+	st := &interactiveState{platform: p, logicalSessionID: s.ID, agentSession: backend, agentSessionIdleToken: 42}
+	e.interactiveStates[qxRoute] = st
+	done := make(chan struct{})
+	go func() { defer close(done); e.cleanupInteractiveStateForIdleToken(qxRoute, st, 42, time.Minute) }()
+	qxSignal(t, backend.entered)
+	accepted := false
+	e.ReceiveMessage(p, &Message{SessionKey: qxRoute, Platform: "test", Content: "INPUT", ReplyCtx: tfContext{"chat", "", "root"}, OnAccepted: func() { accepted = true }})
+	close(backend.release)
+	qxSignal(t, done)
+	qxUntil(t, func() bool { return !s.Busy() })
+	if accepted || !tfSaw(p.tfPlatform, e.i18n.T(MsgPreviousProcessing)) || len(a.started) != 0 {
+		t.Fatalf("idle close accepted=%t replies=%q", accepted, p.getSent())
+	}
+}
+
+func TestQueueExecutorAcceptMissingSharedDirectory(t *testing.T) {
+	e, _, a := qxEnv(t)
+	e.SetMultiWorkspace(t.TempDir(), filepath.Join(t.TempDir(), "bindings.json"))
+	s := e.sessions.GetOrCreateActive(qxRoute)
+	e.workspaceBindings.Bind(sharedWorkspaceBindingsKey, workspaceChannelKey("test", "chat"), "chat", filepath.Join(t.TempDir(), "missing"))
+	x, side, _, _ := qxPatrol(t, e, a, qxRoute)
+	qxEndPatrol(t, x, side, s, a)
+	if e.workspaceBindings.Lookup(sharedWorkspaceBindingsKey, workspaceChannelKey("test", "chat")) == nil {
+		t.Fatal("shared binding was removed")
+	}
+}
+
+type qxTemplateModeAgent struct {
+	*tfAgent
+	project, live atomic.Value
+}
+
+func (a *qxTemplateModeAgent) SetMode(v string)                      { a.project.Store(v) }
+func (a *qxTemplateModeAgent) GetMode() string                       { return a.project.Load().(string) }
+func (a *qxTemplateModeAgent) PermissionModes() []PermissionModeInfo { return nil }
+func (a *qxTemplateModeAgent) StartSession(ctx context.Context, id string) (AgentSession, error) {
+	s, err := a.tfAgent.StartSession(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return &qxLiveSession{s.(*tfSession), a}, nil
+}
+
+type qxLiveSession struct {
+	*tfSession
+	agent *qxTemplateModeAgent
+}
+
+func (s *qxLiveSession) SetLiveMode(v string) bool { s.agent.live.Store(v); return true }
+func (s *qxLiveSession) CurrentMode() string       { return s.agent.live.Load().(string) }
+
+func TestQueueExecutorNewSessionDrainsTimersModeCommands(t *testing.T) {
+	for _, cmd := range []string{"/mode default", "/ps RAW", "/btw RAW", "card"} {
+		t.Run(strings.TrimPrefix(cmd, "/"), func(t *testing.T) {
+			e, p, a := qxEnv(t)
+			ma := &qxTemplateModeAgent{tfAgent: a}
+			ma.SetMode("acceptEdits")
+			ma.live.Store("acceptEdits")
+			e.agent = ma
+			s := e.sessions.GetOrCreateActive(qxRoute)
+			x, side, _, _ := qxPatrol(t, e, a, qxRoute)
+			qxTimer(t, e, "OVERRIDE", "dontAsk")
+			qxEndPatrol(t, x, side, s, a)
+			timer := tfNext(t, a, "OVERRIDE")
+			p.clearSent()
+			if cmd == "card" {
+				card := e.handleCardNav("act:/mode default", qxRoute)
+				if card == nil || len(card.Elements) == 0 {
+					t.Error("missing card feedback")
+				}
+			} else {
+				tfSend(e, p.tfPlatform, "", cmd)
+			}
+			if ma.live.Load() != "dontAsk" || ma.GetMode() != "acceptEdits" || len(a.started) > 0 || tfSaw(p.tfPlatform, e.i18n.T(MsgPsSent)) || (cmd != "card" && len(p.getSent()) == 0) {
+				t.Errorf("command interfered with temporary mode: live=%v default=%s extra sends=%d replies=%q", ma.live.Load(), ma.GetMode(), len(a.started), p.getSent())
+			}
+			timer.s.finish("DONE")
+			qxUntil(t, func() bool { return !s.Busy() })
+			if ma.live.Load() != ma.GetMode() {
+				t.Errorf("project and live mode disagree after restore")
+			}
+			tfSend(e, p.tfPlatform, "", "/mode default")
+			if ma.live.Load() != "default" || ma.GetMode() != "default" {
+				t.Fatal("mode change after completion rejected")
+			}
+		})
+	}
+}
+
+func TestQueueExecutorNewSessionDrainsTimersModeNoTail(t *testing.T) {
+	e, p, a := qxEnv(t)
+	active := e.sessions.GetOrCreateActive(qxRoute)
+	var cold *tfSession
+	e.agent = &controllableAgent{startSessionFn: func(ctx context.Context, id string) (AgentSession, error) {
+		as, err := a.StartSession(ctx, id)
+		cold = as.(*tfSession)
+		return as, err
+	}}
+	x, side, _, _ := qxPatrol(t, e, a, qxRoute)
+	qxTimer(t, e, "NO-TAIL", "dontAsk")
+	qxEndPatrol(t, x, side, active, a)
+	if cold == nil || cold == side.s || cold.Alive() || qxPrimary(e) != nil || !tfSaw(p.tfPlatform, "dontAsk") {
+		t.Fatalf("unused mode backend leaked, replies=%q", p.getSent())
+	}
+}
+
+func TestDrainPendingMessagesDropsOldTurnMarker(t *testing.T) {
+	e, _, a := qxEnv(t)
+	ma := &qxModeAgent{tfAgent: a}
+	ma.mode.Store("default")
+	e.agent = ma
+	s := e.sessions.GetOrCreateActive(qxRoute)
+	x := newQueueExecutor(&APIServer{engines: map[string]*Engine{"test": e}}, t.Context(), func(context.Context, string, string, queueTurnReport) error { return nil })
+	_, code, err := x.accept(queueTurnRequest{ItemID: "head", Project: "test", SessionKey: qxRoute, Prompt: "HEAD"})
+	if err != nil || code != http.StatusAccepted {
+		t.Fatal(code, err)
+	}
+	head := tfNext(t, a, "HEAD")
+	old := e.queueSessionSnapshot()[qxRoute]
+	qxTimer(t, e, "NEXT", "dontAsk")
+	head.s.finish("DONE")
+	timer := tfNext(t, a, "NEXT")
+	qxWaitReported(t, x)
+	row := e.queueSessionSnapshot()[qxRoute]
+	req := queueSessionStopRequest{Project: "test", SessionKey: qxRoute, TurnStartedAt: *old.TurnStartedAt, LastEventAt: *row.LastEventAt}
+	if code, _ := x.stopSession(t.Context(), req); code != http.StatusConflict {
+		t.Fatal("old stop accepted")
+	}
+	req.TurnStartedAt = *row.TurnStartedAt
+	if code, err := x.stopSession(t.Context(), req); code != http.StatusAccepted {
+		timer.s.finish("END")
+		t.Errorf("current timer stop refused %d %v", code, err)
+	}
+	qxUntil(t, func() bool { return !s.Busy() })
+}
+
+type qxGoalAgent struct {
+	*tfAgent
+	primary *qxQueuedGoalBackend
+}
+
+func (*qxGoalAgent) SupportsGoalMode() bool { return true }
+func (a *qxGoalAgent) StartSession(ctx context.Context, id string) (AgentSession, error) {
+	if a.count.Load() == 0 {
+		return a.tfAgent.StartSession(ctx, id)
+	}
+	return a.primary, nil
+}
+
+type qxTyping struct {
+	*tqPlatform
+	entered, release chan struct{}
+}
+
+func (p *qxTyping) StartTyping(context.Context, any) func() {
+	close(p.entered)
+	<-p.release
+	return func() {}
+}
+
+type qxQueuedGoalBackend struct {
+	*goalTestSession
+	enqueued atomic.Int32
+}
+
+func (s *qxQueuedGoalBackend) EnqueueMidTurn(DeferredMessage) error { s.enqueued.Add(1); return nil }
+func (s *qxQueuedGoalBackend) PendingMidTurnMessages() int          { return 0 }
+func (s *qxQueuedGoalBackend) ClearMidTurnMessages() int            { return 0 }
+
+func TestQueueExecutorNewSessionDrainsTimersGoalClear(t *testing.T) {
+	for _, auto := range []bool{false, true} {
+		kind := "clear"
+		if auto {
+			kind = "auto"
+		}
+		t.Run(kind, func(t *testing.T) {
+			e, p, a := qxEnv(t)
+			goal := &qxQueuedGoalBackend{goalTestSession: &goalTestSession{queuingAgentSession: newQueuingSession("main"), setStarted: make(chan struct{}), allowSet: make(chan struct{})}}
+			e.SetGoalModeAlways(auto)
+			input := "/goal OLD"
+			if auto {
+				input = "AUTO"
+			}
+			close(goal.allowSet)
+			e.agent = &qxGoalAgent{a, goal}
+			s := e.sessions.GetOrCreateActive(qxRoute)
+			x, side, _, _ := qxPatrol(t, e, a, qxRoute)
+			gate := &qxTyping{p, make(chan struct{}), make(chan struct{})}
+			e.ReceiveMessage(gate, &Message{Platform: "test", SessionKey: qxRoute, Content: input, MessageID: "goal", ReplyCtx: tfContext{"chat", "", "root"}})
+			side.s.finish("DONE")
+			qxSignal(t, gate.entered)
+			if !auto {
+				tfSend(e, p.tfPlatform, "", "/goal clear")
+			}
+			close(gate.release)
+			qxUntil(t, func() bool {
+				select {
+				case <-goal.setStarted:
+					return true
+				default:
+					return !s.Busy() || goal.enqueued.Load() > 0
+				}
+			})
+			select {
+			case <-goal.setStarted:
+				goal.events <- Event{Type: EventResult, Content: "WRONG", Done: true}
+				if !auto {
+					t.Error("cleared goal was started")
+				}
+			default:
+				if goal.enqueued.Load() > 0 {
+					goal.events <- Event{Type: EventResult, Content: "WRONG", Done: true}
+					t.Error("cold goal entered deferred queue")
+				}
+			}
+			qxUntil(t, func() bool { return !s.Busy() })
+			qxWaitReported(t, x)
+			want := 0
+			if auto {
+				want = 1
+			}
+			if _, _, sets := goal.state(); sets != want {
+				t.Fatalf("SetGoal calls=%d want %d", sets, want)
+			}
+		})
+	}
+}
