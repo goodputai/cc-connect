@@ -829,3 +829,118 @@ func TestDrainPendingMessagesRecoveryClear(t *testing.T) {
 		t.Error("canceled recovery sent a goal")
 	}
 }
+
+type qxLateResult struct {
+	*tfSession
+	entered, release chan struct{}
+	blocked          atomic.Bool
+}
+
+func (b *qxLateResult) CurrentSessionID() string {
+	if !b.blocked.Swap(true) {
+		close(b.entered)
+		<-b.release
+	}
+	return "old"
+}
+
+func TestDrainPendingMessagesResultAfterNew(t *testing.T) {
+	e, p, a := qxEnv(t)
+	s := e.sessions.GetOrCreateActive(qxRoute)
+	if !s.TryLock() {
+		t.Fatal("busy")
+	}
+	b := &qxLateResult{tfSession: &tfSession{a: a, events: make(chan Event, 2)}, entered: make(chan struct{}), release: make(chan struct{})}
+	state := &interactiveState{agentSession: b, logicalSessionID: s.ID, platform: p, replyCtx: tfContext{"chat", "", "root"}}
+	e.interactiveStates[qxRoute] = state
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer s.Unlock()
+		e.processInteractiveEvents(state, s, e.sessions, qxRoute, "OLD", time.Now(), nil, nil, state.replyCtx)
+	}()
+	b.finish("late result")
+	qxSignal(t, b.entered)
+	tfSend(e, p.tfPlatform, "", "/new")
+	close(b.release)
+	qxSignal(t, done)
+	disk := NewSessionManager(e.sessions.StorePath()).sessions[s.ID]
+	if disk == nil || disk.GetAgentSessionID() != "" || len(disk.GetHistory(1)) != 0 || s.GetAgentSessionID() != "" || len(s.GetHistory(1)) != 0 || e.sessions.LookupActive(qxRoute) == s {
+		t.Fatal("late result restored old session ID or history")
+	}
+}
+
+func TestScheduledPromptCronReacquireEmpty(t *testing.T) {
+	e, _, _ := qxEnv(t)
+	e.agent = &controllableAgent{startSessionFn: func(context.Context, string) (AgentSession, error) { return nil, errors.New("failed startup") }}
+	s := e.sessions.GetOrCreateActive(qxRoute)
+	if !s.TryLock() {
+		t.Fatal("busy")
+	}
+	silent := true
+	done := make(chan error, 1)
+	func() {
+		e.rotationMu.Lock()
+		defer e.rotationMu.Unlock()
+		go func() {
+			done <- e.ExecuteCronJob(&CronJob{ID: "late", SessionKey: qxRoute, SessionMode: "reuse", Prompt: "LATE", Silent: &silent})
+		}()
+		qxWaitCallers(t, "retryReleasedQueue", 1)
+		s.UnlockWithoutUpdate()
+	}()
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "empty response") {
+		t.Fatalf("empty reacquired cron = %v", err)
+	}
+}
+
+type qxCloseMode struct{ *tfSession }
+
+func (b *qxCloseMode) SetLiveMode(string) bool { return b.Alive() }
+func TestScheduledPromptModeToolLimit(t *testing.T) {
+	e, p, a := qxEnv(t)
+	e.SetMaxToolStepsPerTurn(1)
+	e.agent = &controllableAgent{startSessionFn: func(ctx context.Context, id string) (AgentSession, error) {
+		b, err := a.StartSession(ctx, id)
+		return &qxCloseMode{b.(*tfSession)}, err
+	}}
+	s := e.sessions.GetOrCreateActive(qxRoute)
+	done := make(chan error, 1)
+	silent := true
+	go func() {
+		done <- e.ExecuteTimerJob(&TimerJob{ID: "limit", SessionKey: qxRoute, Prompt: "FIRST", SessionMode: "reuse", Mode: "dontAsk", Silent: &silent})
+	}()
+	turn := tfNext(t, a, "FIRST")
+	tfSend(e, p.tfPlatform, "", "KEEP")
+	for range 2 {
+		turn.s.events <- Event{Type: EventToolUse, ToolName: "fixture"}
+	}
+	if err := <-done; !errors.Is(err, ErrToolStepLimit) {
+		t.Fatalf("mode restore masked tool limit: %v", err)
+	}
+	tfNext(t, a, "KEEP").s.finish("OK")
+	qxUntil(t, func() bool { return !s.Busy() })
+}
+
+type qxInvalidResume struct{ *qxModeAgent }
+
+func (*qxInvalidResume) ValidateSessionID(context.Context, string) bool { return false }
+func TestQueueExecutorNewSessionDrainsTimersNamedFallback(t *testing.T) {
+	e, _, a := qxEnv(t)
+	ma := &qxModeAgent{tfAgent: a}
+	ma.mode.Store("default")
+	e.agent = &qxInvalidResume{ma}
+	s := e.sessions.GetOrCreateActive(qxRoute)
+	s.SetName("named")
+	s.SetAgentSessionID("invalid", "test")
+	e.sessions.Save()
+	x, side, _, _ := qxPatrol(t, e, a, qxRoute)
+	qxTimer(t, e, "FRESH", "dontAsk")
+	qxEndPatrol(t, x, side, s, a)
+	turn := tfNext(t, a, "FRESH")
+	turn.s.finish("OK")
+	qxUntil(t, func() bool { return !s.Busy() })
+	disk := NewSessionManager(e.sessions.StorePath())
+	if name := disk.GetSessionName(turn.s.id); name != "named" {
+		t.Fatalf("fresh ID %s lost name: %q", turn.s.id, name)
+	}
+}

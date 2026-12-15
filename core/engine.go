@@ -1712,19 +1712,20 @@ func (e *Engine) executeCronJobAt(job *CronJob, triggeredAt time.Time) error {
 		iKey = workspaceDir + ":" + sessionKey
 	}
 	session := sessions.GetOrCreateActive(sessionKey)
+	run := func() error {
+		prev := session.HistoryAddedCount()
+		if err := e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, sessionKey); err != nil {
+			return err
+		}
+		if !job.Mute && session.HistoryAddedCount() < prev+2 {
+			return fmt.Errorf("cron job %q produced an empty response", job.ID)
+		}
+		return nil
+	}
 	if !e.tryLockSessionForQueueing(session, sessions, sessionKey, iKey, effectivePlatform, msg) {
-		return e.queueScheduledForBusySession(effectivePlatform, msg, session, sessions, iKey, agent, workspaceDir)
+		return e.queueScheduledForBusySession(effectivePlatform, msg, session, sessions, iKey, agent, workspaceDir, run)
 	}
-
-	prevHistAdded := session.HistoryAddedCount()
-	if err := e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, sessionKey); err != nil {
-		return err
-	}
-	// Same empty-response detection as the useNewSession path above.
-	if !job.Mute && session.HistoryAddedCount() < prevHistAdded+2 {
-		return fmt.Errorf("cron job %q produced an empty response", job.ID)
-	}
-	return nil
+	return run()
 }
 
 // ExecuteTimerJob fires a one-shot timer job: resolves the platform, sends a
@@ -1926,7 +1927,7 @@ var ErrQueuedForBusySession = errors.New("session busy; prompt queued for the ru
 // (queueMessageForBusySession + drainPendingMessages) for timer and cron
 // prompts. It returns ErrQueuedForBusySession on success and the old
 // "is busy" error only when the queue itself refuses (dead agent, queue full).
-func (e *Engine) queueScheduledForBusySession(p Platform, msg *Message, session *Session, sessions *SessionManager, iKey string, agent Agent, workspaceDir string) error {
+func (e *Engine) queueScheduledForBusySession(p Platform, msg *Message, session *Session, sessions *SessionManager, iKey string, agent Agent, workspaceDir string, onReacquired ...func() error) error {
 	switch e.queueMessageForBusySessionResult(p, msg, iKey, session, sessions) {
 	case busyQueueQueued:
 	case busyQueueDropped:
@@ -1936,6 +1937,11 @@ func (e *Engine) queueScheduledForBusySession(p Platform, msg *Message, session 
 	case busyQueueMissing:
 		switch e.retryReleasedQueue(session, sessions, iKey, p, msg) {
 		case releasedQueueAcquired:
+			// A cron that acquires the lock here still owns its synchronous
+			// empty-response check, unlike a prompt actually put on the FIFO.
+			if len(onReacquired) != 0 {
+				return onReacquired[0]()
+			}
 			return e.processInteractiveMessageWith(p, msg, session, agent, sessions, iKey, workspaceDir, msg.SessionKey)
 		case releasedQueueQueued:
 		case releasedQueueDropped:
@@ -4143,8 +4149,12 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		run.startMu.Lock()
 	}
 	var state *interactiveState
+	var resetOnAdmission bool
 	if run == nil || !run.cancelled.Load() {
-		opts := interactiveStartOptions{Expected: msg.rotationState, Placeholder: msg.queuePlaceholder, DeferSessionID: msg.fromPendingQueue && msg.ModeOverride != ""}
+		opts := interactiveStartOptions{Expected: msg.rotationState, Placeholder: msg.queuePlaceholder}
+		if msg.fromPendingQueue && msg.ModeOverride != "" {
+			opts.DeferredReset = &resetOnAdmission
+		}
 		state = e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey, opts)
 	}
 	if run != nil {
@@ -4195,6 +4205,11 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		e.interactiveMu.Lock()
 		owned := !e.drainCanceled() && e.interactiveStates[interactiveKey] == state && !state.isStopped() && sessions.LookupActive(ccSessionKey) == session
 		if owned {
+			if resetOnAdmission {
+				// The replacement ID may arrive asynchronously via init.
+				session.SetAgentSessionID("", agent.Name())
+				sessions.Save()
+			}
 			publishSessionID(session, sessions, backend, agent.Name())
 		}
 		e.interactiveMu.Unlock()
@@ -4628,11 +4643,11 @@ func publishSessionID(session *Session, sessions *SessionManager, agentSession A
 }
 
 type interactiveStartOptions struct {
-	DeferSessionID bool // a queued mode must be accepted before publishing a cold backend ID
-	Placeholder    *interactiveState
-	Expected       *interactiveState
-	GoalQuery      bool
-	ResumeOnly     bool // preserve the expected placeholder and saved ID if recovery fails
+	DeferredReset *bool // defer ID publication and record whether an invalid ID must be cleared on admission
+	Placeholder   *interactiveState
+	Expected      *interactiveState
+	GoalQuery     bool
+	ResumeOnly    bool // preserve the expected placeholder and saved ID if recovery fails
 }
 
 // Goal queries preserve the saved ID; rotation starts can require a specific state generation.
@@ -4798,7 +4813,9 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 			}
 			slog.Warn("session ID does not belong to this project, clearing it",
 				"session_key", sessionKey, "invalid_session_id", startSessionID)
-			if !options.DeferSessionID {
+			if options.DeferredReset != nil {
+				*options.DeferredReset = true
+			} else {
 				session.SetAgentSessionID("", agent.Name())
 				sessions.Save()
 			}
@@ -4834,7 +4851,9 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 				"error", err, "elapsed", startElapsed)
 			// Clear the stale session ID so CompareAndSetAgentSessionID can
 			// write the new ID, matching the relay fallback at line 12640.
-			if !options.DeferSessionID {
+			if options.DeferredReset != nil {
+				*options.DeferredReset = true
+			} else {
 				session.SetAgentSessionID("", agent.Name())
 				sessions.Save()
 			}
@@ -4886,7 +4905,7 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 		}
 	}
 
-	if !options.DeferSessionID {
+	if options.DeferredReset == nil {
 		publishSessionID(session, sessions, agentSession, agent.Name())
 	}
 
@@ -5683,6 +5702,30 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	rotationStallTimer := time.NewTimer(stallTimeout)
 	defer rotationStallTimer.Stop()
 
+	// Reading a backend ID or updating a progress card may yield to
+	// /new. Fence the actual session mutation with the detach lock.
+	commitID := func(id string) bool {
+		state.mu.Lock()
+		if state.stopped || state.agentSession != turnBackend {
+			state.mu.Unlock()
+			return false
+		}
+		prev := session.GetAgentSessionID()
+		changed := id != "" && id != ContinueSession && prev != id
+		if changed {
+			session.SetAgentSessionID(id, replyAgent.Name())
+		}
+		state.mu.Unlock()
+		if changed {
+			if prev == "" {
+				if name := session.GetName(); name != "" && name != "session" && name != "default" {
+					sessions.SetSessionName(id, name)
+				}
+			}
+			sessions.Save()
+		}
+		return true
+	}
 	events := turnBackend.Events()
 	stopCh := state.stopSignal()
 	for {
@@ -5997,15 +6040,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if resumeID == "" || resumeID == ContinueSession {
 					resumeID = turnBackend.CurrentSessionID()
 				}
-				savedID := session.GetAgentSessionID()
-				if resumeID != "" && resumeID != ContinueSession && resumeID != savedID {
-					session.SetAgentSessionID(resumeID, replyAgent.Name())
-					if savedID == "" {
-						if name := session.GetName(); name != "" && name != "session" && name != "default" {
-							sessions.SetSessionName(resumeID, name)
-						}
-					}
-					sessions.Save()
+				if !commitID(resumeID) {
+					return
 				}
 				if !e.detachSessionForResume(sessionKey, state, true) {
 					return // a concurrent stop or session swap took ownership
@@ -6018,7 +6054,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					turnErr = fmt.Errorf("%w: %s", ErrToolStepLimit, notice)
 				}
 				e.noteUserTurnCompleted(state)
+				state.mu.Lock()
+				if state.stopped || !state.toolLimitStopped || !state.rotationRecovery || state.agentSession != nil {
+					state.mu.Unlock()
+					return
+				}
 				session.AddHistory("assistant", notice)
+				state.mu.Unlock()
 				sessions.Save()
 				if streamCard == nil || streamCard.Failed() || streamCard.Finalize(e.ctx, notice) != nil {
 					sendWorkspace(p, replyCtx, notice)
@@ -6338,18 +6380,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 				}
 			}
-			if event.SessionID != "" {
-				wasEmpty := session.GetAgentSessionID() == ""
-				if session.GetAgentSessionID() != event.SessionID {
-					session.SetAgentSessionID(event.SessionID, e.agent.Name())
-					if wasEmpty {
-						pendingName := session.GetName()
-						if pendingName != "" && pendingName != "session" && pendingName != "default" {
-							sessions.SetSessionName(event.SessionID, pendingName)
-						}
-					}
-					sessions.Save()
-				}
+			if event.SessionID != "" && !commitID(event.SessionID) {
+				return
 			}
 
 		case EventPermissionRequest:
@@ -6477,23 +6509,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.midTurnReady = false
 			state.mu.Unlock()
 			cp.Finalize(ProgressCardStateCompleted)
-			// Use turnBackend.CurrentSessionID() instead of event.SessionID.
-			// event.SessionID may be empty in some cases, causing the agent_session_id
-			// to not be persisted to disk, breaking session resume on next startup.
-			if turnBackend != nil {
-				if currentID := turnBackend.CurrentSessionID(); currentID != "" {
-					wasEmpty := session.GetAgentSessionID() == ""
-					if session.GetAgentSessionID() != currentID {
-						session.SetAgentSessionID(currentID, e.agent.Name())
-						if wasEmpty {
-							pendingName := session.GetName()
-							if pendingName != "" && pendingName != "session" && pendingName != "default" {
-								sessions.SetSessionName(currentID, pendingName)
-							}
-						}
-					}
-					sessions.Save()
-				}
+			// Finalize may have blocked while a lifecycle command ran.
+			if !commitID(turnBackend.CurrentSessionID()) {
+				return
 			}
 
 			// Mark clean exit so unsolicited reader preserves buffered events.
@@ -6554,7 +6572,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			//   3. trailing marker with empty strip result   → fully silent
 			// History records the ORIGINAL baseResponse so the agent retains context of its own
 			// decision; only the outbound platform text gets rewritten/suppressed.
+			state.mu.Lock()
+			if state.stopped || state.agentSession != turnBackend {
+				state.mu.Unlock()
+				return
+			}
 			session.AddHistory("assistant", baseResponse)
+			state.mu.Unlock()
 			sessions.Save()
 
 			isSilent := isSilentReply(baseResponse)
@@ -7427,7 +7451,14 @@ func (e *Engine) beginInputMode(key string, state *interactiveState, as AgentSes
 		}
 		if switcher.SetLiveMode(mode) {
 			return func() error {
-				if !switcher.SetLiveMode(previous) {
+				// The tool limit deliberately closes the backend, preserving
+				// the pending queue for resume. There is no mode left to reset.
+				attached := func() bool {
+					state.mu.Lock()
+					defer state.mu.Unlock()
+					return !state.stopped && state.agentSession == as
+				}
+				if attached() && !switcher.SetLiveMode(previous) && attached() {
 					// A failed restore must never expose this backend to another turn.
 					e.cleanupInteractiveState(key, state)
 					return errors.New(e.i18n.Tf(MsgTurnModeRestoreFailed, previous))
