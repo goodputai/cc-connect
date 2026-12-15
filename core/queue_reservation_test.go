@@ -305,6 +305,18 @@ func qxWaitCallers(t *testing.T, method string, n int) {
 	})
 }
 
+// Get returns a live pointer. Copy Fired under the same lock as MarkFired.
+func qxTimerFired(store *TimerStore, id string) bool {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	for _, j := range store.jobs {
+		if j.ID == id {
+			return j.Fired
+		}
+	}
+	return false
+}
+
 func TestDrainOrphanedQueueConcurrentRelease(t *testing.T) {
 	for _, kind := range []string{"two_timers", "timer_and_human"} {
 		t.Run(kind, func(t *testing.T) {
@@ -373,7 +385,7 @@ func TestDrainOrphanedQueueConcurrentRelease(t *testing.T) {
 					return true
 				}
 				for _, id := range ids {
-					if !strings.Contains(first.prompt, id) && store.Get(id).Fired {
+					if !strings.Contains(first.prompt, id) && qxTimerFired(store, id) {
 						return true
 					}
 				}

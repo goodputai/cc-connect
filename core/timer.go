@@ -35,14 +35,6 @@ type TimerJob struct {
 	LastError   string    `json:"last_error,omitempty"`
 }
 
-// Keep the public busy message while distinguishing a stale session from
-// ordinary execution failures. A rejected one-shot must not fire on restart.
-var errScheduledOwnerChanged = errors.New("is busy")
-
-func (j *TimerJob) pending() bool {
-	return !j.Fired && j.LastError == ""
-}
-
 // IsShellJob returns true if the job runs a shell command directly.
 func (j *TimerJob) IsShellJob() bool {
 	return j.Exec != ""
@@ -174,12 +166,8 @@ func (s *TimerStore) MarkFired(id string, err error) {
 	defer s.mu.Unlock()
 	for _, j := range s.jobs {
 		if j.ID == id {
-			j.Fired = !errors.Is(err, errScheduledOwnerChanged)
-			if j.Fired {
-				j.FiredAt = time.Now()
-			} else {
-				j.FiredAt = time.Time{}
-			}
+			j.Fired = true
+			j.FiredAt = time.Now()
 			if err != nil {
 				j.LastError = err.Error()
 			} else {
@@ -236,13 +224,13 @@ func (s *TimerStore) Get(id string) *TimerJob {
 	return nil
 }
 
-// ListPending excludes both fired and terminally refused jobs.
+// ListPending returns all non-fired timer jobs.
 func (s *TimerStore) ListPending() []*TimerJob {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []*TimerJob
 	for _, j := range s.jobs {
-		if j.pending() {
+		if !j.Fired {
 			out = append(out, j)
 		}
 	}
@@ -251,10 +239,10 @@ func (s *TimerStore) ListPending() []*TimerJob {
 
 // TimerScheduler runs one-shot timer jobs using time.AfterFunc.
 type TimerScheduler struct {
-	store              *TimerStore
-	engines            map[string]*Engine
-	mu                 sync.RWMutex
-	timers             map[string]*time.Timer // job ID → active timer
+	store    *TimerStore
+	engines  map[string]*Engine
+	mu       sync.RWMutex
+	timers   map[string]*time.Timer // job ID → active timer
 	defaultSilent      bool
 	defaultSessionMode string
 }
@@ -310,7 +298,7 @@ func (ts *TimerScheduler) Start() error {
 	now := time.Now()
 	var scheduled, missed, skipped int
 	for _, job := range jobs {
-		if !job.pending() {
+		if job.Fired {
 			continue
 		}
 		delay := job.ScheduledAt.Sub(now)
@@ -405,7 +393,7 @@ func (ts *TimerScheduler) scheduleAt(job *TimerJob, delay time.Duration) {
 
 func (ts *TimerScheduler) executeJob(jobID string) {
 	job := ts.store.Get(jobID)
-	if job == nil || !job.pending() {
+	if job == nil || job.Fired {
 		return
 	}
 

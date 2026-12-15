@@ -1928,9 +1928,6 @@ func (e *Engine) queueScheduledForBusySession(p Platform, msg *Message, session 
 	case busyQueueDropped:
 		return fmt.Errorf("session %q is busy and its queue refused the prompt", msg.SessionKey)
 	case busyQueueRejected:
-		if msg.queueOwnerChanged {
-			return fmt.Errorf("session %q %w", msg.SessionKey, errScheduledOwnerChanged)
-		}
 		return fmt.Errorf("session %q is busy", msg.SessionKey)
 	case busyQueueMissing:
 		switch e.retryReleasedQueue(session, sessions, iKey, p, msg) {
@@ -3342,7 +3339,6 @@ func (e *Engine) queueMessageForBusySessionResult(p Platform, msg *Message, inte
 	e.interactiveMu.Lock()
 	if sessions != nil && session != nil && sessions.LookupActive(msg.SessionKey) != session {
 		e.interactiveMu.Unlock()
-		msg.queueOwnerChanged = true
 		return busyQueueRejected
 	}
 	state, hasState := e.interactiveStates[interactiveKey]
@@ -3356,7 +3352,6 @@ func (e *Engine) queueMessageForBusySessionResult(p Platform, msg *Message, inte
 	e.interactiveMu.Unlock()
 	if session != nil && state.logicalSessionID != "" && state.logicalSessionID != session.ID {
 		state.mu.Unlock()
-		msg.queueOwnerChanged = true
 		return busyQueueRejected
 	}
 	return e.enqueueBusyMessageAndUnlock(state, p, msg, interactiveKey)

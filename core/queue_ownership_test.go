@@ -245,15 +245,22 @@ func TestProcessRotationFailureQueueGlobalAfterBind(t *testing.T) {
 	}
 }
 
-// Swap the active session while the real one-shot scheduler is waiting at
-// the first append. A terminal refusal must survive a scheduler restart.
+// Both append paths must persist the same refusal across scheduler restarts.
 func TestScheduledPromptOwnerChanged(t *testing.T) {
+	t.Run("first_append", func(t *testing.T) { testScheduledPromptOwnerChanged(t, false) })
+	t.Run("retry_released_queue", func(t *testing.T) { testScheduledPromptOwnerChanged(t, true) })
+}
+
+func testScheduledPromptOwnerChanged(t *testing.T, retry bool) {
+	t.Helper()
 	e, p, a := qxEnv(t)
 	old := e.sessions.GetOrCreateActive(qxRoute)
 	if !old.TryLock() {
 		t.Fatal("old busy")
 	}
-	defer old.UnlockWithoutUpdate()
+	if !retry {
+		defer old.UnlockWithoutUpdate()
+	}
 	dir := t.TempDir()
 	store, err := NewTimerStore(dir)
 	if err != nil {
@@ -265,15 +272,30 @@ func TestScheduledPromptOwnerChanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
-	var state *interactiveState
+	var next *Session
 	func() {
-		e.interactiveMu.Lock()
-		defer e.interactiveMu.Unlock()
+		// A busy S1 skips the initial lock attempt. Block only the
+		// append whose ownership check we want to exercise.
+		mu, method := &e.interactiveMu, "queueMessageForBusySessionResult"
+		if retry {
+			mu, method = &e.rotationMu, "retryReleasedQueue"
+		}
+		mu.Lock()
+		defer mu.Unlock()
 		go func() { defer close(done); scheduler.executeJob("old") }()
-		qxWaitCallers(t, "queueMessageForBusySessionResult", 1)
-		next := e.sessions.NewSession(qxRoute, "replacement")
-		state = &interactiveState{logicalSessionID: next.ID, platform: p, agentSession: &tfSession{a: a, events: make(chan Event, 4)}}
-		e.interactiveStates[qxRoute] = state
+		qxWaitCallers(t, method, 1)
+		if retry {
+			// The empty map produced busyQueueMissing while S1 was
+			// current. Free S1 so only the ownership check rejects it.
+			old.UnlockWithoutUpdate()
+		}
+		next = e.sessions.NewSession(qxRoute, "replacement")
+		if !retry {
+			e.interactiveStates[qxRoute] = &interactiveState{
+				logicalSessionID: next.ID, platform: p,
+				agentSession: &tfSession{a: a, events: make(chan Event, 4)},
+			}
+		}
 	}()
 	select {
 	case <-done:
@@ -285,8 +307,8 @@ func TestScheduledPromptOwnerChanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	job := restored.Get("old")
-	if job == nil || job.Fired || !job.FiredAt.IsZero() || !strings.Contains(job.LastError, "is busy") || len(state.pendingMessages) != 0 {
-		t.Fatalf("stale timer falsely delivered: %+v pending=%d", job, len(state.pendingMessages))
+	if job == nil || !job.Fired || job.FiredAt.IsZero() || job.LastError != `session "`+qxRoute+`" is busy` {
+		t.Fatalf("expected terminal busy refusal on disk, got %+v", job)
 	}
 	restarted := NewTimerScheduler(restored)
 	restarted.RegisterEngine("test", e)
@@ -298,9 +320,19 @@ func TestScheduledPromptOwnerChanged(t *testing.T) {
 		t.Fatal("stale timer scheduled again after restart")
 	}
 	res := httptest.NewRecorder()
-	(&APIServer{timer: restarted}).handleTimerList(res, httptest.NewRequest(http.MethodGet, "/timers?project=test", nil))
+	(&APIServer{timer: restarted}).handleTimerList(res, httptest.NewRequest(http.MethodGet, "/timer/list?project=test", nil))
 	if res.Code != http.StatusOK || strings.Contains(res.Body.String(), "STALE") {
 		t.Fatalf("refused timer listed as pending: %s", res.Body.String())
+	}
+	if next == old || next.Busy() || a.count.Load() != 0 || len(a.started) != 0 {
+		t.Fatal("stale timer reached the replacement session")
+	}
+	if state := qxPrimary(e); state != nil {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		if len(state.pendingMessages) != 0 {
+			t.Fatalf("stale timer queued for replacement: %d pending", len(state.pendingMessages))
+		}
 	}
 }
 
