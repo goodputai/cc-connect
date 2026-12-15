@@ -121,27 +121,35 @@ func sendForegroundMessage(state *interactiveState, as AgentSession, prompt, mes
 // turn without adding a queued turn or waiting for an extra result. Callers
 // retain the normal queue/retry path whenever delivery is unavailable or fails.
 func (e *Engine) injectUserMessageForBusySession(p Platform, msg *Message, key string, session *Session, sessions *SessionManager) bool {
+	handled, notify := e.tryUserInjection(p, msg, key, session, sessions)
+	if notify != nil {
+		notify()
+	}
+	return handled
+}
+
+func (e *Engine) tryUserInjection(p Platform, msg *Message, key string, session *Session, sessions *SessionManager) (bool, func()) {
 	if msg.ModeOverride != "" || session.queueTurnStalled(time.Now()) {
-		return false // keep deferred inputs out of a different or stalled turn
+		return false, nil // keep deferred inputs out of a different or stalled turn
 	}
 	e.interactiveMu.Lock()
 	state := e.interactiveStates[key]
 	if state == nil {
 		e.interactiveMu.Unlock()
-		return false
+		return false, nil
 	}
 	state.mu.Lock()
 	e.interactiveMu.Unlock()
 	// Do not overtake inputs queued during startup or after a failed write.
 	if len(state.pendingMessages) > 0 {
 		state.mu.Unlock()
-		return false
+		return false, nil
 	}
 	if e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs) {
 		snap := userMessageWatermarkSnapshotLocked(state)
 		state.mu.Unlock()
 		e.logStaleUserMessageDropped("reject_before_inject", msg, key, snap)
-		return true
+		return true, nil
 	}
 	prompt := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
 	status, err := injectIntoStateLocked(state, prompt, msg.MessageID, msg.Images, msg.Files)
@@ -149,13 +157,12 @@ func (e *Engine) injectUserMessageForBusySession(p Platform, msg *Message, key s
 		state.mu.Unlock()
 		var uncertain interface{ DeliveryUncertain() bool }
 		if errors.As(err, &uncertain) && uncertain.DeliveryUncertain() {
-			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
-			return true
+			return true, func() { e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err)) }
 		}
 		if err != nil && !errors.Is(err, ErrInjectUnsupported) {
 			slog.Warn("user message injection failed; falling back to queue", "session", msg.SessionKey, "msg_id", msg.MessageID, "error", err)
 		}
-		return false
+		return false, nil
 	}
 	session.AddHistory("user", msg.Content)
 	session.TouchUserActivity()
@@ -163,9 +170,10 @@ func (e *Engine) injectUserMessageForBusySession(p Platform, msg *Message, key s
 		state.currentTurnUserMessageTimeMs = msg.UserMessageTimeMs
 	}
 	state.mu.Unlock()
-	sessions.Save()
-	runMessageAccepted(msg)
-	slog.Info("user message injected into running turn", "session", msg.SessionKey, "interactive_key", key, "msg_id", msg.MessageID)
-	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageInjected))
-	return true
+	return true, func() {
+		sessions.Save()
+		runMessageAccepted(msg)
+		slog.Info("user message injected into running turn", "session", msg.SessionKey, "interactive_key", key, "msg_id", msg.MessageID)
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageInjected))
+	}
 }

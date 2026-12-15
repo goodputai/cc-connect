@@ -213,9 +213,9 @@ func TestTransportPermissionResumesOnDisconnect(t *testing.T) {
 				if when == "click" {
 					a.answer = make(chan struct{})
 					a.release = make(chan struct{})
-					go e.handlePendingPermission(p, &Message{SessionKey: wireKey, IsPermissionResponse: true}, "allow", wireKey)
+					go e.handlePendingPermission(p, &Message{SessionKey: wireKey, IsPermissionResponse: true}, "perm:allow:"+s.pending.nonce, wireKey)
 					<-a.answer
-					e.handlePendingPermission(p, &Message{SessionKey: wireKey, IsPermissionResponse: true}, "allow", wireKey)
+					e.handlePendingPermission(p, &Message{SessionKey: wireKey, IsPermissionResponse: true}, "perm:allow:"+s.pending.nonce, wireKey)
 				}
 				if when == "stop" {
 					s.markStopped()
@@ -262,7 +262,7 @@ func TestTransportBackgroundReleasesWorkspace(t *testing.T) {
 		ws := e.workspacePool.GetOrCreate("test-workspace")
 		ctx, cancel := context.WithCancel(e.ctx)
 		done := make(chan struct{})
-		go e.runUnsolicitedReader(ctx, cancel, done, s, a, session, e.sessions, wireKey, "test-workspace", sendTarget{platform: s.platform, replyCtx: s.replyCtx})
+		go e.runUnsolicitedReader(ctx, cancel, done, s, a, session, e.sessions, wireKey, "test-workspace", sendTarget{platform: s.platform, replyCtx: s.replyCtx}, s.topicWork)
 		a.events <- Event{Type: EventThinking, Content: "progress"}
 		synctest.Wait()
 		if !ws.HasActiveTurn() {

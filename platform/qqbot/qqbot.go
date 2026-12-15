@@ -457,6 +457,9 @@ func (p *Platform) SendWithButtons(ctx context.Context, replyCtx any, content st
 				visitedLabel = "已允许"
 			}
 
+			if strings.Count(btn.Data, ":") >= 2 {
+				visitedLabel = btn.Text
+			}
 			btns = append(btns, map[string]any{
 				"id": btnID,
 				"render_data": map[string]any{
@@ -1072,39 +1075,53 @@ func (p *Platform) handleInteractionCreate(data json.RawMessage) {
 
 	// Parse button_data: perm:<decision>:<session_key>
 	buttonData := d.Data.Resolved.ButtonData
-	if !strings.HasPrefix(buttonData, buttonDataPrefix) {
+	if !strings.HasPrefix(buttonData, buttonDataPrefix) && !strings.HasPrefix(buttonData, "askq:") {
 		slog.Debug("qqbot: unknown interaction button_data format", "data", buttonData)
 		return
 	}
 
-	rest := strings.TrimPrefix(buttonData, buttonDataPrefix)
-	// rest = "<decision>:<session_key>"
-	colonIdx := strings.Index(rest, ":")
-	if colonIdx < 0 {
-		slog.Warn("qqbot: invalid interaction button_data", "data", buttonData)
-		return
+	var sessionKey, decision, responseText string
+	fields := 4
+	if strings.HasPrefix(buttonData, "askq:") {
+		fields = 5
 	}
-	decision := rest[:colonIdx]
-	sessionKey := rest[colonIdx+1:]
-	if decision == "" || sessionKey == "" {
-		slog.Warn("qqbot: empty decision or session_key in button_data", "data", buttonData)
-		return
-	}
+	parts := strings.SplitN(buttonData, ":", fields)
+	if len(parts) == fields && len(parts[fields-2]) == 16 {
+		sessionKey = parts[fields-1]
+		if sessionKey == "" {
+			return
+		}
+		responseText = strings.Join(parts[:fields-1], ":")
+		decision = parts[1]
+	} else {
+		rest := strings.TrimPrefix(buttonData, buttonDataPrefix)
+		// rest = "<decision>:<session_key>"
+		colonIdx := strings.Index(rest, ":")
+		if colonIdx < 0 {
+			slog.Warn("qqbot: invalid interaction button_data", "data", buttonData)
+			return
+		}
+		decision = rest[:colonIdx]
+		sessionKey = rest[colonIdx+1:]
+		if decision == "" || sessionKey == "" {
+			slog.Warn("qqbot: empty decision or session_key in button_data", "data", buttonData)
+			return
+		}
 
-	// Map decision to response text the engine understands
-	var responseText string
-	switch decision {
-	case "allow":
-		responseText = "allow"
-	case "deny":
-		responseText = "deny"
-	case "allow_all":
-		responseText = "allow all"
-	default:
-		slog.Warn("qqbot: unknown interaction decision", "decision", decision)
-		return
-	}
+		// Map decision to response text the engine understands
+		switch decision {
+		case "allow":
+			responseText = "allow"
+		case "deny":
+			responseText = "deny"
+		case "allow_all":
+			responseText = "allow all"
+		default:
+			slog.Warn("qqbot: unknown interaction decision", "decision", decision)
+			return
+		}
 
+	}
 	// Build reply context for sending confirmation messages
 	var rctx *replyContext
 	var userID string

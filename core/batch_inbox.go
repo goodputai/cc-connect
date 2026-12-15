@@ -171,6 +171,9 @@ func (e *Engine) interceptBatchMessage(p Platform, msg *Message) bool {
 	}
 	// Administrative commands stay immediate and act on the canonical expert session.
 	msg.SessionKey = b.cfg.SessionKey
+	if msg.IsPermissionResponse {
+		return false
+	}
 	if strings.HasPrefix(strings.TrimSpace(msg.Content), "/") || strings.HasPrefix(strings.TrimSpace(msg.Content), "!") {
 		if strings.Fields(msg.Content)[0] == "/stop" {
 			b.mu.Lock()

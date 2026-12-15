@@ -957,6 +957,10 @@ func (a *bridgeAdapter) handleCardAction(raw json.RawMessage) {
 	}
 
 	// perm: — permission response; convert to a regular message for the engine
+	if strings.HasPrefix(ca.Action, "askq:") || (strings.HasPrefix(ca.Action, "perm:") && strings.Count(ca.Action, ":") >= 2) {
+		a.dispatchAsPermissionResponse(ref, ca.SessionKey, ca.ReplyCtx, ca.Action)
+		return
+	}
 	if strings.HasPrefix(ca.Action, "perm:") {
 		var responseText string
 		switch ca.Action {
@@ -970,12 +974,6 @@ func (a *bridgeAdapter) handleCardAction(raw json.RawMessage) {
 			return
 		}
 		a.dispatchAsPermissionResponse(ref, ca.SessionKey, ca.ReplyCtx, responseText)
-		return
-	}
-
-	// askq: — AskUserQuestion answer; forward as a regular message
-	if strings.HasPrefix(ca.Action, "askq:") {
-		a.dispatchAsMessage(ref, ca.SessionKey, ca.ReplyCtx, ca.Action)
 		return
 	}
 

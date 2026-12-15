@@ -219,12 +219,13 @@ func TestAppServerSession_HandleRequestUserInputEmitsAskQuestion(t *testing.T) {
 
 	stdin := &lockedWriteCloser{}
 	s := &appServerSession{
-		events:           make(chan core.Event, 4),
-		ctx:              ctx,
-		pendingApprovals: make(map[string]chan core.PermissionResult),
-		stdin:            stdin,
+		events:      make(chan core.Event, 4),
+		ctx:         ctx,
+		currentTurn: "turn-1",
+		stdin:       stdin,
 	}
 
+	s.threadID.Store("thread-1")
 	s.handleServerRequest(serverRequestProbe(t, `"rui-1"`, "item/tool/requestUserInput", map[string]any{
 		"threadId": "thread-1",
 		"turnId":   "turn-1",
@@ -280,12 +281,13 @@ func TestAppServerSession_HandleRequestUserInputWritesCodexResponse(t *testing.T
 
 	stdin := &lockedWriteCloser{}
 	s := &appServerSession{
-		events:           make(chan core.Event, 4),
-		ctx:              ctx,
-		pendingApprovals: make(map[string]chan core.PermissionResult),
-		stdin:            stdin,
+		events:      make(chan core.Event, 4),
+		ctx:         ctx,
+		currentTurn: "turn-1",
+		stdin:       stdin,
 	}
 
+	s.threadID.Store("thread-1")
 	s.handleServerRequest(serverRequestProbe(t, `"rui-2"`, "item/tool/requestUserInput", map[string]any{
 		"threadId": "thread-1",
 		"turnId":   "turn-1",

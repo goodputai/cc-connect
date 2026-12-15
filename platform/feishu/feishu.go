@@ -839,81 +839,12 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 		return nil, nil
 	}
 
-	// perm: — permission response with in-place card update
-	if strings.HasPrefix(actionVal, "perm:") {
-		var responseText string
-		switch actionVal {
-		case "perm:allow":
-			responseText = "allow"
-		case "perm:deny":
-			responseText = "deny"
-		case "perm:allow_all":
-			responseText = "allow all"
-		default:
-			return nil, nil
-		}
-
+	// Only the engine can confirm that this card still owns the request.
+	if strings.HasPrefix(actionVal, "perm:") || strings.HasPrefix(actionVal, "askq:") {
 		rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey}
-		go p.dispatchCoreMessage(&core.Message{
-			SessionKey:           sessionKey,
-			Platform:             p.platformName,
-			UserID:               userID,
-			UserName:             p.resolveUserName(userID),
-			ChatName:             p.resolveChatName(chatID),
-			Content:              responseText,
-			ReplyCtx:             rctx,
-			IsPermissionResponse: true,
-		})
-
-		permLabel, _ := event.Event.Action.Value["perm_label"].(string)
-		permColor, _ := event.Event.Action.Value["perm_color"].(string)
-		permBody, _ := event.Event.Action.Value["perm_body"].(string)
-		if permColor == "" {
-			permColor = "green"
-		}
-		cb := core.NewCard().Title(permLabel, permColor)
-		if permBody != "" {
-			cb.Markdown(permBody)
-		}
-		return &callback.CardActionTriggerResponse{
-			Card: &callback.Card{
-				Type: "raw",
-				Data: renderCardMap(cb.Build(), sessionKey),
-			},
-		}, nil
+		go p.dispatchCoreMessage(&core.Message{SessionKey: sessionKey, Platform: p.platformName, UserID: userID, UserName: p.resolveUserName(userID), ChatName: p.resolveChatName(chatID), Content: actionVal, ReplyCtx: rctx, IsPermissionResponse: true})
+		return nil, nil
 	}
-
-	// askq: — AskUserQuestion option selected, forward as user message
-	if strings.HasPrefix(actionVal, "askq:") {
-		rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey}
-		go p.dispatchCoreMessage(&core.Message{
-			SessionKey: sessionKey,
-			Platform:   p.platformName,
-			UserID:     userID,
-			UserName:   p.resolveUserName(userID),
-			ChatName:   p.resolveChatName(chatID),
-			Content:    actionVal,
-			ReplyCtx:   rctx,
-		})
-
-		answerLabel, _ := event.Event.Action.Value["askq_label"].(string)
-		askqQuestion, _ := event.Event.Action.Value["askq_question"].(string)
-		if answerLabel == "" {
-			answerLabel = actionVal
-		}
-		cb := core.NewCard().Title("✅ "+answerLabel, "green")
-		if askqQuestion != "" {
-			cb.Markdown(askqQuestion)
-		}
-		cb.Markdown("**→ " + answerLabel + "**")
-		return &callback.CardActionTriggerResponse{
-			Card: &callback.Card{
-				Type: "raw",
-				Data: renderCardMap(cb.Build(), sessionKey),
-			},
-		}, nil
-	}
-
 	// cmd: — async command dispatch, with optional in-place card replacement
 	if strings.HasPrefix(actionVal, "cmd:") {
 		cmdText := strings.TrimPrefix(actionVal, "cmd:")

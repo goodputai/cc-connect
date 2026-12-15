@@ -85,13 +85,14 @@ func (e *Engine) drainFailedTransport(state *interactiveState, as AgentSession, 
 	}
 	state.mu.Lock()
 	current := !state.stopped && state.agentSession == as
+	watcher := state.topicWork
 	target := sendTarget{platform: state.platform, replyCtx: state.replyCtx}
 	state.mu.Unlock()
 	if !current || e.ctx.Err() != nil {
 		return true
 	}
 	e.notifyDroppedQueuedMessages(state, err)
-	e.consumeBackgroundEvents(e.ctx, state, as, session, sm, key, workspace, true, target)
+	e.consumeBackgroundEvents(e.ctx, state, as, session, sm, key, workspace, true, target, watcher)
 	return true
 }
 
@@ -108,6 +109,7 @@ func (state *interactiveState) waitPermission(ctx context.Context, p *pendingPer
 	select {
 	case <-p.Resolved:
 		return
+	case <-retiredSignal(p.lease):
 	case <-transportDone(p.backend):
 	case <-ctx.Done():
 	case <-stop:

@@ -939,6 +939,9 @@ func discordComponentCommand(customID string) (command string, isPermissionRespo
 	if command, found := strings.CutPrefix(customID, "cmd:"); found && command != "" {
 		return command, false, true
 	}
+	if strings.HasPrefix(customID, "askq:") || (strings.HasPrefix(customID, "perm:") && strings.Count(customID, ":") >= 2) {
+		return customID, true, true
+	}
 	if action, found := strings.CutPrefix(customID, "perm:"); found {
 		switch action {
 		case "allow", "deny":

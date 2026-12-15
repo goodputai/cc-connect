@@ -81,7 +81,10 @@ func (it *queueItem) dispatchLabel(kind string) string {
 }
 
 func (record queueSteerRecord) isDispatchAppend() bool {
-	return record.Kind != queueAppendTakeover && record.State != queueSteerRejected
+	// A direct, unacknowledged steer has no numbered receipt. Replaying it
+	// as a durable append in a continuation or sibling could execute it twice.
+	return !(record.Number == 0 && record.State == queueSteerPending) &&
+		record.Kind != queueAppendTakeover && record.State != queueSteerRejected
 }
 
 func (it *queueItem) hasActiveSteers() bool {

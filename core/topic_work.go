@@ -60,8 +60,10 @@ func (e *Engine) watchTopicWork(key string, state *interactiveState) {
 		return
 	}
 	w := &topicWorkWatcher{as: as, wake: make(chan struct{}, 1)}
-	if progress, ok := as.(NativeTurnProgress); ok {
-		w.baseCompleted, _ = progress.NativeTurnProgress()
+	if _, reserved := as.(NativeInputReserver); !reserved {
+		if progress, ok := as.(NativeTurnProgress); ok {
+			w.baseCompleted, _ = progress.NativeTurnProgress()
+		}
 	}
 	state.topicWork = w
 	state.mu.Unlock()
@@ -116,7 +118,13 @@ func (w *topicWorkWatcher) ackDelivery() {
 		completed, _ := progress.NativeTurnProgress()
 		for {
 			n := w.resultsAcked.Load()
-			if completed <= w.baseCompleted+n || w.resultsAcked.CompareAndSwap(n, n+1) {
+			if completed <= w.baseCompleted+n {
+				break
+			}
+			if w.resultsAcked.CompareAndSwap(n, n+1) {
+				if r, ok := w.as.(NativeInputReserver); ok {
+					r.AcknowledgeNative(w.baseCompleted + n + 1)
+				}
 				break
 			}
 		}
@@ -339,29 +347,33 @@ func (e *Engine) drainAgentSessionEvents(state *interactiveState, as AgentSessio
 // Discarding releases its delivery reservation, but is never proof of platform
 // delivery: an already scheduled rotation must fail before that release.
 func (e *Engine) discardNativeResult(state *interactiveState, session *Session, sessions *SessionManager, key string, event Event) {
+	state.mu.Lock()
+	as, w := state.agentSession, state.topicWork
+	state.mu.Unlock()
+	e.discardReaderResult(state, as, w, session, sessions, key, event)
+}
+
+func (e *Engine) discardReaderResult(state *interactiveState, as AgentSession, w *topicWorkWatcher, session *Session, sessions *SessionManager, key string, event Event) {
 	if !event.Done || (event.Type != EventResult && event.Type != EventError) {
 		return
 	}
 	const reason = "terminal reply discarded during event resync; old conversation retained"
-	var failed bool
-	var p Platform
-	var replyCtx any
+	var target sendTarget
+	route := rotationSessionKey(key)
 	e.rotationMu.Lock()
-	if op, ok := sessions.PendingRotation(rotationSessionKey(key), session.ID); ok {
+	op, pending := sessions.PendingRotation(route, session.ID)
+	won := pending && e.isCurrentReader(state, as, w, session, sessions, key, route) && sessions.failRotation(op, reason)
+	if won {
 		state.mu.Lock()
 		state.rotationOutcome = rotationTurnOutcome{Complete: true, Delivered: false}
-		p, replyCtx = state.platform, state.replyCtx
+		target = sendTarget{platform: state.platform, replyCtx: state.replyCtx}
 		state.mu.Unlock()
-		if err := sessions.FinishRotation(op.RequestID, "FAILED", reason); err != nil {
-			slog.Error("rotation discarded-result receipt failed", "request_id", op.RequestID, "error", err)
-		}
-		failed = true
+	}
+	if w != nil {
+		w.ackDelivery()
 	}
 	e.rotationMu.Unlock()
-	e.topicDeliveryFinished(state)
-	if failed && p != nil {
-		if err := e.sendWithError(p, replyCtx, e.i18n.Tf(MsgRotationFailed, reason)); err != nil {
-			slog.Warn("rotation discarded-result notice failed", "error", err)
-		}
+	if won {
+		e.notifyRotationFailure(target, route, op, reason)
 	}
 }

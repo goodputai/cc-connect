@@ -18,7 +18,28 @@ func (e *Engine) handleDeferredMessage(p Platform, msg *Message, key string, ses
 	// A failed direct steer must enter the FIFO before later arrivals can
 	// decide whether to steer; otherwise a concurrent message can overtake it.
 	state.deferredMu.Lock()
-	defer state.deferredMu.Unlock()
+	var drain *Session
+	var notify func()
+	defer func() {
+		state.deferredMu.Unlock()
+		if notify != nil {
+			notify()
+		}
+		if drain != nil && drain.TryLock() {
+			e.interactiveMu.Lock()
+			valid := e.interactiveStates[key] == state && sessions.LookupActive(msg.SessionKey) == drain
+			state.mu.Lock()
+			agent, workspace := state.agent, state.workspaceDir
+			valid = valid && !state.stopped && (state.logicalSessionID == "" || state.logicalSessionID == drain.ID)
+			state.mu.Unlock()
+			e.interactiveMu.Unlock()
+			if valid {
+				go e.drainOrphanedQueue(drain, sessions, key, agent, workspace)
+			} else {
+				drain.UnlockWithoutUpdate()
+			}
+		}
+	}()
 	state.mu.Lock()
 	as := state.agentSession
 	queue, ok := as.(DeferredMessageSender)
@@ -41,22 +62,35 @@ func (e *Engine) handleDeferredMessage(p Platform, msg *Message, key string, ses
 		// Keep startup/backlogged input ahead of this message. goalAuto is a
 		// queue-dispatch marker here; the native FIFO decides Send vs SetGoal.
 		msg.goalObjective, msg.goalAuto = true, true
-		return e.queueMessageForBusySession(p, msg, key)
+		active := sessions.GetOrCreateActive(msg.SessionKey)
+		var res busyQueueResult
+		res, notify = e.appendBusyMessage(p, msg, key)
+		if res == busyQueueQueued {
+			drain = active
+		}
+		return res != busyQueueRejected
 	}
 	attempted := queue.PendingMidTurnMessages() == 0
-	if attempted && len(msg.Images)+len(msg.Files) == 0 && e.injectUserMessageForBusySession(p, msg, key, sessions.GetOrCreateActive(msg.SessionKey), sessions) {
-		return true
+	if attempted && len(msg.Images)+len(msg.Files) == 0 {
+		var handled bool
+		handled, notify = e.tryUserInjection(p, msg, key, sessions.GetOrCreateActive(msg.SessionKey), sessions)
+		if handled {
+			return true
+		}
 	}
 	if msg.ModeOverride != "" {
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, "mid-turn permission override requires a separate turn"))
+		notify = func() {
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, "mid-turn permission override requires a separate turn"))
+		}
 		return true
 	}
-	return e.enqueueDeferredMessage(p, msg, key, state, queue, sessions, attempted, false)
+	notify = e.enqueueDeferredMessage(p, msg, state, queue, sessions, attempted, false)
+	return true
 }
 
-func (e *Engine) enqueueDeferredMessage(p Platform, msg *Message, key string, state *interactiveState, queue DeferredMessageSender, sessions *SessionManager, attempted, accepted bool) bool {
+func (e *Engine) enqueueDeferredMessage(p Platform, msg *Message, state *interactiveState, queue DeferredMessageSender, sessions *SessionManager, attempted, accepted bool) func() {
 	ready := make(chan struct{})
-	defer close(ready)
+
 	replyCtx, id := msg.ReplyCtx, msg.MessageID
 	notify := func(status string, err error) {
 		if status == DeferredCanceled {
@@ -75,28 +109,30 @@ func (e *Engine) enqueueDeferredMessage(p Platform, msg *Message, key string, st
 		}
 	}
 	prompt := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
-	if err := queue.EnqueueMidTurn(DeferredMessage{Prompt: prompt, GoalObjective: msg.Content, MessageID: id, Images: msg.Images, Files: msg.Files, AsGoal: e.goalModeAlways, Attempted: attempted, Notify: notify}); err != nil {
-		e.reply(p, replyCtx, e.i18n.Tf(MsgError, fmt.Sprintf("message %s: %v", id, err)))
-		return true
+	if err := queue.EnqueueMidTurn(DeferredMessage{Target: &DeferredTarget{platform: p, replyCtx: replyCtx}, Prompt: prompt, GoalObjective: msg.Content, MessageID: id, Images: msg.Images, Files: msg.Files, AsGoal: e.goalModeAlways, Attempted: attempted, Notify: notify}); err != nil {
+		close(ready)
+		return func() { e.reply(p, replyCtx, e.i18n.Tf(MsgError, fmt.Sprintf("message %s: %v", id, err))) }
 	}
-	if !accepted {
-		session := sessions.GetOrCreateActive(msg.SessionKey)
-		session.AddHistory("user", msg.Content)
-		session.TouchUserActivity()
-		sessions.Save()
-		state.mu.Lock()
-		if msg.UserMessageTimeMs > state.currentTurnUserMessageTimeMs {
-			state.currentTurnUserMessageTimeMs = msg.UserMessageTimeMs
+	return func() {
+		defer close(ready)
+		if !accepted {
+			session := sessions.GetOrCreateActive(msg.SessionKey)
+			session.AddHistory("user", msg.Content)
+			session.TouchUserActivity()
+			sessions.Save()
+			state.mu.Lock()
+			if msg.UserMessageTimeMs > state.currentTurnUserMessageTimeMs {
+				state.currentTurnUserMessageTimeMs = msg.UserMessageTimeMs
+			}
+			state.mu.Unlock()
+			runMessageAccepted(msg)
 		}
-		state.mu.Unlock()
-		runMessageAccepted(msg)
+		if len(msg.Images)+len(msg.Files) > 0 {
+			e.reply(p, replyCtx, e.i18n.T(MsgDeferredAttachmentQueued))
+		} else {
+			e.reply(p, replyCtx, e.i18n.T(MsgDeferredMessageQueued))
+		}
 	}
-	if len(msg.Images)+len(msg.Files) > 0 {
-		e.reply(p, replyCtx, e.i18n.T(MsgDeferredAttachmentQueued))
-	} else {
-		e.reply(p, replyCtx, e.i18n.T(MsgDeferredMessageQueued))
-	}
-	return true
 }
 
 func (e *Engine) clearDeferredMessageQueue(key string) int {

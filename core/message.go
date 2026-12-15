@@ -416,6 +416,8 @@ type Message struct {
 	goalAuto      bool
 	goalObjective bool
 	goalStarted   func()
+	goalStamp     *goalStamp
+	queuedOrigin  *queuedMessage
 }
 
 // EventType distinguishes different kinds of agent output.
@@ -449,7 +451,15 @@ type UserQuestionOption struct {
 var ErrTurnFailedWithoutDetails = errors.New("turn failed without details")
 
 // Event represents a single piece of agent output streamed back to the engine.
+type PermissionLease interface {
+	Retired() <-chan struct{}
+	Respond(PermissionResult) error
+}
+
 type Event struct {
+	DeferredTarget *DeferredTarget `json:"-"`
+	// Permission binds the callback to this exact request, not a recyclable RPC ID.
+	Permission               PermissionLease `json:"-"`
 	Type                     EventType
 	Content                  string
 	ToolName                 string         // populated for EventToolUse, EventPermissionRequest

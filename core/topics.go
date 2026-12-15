@@ -104,7 +104,7 @@ func (e *Engine) routeTopicMessage(p Platform, msg *Message) bool {
 		e.topicGroups[id] = g
 	}
 	g.known[msg.SessionKey] = struct{}{}
-	cp.topicGoalSet = isTopicGoalSet(msg.Content)
+	cp.topicGoalSet = isTopicGoalSet(msg.Content) || (e.goalModeAlways && !strings.HasPrefix(strings.TrimSpace(msg.Content), "/"))
 	cp.topicGoalGeneration = g.goalGeneration[msg.SessionKey]
 	if g.stopping || e.ctx.Err() != nil {
 		e.topicMu.Unlock()

@@ -256,12 +256,13 @@ func TestTransportBusyInput(t *testing.T) {
 		e, s, _, a, p := wireEngine(t)
 		a.answer = make(chan struct{})
 		a.release = make(chan struct{})
-		s.pending = &pendingPermission{backend: a, Resolved: make(chan struct{})}
+		s.pending = &pendingPermission{nonce: permissionNonce(), platform: p.Name(), route: wireKey, backend: a, Resolved: make(chan struct{})}
+		content := "perm:allow:" + s.pending.nonce
 		click := &Message{SessionKey: wireKey, IsPermissionResponse: true}
 		finished := make(chan bool, 1)
-		go func() { finished <- e.handlePendingPermission(p, click, "allow", wireKey) }()
+		go func() { finished <- e.handlePendingPermission(p, click, content, wireKey) }()
 		<-a.answer
-		duplicate := e.handlePendingPermission(p, click, "allow", wireKey)
+		duplicate := e.handlePendingPermission(p, click, content, wireKey)
 		swallowed := e.handlePendingPermission(p, &Message{SessionKey: wireKey, Content: "more"}, "more", wireKey)
 		close(a.release)
 		if !<-finished || !duplicate || swallowed {

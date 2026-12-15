@@ -22,8 +22,8 @@ type Platform struct {
 	project string
 	token   string
 
-	transportKind string
-	allowFrom     string
+	transportKind  string
+	allowFrom      string
 	shareInChannel bool
 	groupReplyAll  bool
 
@@ -349,6 +349,10 @@ func (p *Platform) handleCardAction(raw []byte) {
 	}
 	rc := replyContext{SessionKey: ca.SessionKey, ReplyCtx: replyCtx}
 
+	if strings.HasPrefix(ca.Action, "askq:") || (strings.HasPrefix(ca.Action, "perm:") && strings.Count(ca.Action, ":") >= 2) {
+		p.dispatchAsPermissionResponse(ca.SessionKey, rc, ca.Action)
+		return
+	}
 	if strings.HasPrefix(ca.Action, "perm:") {
 		var responseText string
 		switch ca.Action {
@@ -364,10 +368,7 @@ func (p *Platform) handleCardAction(raw []byte) {
 		p.dispatchAsPermissionResponse(ca.SessionKey, rc, responseText)
 		return
 	}
-	if strings.HasPrefix(ca.Action, "askq:") {
-		p.dispatchAsMessage(ca.SessionKey, rc, ca.Action)
-		return
-	}
+
 	if strings.HasPrefix(ca.Action, "cmd:") {
 		p.dispatchAsMessage(ca.SessionKey, rc, strings.TrimPrefix(ca.Action, "cmd:"))
 		return

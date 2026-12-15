@@ -863,98 +863,10 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 		return
 	}
 
-	// AskUserQuestion callbacks (askq:qIdx:optIdx)
-	if strings.HasPrefix(data, "askq:") {
-		parts := strings.SplitN(data, ":", 3)
-		choiceLabel := data
-		if len(parts) == 3 {
-			if msg.ReplyMarkup != nil {
-				for _, row := range msg.ReplyMarkup.InlineKeyboard {
-					for _, btn := range row {
-						if btn.CallbackData == data {
-							choiceLabel = "✅ " + btn.Text
-						}
-					}
-				}
-			}
-		}
-
-		origText := msg.Text
-		if origText == "" {
-			origText = "(question)"
-		}
-		if _, err := bot.EditMessageText(ctx, &tgbot.EditMessageTextParams{
-			ChatID:      chatID,
-			MessageID:   msgID,
-			Text:        origText + "\n\n" + choiceLabel,
-			ReplyMarkup: emptyMarkup,
-		}); err != nil {
-			slog.Debug("telegram: callback edit failed", "error", err)
-		}
-
-		p.handler(p, &core.Message{
-			SessionKey: sessionKey,
-			Platform:   "telegram",
-			UserID:     userID,
-			UserName:   userName,
-			ChatName:   chatName,
-			Content:    data,
-			MessageID:  strconv.Itoa(msgID),
-			ChannelKey: channelKey,
-			ReplyCtx:   rctx,
-		})
-		return
+	// Defer confirmation until the engine has validated the pending request.
+	if strings.HasPrefix(data, "askq:") || strings.HasPrefix(data, "perm:") {
+		p.handler(p, &core.Message{SessionKey: sessionKey, Platform: "telegram", UserID: userID, UserName: userName, ChatName: chatName, Content: data, MessageID: strconv.Itoa(msgID), ChannelKey: channelKey, ReplyCtx: rctx, IsPermissionResponse: true})
 	}
-
-	// Permission callbacks (perm:allow, perm:deny, perm:allow_all)
-	var responseText string
-	switch data {
-	case "perm:allow":
-		responseText = "allow"
-	case "perm:deny":
-		responseText = "deny"
-	case "perm:allow_all":
-		responseText = "allow all"
-	default:
-		slog.Debug("telegram: unknown callback data", "data", data)
-		return
-	}
-
-	choiceLabel := responseText
-	switch data {
-	case "perm:allow":
-		choiceLabel = "✅ Allowed"
-	case "perm:deny":
-		choiceLabel = "❌ Denied"
-	case "perm:allow_all":
-		choiceLabel = "✅ Allow All"
-	}
-
-	origText := msg.Text
-	if origText == "" {
-		origText = "(permission request)"
-	}
-	if _, err := bot.EditMessageText(ctx, &tgbot.EditMessageTextParams{
-		ChatID:      chatID,
-		MessageID:   msgID,
-		Text:        origText + "\n\n" + choiceLabel,
-		ReplyMarkup: emptyMarkup,
-	}); err != nil {
-		slog.Debug("telegram: permission callback edit failed", "error", err)
-	}
-
-	p.handler(p, &core.Message{
-		SessionKey:           sessionKey,
-		Platform:             "telegram",
-		UserID:               userID,
-		UserName:             userName,
-		ChatName:             chatName,
-		Content:              responseText,
-		MessageID:            strconv.Itoa(msgID),
-		ChannelKey:           channelKey,
-		ReplyCtx:             rctx,
-		IsPermissionResponse: true,
-	})
 }
 
 // isDirectedAtBot checks whether a group message is directed at this bot:

@@ -192,14 +192,21 @@ func (sm *SessionManager) PendingRotation(key, source string) (RotationOperation
 }
 
 func (sm *SessionManager) FinishRotation(request, status, reason string) error {
+	_, err := sm.finishRotation(request, status, reason)
+	return err
+}
+
+// Only the caller that changed SCHEDULED owns notifications, even if
+// persistence failed after the in-memory terminal state was published.
+func (sm *SessionManager) finishRotation(request, status, reason string) (bool, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	op := sm.rotations[request]
 	if op == nil {
-		return ErrRotationNotFound
+		return false, ErrRotationNotFound
 	}
 	if op.Status != "SCHEDULED" {
-		return nil
+		return false, nil
 	}
 	snap := sm.snapshotLocked()
 	snap.Rotations[request].Status = status
@@ -210,10 +217,10 @@ func (sm *SessionManager) FinishRotation(request, status, reason string) error {
 		volatile := *snap.Rotations[request]
 		volatile.Error += "; receipt not persisted: " + err.Error()
 		sm.rotations[request] = &volatile
-		return err
+		return true, err
 	}
 	sm.rotations = snap.Rotations
-	return nil
+	return true, nil
 }
 
 func (sm *SessionManager) CancelRotations(key, reason string) error {

@@ -112,6 +112,9 @@ type threadGoalNotification struct {
 }
 
 type pendingRPC struct {
+	ticket    *nativeStart
+	method    string
+	resumeID  string
 	ch        chan rpcResponseEnvelope
 	start     bool
 	native    bool // only one unresolved start may claim a turn
@@ -205,6 +208,14 @@ type appServerSession struct {
 	nextID atomic.Int64
 
 	pendingMu      sync.Mutex
+	ticket         *nativeStart // pendingMu
+	acknowledged   uint64
+	resumed        bool
+	early          []rpcNotificationEnvelope
+	earlyBytes     int
+	paused         bool                 // eventMu
+	quarantined    bool                 // eventMu: never publish ambiguous native frames
+	batchTarget    *core.DeferredTarget // eventMu
 	pending        map[int64]pendingRPC
 	transportEnded bool  // pendingMu
 	sealed         bool  // pendingMu, admission closed before rotation or protocol failure
@@ -217,7 +228,7 @@ type appServerSession struct {
 	deliverySealed bool
 
 	approvalsMu      sync.Mutex
-	pendingApprovals map[string]chan core.PermissionResult
+	pendingApprovals map[string]*approval
 
 	threadID atomic.Value
 	alive    atomic.Bool
@@ -287,7 +298,7 @@ func newAppServerSession(ctx context.Context, url, workDir, model, effort, mode,
 		ctx:              sessionCtx,
 		cancel:           cancel,
 		pending:          make(map[int64]pendingRPC),
-		pendingApprovals: make(map[string]chan core.PermissionResult),
+		pendingApprovals: make(map[string]*approval),
 		preambleSent:     resumeID != "" && resumeID != core.ContinueSession,
 	}
 	s.alive.Store(true)
@@ -543,6 +554,9 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 // send is also used by the deferred worker while it owns queueDeliveryMu. Its
 // caller publishes the state change only after releasing that lock.
 func (s *appServerSession) send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
+	return s.sendInput(prompt, messageID, images, files, nil)
+}
+func (s *appServerSession) sendInput(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment, t *nativeStart) error {
 	if !s.alive.Load() {
 		return fmt.Errorf("session is closed")
 	}
@@ -601,7 +615,7 @@ func (s *appServerSession) send(prompt string, messageID string, images []core.I
 
 	// The reader binds the response in wire order. Writing currentTurn here
 	// could erase output or resurrect a turn that finished before Send woke.
-	if err := s.request("turn/start", params, nil); err != nil {
+	if err := s.requestInput("turn/start", params, nil, appServerRequestTimeout, t); err != nil {
 		return fmt.Errorf("codex app-server turn/start: %w", err)
 	}
 	return nil
@@ -621,9 +635,14 @@ func (s *appServerSession) SendMidTurn(prompt, messageID string, images []core.I
 	if threadID == "" {
 		return fmt.Errorf("codex app-server turn/steer: thread id is empty")
 	}
+	s.pendingMu.Lock()
 	s.stateMu.Lock()
 	turnID := s.currentTurn
+	if t := s.ticket; t != nil && (!t.settled || t.err != nil || t.turn != turnID) {
+		turnID = ""
+	}
 	s.stateMu.Unlock()
+	s.pendingMu.Unlock()
 	if turnID == "" {
 		return fmt.Errorf("codex app-server turn/steer: no active turn to steer")
 	}
@@ -669,20 +688,6 @@ func (s *appServerSession) stageImages(prompt string, images []core.ImageAttachm
 	}
 
 	return prompt, imagePaths, nil
-}
-
-func (s *appServerSession) RespondPermission(requestID string, result core.PermissionResult) error {
-	s.approvalsMu.Lock()
-	ch := s.pendingApprovals[requestID]
-	s.approvalsMu.Unlock()
-	if ch == nil {
-		return fmt.Errorf("codex app-server: no pending approval for request %s", requestID)
-	}
-	select {
-	case ch <- result:
-	default:
-	}
-	return nil
 }
 
 func (s *appServerSession) handleServerRequest(probe map[string]json.RawMessage) {
@@ -734,44 +739,19 @@ func (s *appServerSession) handleApprovalRequest(rawID json.RawMessage, method s
 		}
 	}
 
-	ch := make(chan core.PermissionResult, 1)
-	s.approvalsMu.Lock()
-	s.pendingApprovals[requestID] = ch
-	s.approvalsMu.Unlock()
-
-	s.flushPendingAsThinking()
-	s.emit(core.Event{
+	s.offerApproval(rawID, paramsRaw, core.Event{
 		Type:         core.EventPermissionRequest,
 		RequestID:    requestID,
 		ToolName:     toolName,
 		ToolInput:    toolInput,
 		ToolInputRaw: params,
-	})
-
-	go func() {
-		timer := time.NewTimer(5 * time.Minute)
-		defer timer.Stop()
-		var result core.PermissionResult
-		select {
-		case result = <-ch:
-		case <-s.ctx.Done():
-			result = core.PermissionResult{Behavior: "deny"}
-		case <-timer.C:
-			result = core.PermissionResult{Behavior: "deny"}
-		}
-		s.approvalsMu.Lock()
-		delete(s.pendingApprovals, requestID)
-		s.approvalsMu.Unlock()
-
+	}, func(result core.PermissionResult) any {
 		decision := "decline"
-		if strings.EqualFold(result.Behavior, "allow") {
+		if result.Behavior == "allow" {
 			decision = "accept"
 		}
-		_ = s.writeJSON(map[string]any{
-			"jsonrpc": "2.0", "id": rawID,
-			"result": map[string]any{"decision": decision},
-		})
-	}()
+		return map[string]any{"decision": decision}
+	})
 }
 
 func (s *appServerSession) handlePermissionsApproval(rawID json.RawMessage, paramsRaw json.RawMessage) {
@@ -781,51 +761,22 @@ func (s *appServerSession) handlePermissionsApproval(rawID json.RawMessage, para
 		return
 	}
 
-	ch := make(chan core.PermissionResult, 1)
-	s.approvalsMu.Lock()
-	s.pendingApprovals[requestID] = ch
-	s.approvalsMu.Unlock()
-
-	s.flushPendingAsThinking()
-	s.emit(core.Event{
+	s.offerApproval(rawID, paramsRaw, core.Event{
 		Type:         core.EventPermissionRequest,
 		RequestID:    requestID,
 		ToolName:     "Permissions",
 		ToolInput:    appServerJSON(params),
 		ToolInputRaw: params,
-	})
-
-	go func() {
-		timer := time.NewTimer(5 * time.Minute)
-		defer timer.Stop()
-		var result core.PermissionResult
-		select {
-		case result = <-ch:
-		case <-s.ctx.Done():
-			result = core.PermissionResult{Behavior: "deny"}
-		case <-timer.C:
-			result = core.PermissionResult{Behavior: "deny"}
-		}
-		s.approvalsMu.Lock()
-		delete(s.pendingApprovals, requestID)
-		s.approvalsMu.Unlock()
-
-		if strings.EqualFold(result.Behavior, "allow") {
+	}, func(result core.PermissionResult) any {
+		if result.Behavior == "allow" {
 			perms := params["permissions"]
 			if perms == nil {
 				perms = map[string]any{}
 			}
-			_ = s.writeJSON(map[string]any{
-				"jsonrpc": "2.0", "id": rawID,
-				"result": map[string]any{"permissions": perms, "scope": "turn"},
-			})
-		} else {
-			_ = s.writeJSON(map[string]any{
-				"jsonrpc": "2.0", "id": rawID,
-				"result": map[string]any{"permissions": map[string]any{}},
-			})
+			return map[string]any{"permissions": perms, "scope": "turn"}
 		}
-	}()
+		return map[string]any{"permissions": map[string]any{}}
+	})
 }
 
 func (s *appServerSession) handleRequestUserInput(rawID json.RawMessage, paramsRaw json.RawMessage) {
@@ -849,42 +800,16 @@ func (s *appServerSession) handleRequestUserInput(rawID json.RawMessage, paramsR
 	}
 
 	rawInput := appServerRequestUserInputRawInput(params)
-	ch := make(chan core.PermissionResult, 1)
-	s.approvalsMu.Lock()
-	s.pendingApprovals[requestID] = ch
-	s.approvalsMu.Unlock()
-
-	s.flushPendingAsThinking()
-	s.emit(core.Event{
+	s.offerApproval(rawID, paramsRaw, core.Event{
 		Type:         core.EventPermissionRequest,
 		RequestID:    requestID,
 		ToolName:     "AskUserQuestion",
 		ToolInput:    appServerJSON(rawInput),
 		ToolInputRaw: rawInput,
 		Questions:    questions,
+	}, func(result core.PermissionResult) any {
+		return appServerRequestUserInputResponseFromResult(params.Questions, result)
 	})
-
-	go func() {
-		timer := time.NewTimer(5 * time.Minute)
-		defer timer.Stop()
-		var result core.PermissionResult
-		select {
-		case result = <-ch:
-		case <-s.ctx.Done():
-			result = core.PermissionResult{Behavior: "deny"}
-		case <-timer.C:
-			result = core.PermissionResult{Behavior: "deny"}
-		}
-		s.approvalsMu.Lock()
-		delete(s.pendingApprovals, requestID)
-		s.approvalsMu.Unlock()
-
-		response := appServerRequestUserInputResponseFromResult(params.Questions, result)
-		_ = s.writeJSON(map[string]any{
-			"jsonrpc": "2.0", "id": rawID,
-			"result": response,
-		})
-	}()
 }
 
 func (s *appServerSession) handleDynamicToolCall(rawID json.RawMessage, paramsRaw json.RawMessage) {
@@ -1006,18 +931,6 @@ func appServerRequestUserInputAnswerValues(raw any) []string {
 		return appServerRequestUserInputAnswerValues(v.Answers)
 	default:
 		return nil
-	}
-}
-
-func (s *appServerSession) rejectPendingApprovals(err error) {
-	s.approvalsMu.Lock()
-	defer s.approvalsMu.Unlock()
-	for id, ch := range s.pendingApprovals {
-		delete(s.pendingApprovals, id)
-		select {
-		case ch <- core.PermissionResult{Behavior: "deny"}:
-		default:
-		}
 	}
 }
 
@@ -1181,6 +1094,15 @@ func (s *appServerSession) readLoop(r io.Reader) {
 				slog.Debug("codex app-server: bad notification envelope", "error", err)
 				continue
 			}
+			if s.CurrentSessionID() == "" && (strings.HasPrefix(notif.Method, "turn/") || strings.HasPrefix(notif.Method, "item/") || strings.HasPrefix(notif.Method, "thread/goal/")) {
+				s.earlyBytes += len(data)
+				if s.earlyBytes > maxLineSize || len(s.early) >= 128 {
+					s.stopTransport(errors.New("too many notifications before thread binding"))
+					return
+				}
+				s.early = append(s.early, notif)
+				continue
+			}
 			s.handleNotification(notif.Method, notif.Params)
 		}
 	}
@@ -1268,6 +1190,10 @@ func (s *appServerSession) handleResponse(resp rpcResponseEnvelope) {
 	started := false
 	if resp.Error == nil {
 		switch {
+		case req.method == "turn/steer":
+			if len(resp.Result) == 0 || string(resp.Result) == "null" {
+				resp.failure = errors.New("turn/steer acknowledgement missing result")
+			}
 		case req.start:
 			var result turnStartResponse
 			if err := json.Unmarshal(resp.Result, &result); err != nil || strings.TrimSpace(result.Turn.ID) == "" {
@@ -1293,10 +1219,16 @@ func (s *appServerSession) handleResponse(resp rpcResponseEnvelope) {
 	if unknown {
 		s.sealed = true
 	}
-	resp.accepted = req.turnID != ""
+	if req.ticket != nil {
+		req.ticket.responseLocked(req, &resp)
+	}
+	resp.accepted = req.ticket == nil && req.turnID != ""
 	delete(s.pending, id)
-	resp.completed = req.completed
+	resp.completed = req.ticket == nil && req.completed
 	s.pendingMu.Unlock()
+	if (req.method == "thread/start" || req.method == "thread/resume") && resp.Error == nil {
+		resp.failure = s.bindThread(req.method, req.resumeID, resp.Result)
+	}
 	if unknown {
 		s.stopTransport(resp.failure)
 	}
@@ -1320,10 +1252,16 @@ func (s *appServerSession) beginNotifiedTurn(id string) bool {
 	if s.transportEnded || s.sealed {
 		return false
 	}
-	fresh, _ := s.beginTurn(id)
+	fresh, err := s.beginTurn(id)
+	if err != nil && s.ticket != nil && s.ticket.writing && !s.ticket.settled {
+		s.ticket.decideLocked(errors.New("codex: multiple competing turn starts"), true)
+	}
 	if fresh {
+		if s.ticket != nil {
+			s.ticket.startedLocked(id)
+		}
 		for key, req := range s.pending {
-			if req.native && req.turnID == "" {
+			if req.native && req.turnID == "" && (req.ticket == nil || req.ticket.writing) {
 				req.turnID = id
 				s.pending[key] = req
 				break
@@ -1435,6 +1373,16 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 			(notif.TurnID != "" && !s.ownsTurn(notif.ThreadID, notif.TurnID)) {
 			return
 		}
+		s.pendingMu.Lock()
+		if t := s.ticket; t != nil && !t.settled && t.writing && t.goal != "" && notif.TurnID != "" {
+			if notif.Goal.Objective != t.goal || notif.TurnID != t.turn {
+				t.decideLocked(errors.New("goal identity conflict"), true)
+			} else {
+				t.evidence = notif.TurnID
+				t.maybeGoalLocked()
+			}
+		}
+		s.pendingMu.Unlock()
 		s.handleGoalUpdated(notif.Goal)
 
 	case "thread/goal/cleared":
@@ -1836,6 +1784,7 @@ func (s *appServerSession) finishTurn(failure error) {
 	}
 	turnID := s.currentTurn
 	s.finishedTurns[turnID] = struct{}{}
+	retiring := s.retireApprovals(turnID)
 	s.currentTurn = ""
 	if failure != nil {
 		s.pendingMsgs = nil
@@ -1844,6 +1793,9 @@ func (s *appServerSession) finishTurn(failure error) {
 	s.lastTurnCompletedAt = time.Now()
 	s.lastNativeTurnActivity = s.lastTurnCompletedAt
 	s.stateMu.Unlock()
+	if t := s.ticket; t != nil && t.goal != "" && !t.settled && t.turn == turnID && !t.first && (t.evidence == "" || t.previousGoal == t.goal) {
+		t.decideLocked(errors.New("goal ended without evidence"), true)
+	}
 	for id, req := range s.pending {
 		if req.native && req.turnID == turnID {
 			req.completed = true
@@ -1851,6 +1803,7 @@ func (s *appServerSession) finishTurn(failure error) {
 		}
 	}
 	s.pendingMu.Unlock()
+	denyApprovals(retiring)
 	if failure != nil {
 		s.emit(core.Event{Type: core.EventError, Error: failure, Done: true})
 	} else {
@@ -1912,13 +1865,16 @@ func (s *appServerSession) SetGoal(objective string) (core.GoalInfo, error) {
 // setGoal leaves notification to its caller, including the deferred worker
 // which must release queueDeliveryMu before notifying observers.
 func (s *appServerSession) setGoal(objective string) (core.GoalInfo, error) {
+	return s.setGoalInput(objective, nil)
+}
+func (s *appServerSession) setGoalInput(objective string, t *nativeStart) (core.GoalInfo, error) {
 	threadID := s.CurrentSessionID()
 	if threadID == "" {
 		return core.GoalInfo{}, fmt.Errorf("codex app-server thread id is empty")
 	}
 	var resp threadGoalSetResponse
 	params := map[string]any{"threadId": threadID, "objective": objective, "status": "active", "origin": "user"}
-	if err := s.request("thread/goal/set", params, &resp); err != nil {
+	if err := s.requestInput("thread/goal/set", params, &resp, appServerRequestTimeout, t); err != nil {
 		return core.GoalInfo{}, err
 	}
 	return core.GoalInfo{Objective: resp.Goal.Objective, Status: resp.Goal.Status, TokensUsed: resp.Goal.TokensUsed}, nil
@@ -1953,7 +1909,14 @@ func (s *appServerSession) GetGoal() core.GoalInfo {
 }
 
 func (s *appServerSession) ClearGoal() error {
-	s.ClearMidTurnMessages()
+	_, notify := s.CancelQueuedGoals()
+	notify()
+	return s.ClearGoalAfterQueue()
+}
+
+// ClearGoalAfterQueue is called by the engine after it atomically retired
+// the old deferred epoch. Do not clear messages admitted in the new epoch.
+func (s *appServerSession) ClearGoalAfterQueue() error {
 	threadID := s.CurrentSessionID()
 	if threadID == "" {
 		return fmt.Errorf("codex app-server thread id is empty")
@@ -2114,7 +2077,15 @@ func (s *appServerSession) flushPendingAsText() {
 func (s *appServerSession) emit(event core.Event) {
 	s.eventMu.Lock()
 	defer s.eventMu.Unlock()
-	if s.deliveryClosed || s.deliverySealed || s.events == nil {
+	if s.deliveryClosed || s.deliverySealed || s.quarantined || s.events == nil {
+		return
+	}
+	event.DeferredTarget = s.batchTarget
+	if event.Done {
+		s.batchTarget = nil
+	}
+	if s.paused {
+		s.overflow = append(s.overflow, event)
 		return
 	}
 	if s.deliveryDone == nil {
@@ -2130,7 +2101,11 @@ func (s *appServerSession) emit(event core.Event) {
 		return
 	}
 	s.overflow = append(s.overflow, event)
-	if s.deliveryDone == nil {
+	s.startOverflowLocked()
+}
+
+func (s *appServerSession) startOverflowLocked() {
+	if s.deliveryDone == nil && !s.deliveryClosed && !s.paused && len(s.overflow) > 0 {
 		s.deliveryStop = make(chan struct{})
 		s.deliveryDone = make(chan struct{})
 		go s.drainOverflow(s.deliveryStop, s.deliveryDone)
@@ -2148,6 +2123,7 @@ func (s *appServerSession) drainOverflow(stop <-chan struct{}, done chan<- struc
 			s.deliveryDone = nil
 			s.closeSealedEventsLocked()
 			s.eventMu.Unlock()
+			s.signalDeferredMessages()
 			return
 		}
 		event := s.overflow[0]
@@ -2222,6 +2198,9 @@ func (s *appServerSession) startPending() bool {
 }
 
 func (s *appServerSession) requestWithTimeout(method string, params any, out any, timeout time.Duration) error {
+	return s.requestInput(method, params, out, timeout, nil)
+}
+func (s *appServerSession) requestInput(method string, params any, out any, timeout time.Duration, t *nativeStart) error {
 	id := s.nextID.Add(1)
 	ch := make(chan rpcResponseEnvelope, 1)
 
@@ -2235,7 +2214,7 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 		return context.Canceled
 	}
 	running := s.GoalTurnRunning()
-	if (start && running) || ((start || goal) && s.startPendingLocked()) {
+	if (start || goal) && (s.ticket != t || t != nil && (t.settled || t.writing)) || (start && running) || ((start || goal) && s.startPendingLocked()) {
 		s.pendingMu.Unlock()
 		return errTurnBusy
 	}
@@ -2244,7 +2223,16 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 	}
 	deadline := time.Now().Add(timeout)
 	native := start || (goal && !running)
-	s.pending[id] = pendingRPC{ch: ch, start: start, goal: goal, native: native, deadline: deadline}
+	var resumeID string
+	if method == "thread/resume" {
+		if m, ok := params.(map[string]any); ok {
+			resumeID, _ = m["threadId"].(string)
+		}
+	}
+	if t != nil && goal {
+		t.goal, _ = params.(map[string]any)["objective"].(string)
+	}
+	s.pending[id] = pendingRPC{ticket: t, method: method, resumeID: resumeID, ch: ch, start: start, goal: goal, native: native, deadline: deadline}
 	s.pendingMu.Unlock()
 
 	payload := map[string]any{
@@ -2255,7 +2243,13 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 	}
 
 	var resp rpcResponseEnvelope
-	writeErr := s.writeJSONWithTimeout(method, payload, time.Until(deadline))
+	writeErr := s.writeInputWithTimeout(method, payload, time.Until(deadline), t)
+	if t != nil && errors.Is(writeErr, errTurnBusy) {
+		s.pendingMu.Lock()
+		delete(s.pending, id)
+		s.pendingMu.Unlock()
+		return errTurnBusy
+	}
 	err := writeErr
 	if err == nil {
 		timer := time.NewTimer(time.Until(deadline))
@@ -2295,9 +2289,12 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 }
 
 func (s *appServerSession) writeJSONWithTimeout(method string, v any, timeout time.Duration) error {
+	return s.writeInputWithTimeout(method, v, timeout, nil)
+}
+func (s *appServerSession) writeInputWithTimeout(method string, v any, timeout time.Duration, t *nativeStart) error {
 	done := make(chan error, 1)
 	go func() {
-		done <- s.writeJSON(v)
+		done <- s.writeInput(v, t)
 	}()
 
 	timer := time.NewTimer(timeout)
@@ -2365,6 +2362,9 @@ func (s *appServerSession) notify(method string, params any) error {
 }
 
 func (s *appServerSession) writeJSON(v any) error {
+	return s.writeInput(v, nil)
+}
+func (s *appServerSession) writeInput(v any, t *nativeStart) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("codex app-server encode: %w", err)
@@ -2379,6 +2379,17 @@ func (s *appServerSession) writeJSON(v any) error {
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if t != nil {
+		s.pendingMu.Lock()
+		ok := s.ticket == t && !t.settled && !s.sealed && !s.transportEnded && (s.ctx == nil || s.ctx.Err() == nil)
+		if ok {
+			t.writing = true
+		}
+		s.pendingMu.Unlock()
+		if !ok {
+			return errTurnBusy
+		}
+	}
 	if _, err := stdin.Write(append(b, '\n')); err != nil {
 		return fmt.Errorf("codex app-server write: %w", err)
 	}

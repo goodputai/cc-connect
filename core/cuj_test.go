@@ -2849,3 +2849,62 @@ func TestTerminalErrorWaitsForStartBeforeDrainingQueue(t *testing.T) {
 		}
 	})
 }
+
+type cujQuestions struct {
+	*stubPlatformEngine
+	buttons chan [][]ButtonOption
+}
+
+func (p *cujQuestions) SendWithButtons(ctx context.Context, rc any, text string, rows [][]ButtonOption) error {
+	if err := p.Send(ctx, rc, text); err != nil {
+		return err
+	}
+	p.buttons <- rows
+	return nil
+}
+
+// Each platform click comes back through ReceiveMessage. Neither an earlier
+// request nor a repeated click for question one may answer question two.
+func TestCUJ_C7_AskQuestionStaleClick(t *testing.T) {
+	env := newCUJEnv(t)
+	defer env.engine.Stop()
+	opts := []UserQuestionOption{{Label: "Left"}, {Label: "Right"}}
+	env.agent.setNextSessionEvents([]Event{
+		{Type: EventPermissionRequest, ToolName: "AskUserQuestion", RequestID: "r", Questions: []UserQuestion{{Question: "First choice?", Options: opts}, {Question: "Next choice?", Options: opts}}},
+		{Type: EventResult, Content: "both choices received", Done: true},
+	}, 0)
+	p := &cujQuestions{env.plat, make(chan [][]ButtonOption, 4)}
+	send := func(value string, callback bool) {
+		env.engine.ReceiveMessage(p, &Message{SessionKey: "test:user", Platform: "test", UserID: "user", Content: value, IsPermissionResponse: callback, ReplyCtx: "ctx-user"})
+	}
+	buttons := func(question string) [][]ButtonOption {
+		select {
+		case rows := <-p.buttons:
+			if len(rows) != 2 || len(rows[0]) != 1 || len(rows[1]) != 1 || !env.sentContains(question) {
+				t.Fatalf("missing choices for %q: %+v", question, rows)
+			}
+			return rows
+		case <-time.After(2 * time.Second):
+			t.Fatalf("no buttons for %s", question)
+			return nil
+		}
+	}
+	send("choose two", false)
+	first := buttons("First choice?")[0][0].Data
+	send("askq:0:1:"+permissionNonce(), true)
+	send(strings.Replace(first, "askq:0:1:", "askq:0:3:", 1), true)
+	if env.sentContains("Next choice?") {
+		t.Fatal("invalid click changed question")
+	}
+	send(first, true)
+	second := buttons("Next choice?")[1][0].Data
+	send(first, true)
+	if env.sentContains("both choices received") {
+		t.Fatal("stale click consumed next question")
+	}
+	send(second, true)
+	env.waitFor("final answer", 2*time.Second, func() bool { return env.sentContains("both choices received") })
+	if !env.sentContains("**Left**") || !env.sentContains("**Right**") {
+		t.Fatalf("wrong choices: %v", p.getSent())
+	}
+}

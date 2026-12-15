@@ -44,7 +44,7 @@ func (s *appServerSession) SealForRotation(acked uint64) bool {
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
 	completed, running := s.NativeTurnProgress()
-	if running || completed > acked || len(s.messageQueue) > 0 || s.queueInFlight > 0 || s.startPendingLocked() || (s.alive.Load() && s.GetGoal().Active()) {
+	if s.ticket != nil || running || completed > acked || len(s.messageQueue) > 0 || s.queueInFlight > 0 || s.startPendingLocked() || (s.alive.Load() && s.GetGoal().Active()) {
 		return false
 	}
 	s.sealed = true
@@ -78,6 +78,9 @@ func (s *appServerSession) endTransport(err error, id int64, fatal bool) {
 	canceled := errors.Is(err, context.Canceled) || s.ctx != nil && s.ctx.Err() != nil
 	if fatal {
 		s.transportEnded = true
+		if t := s.ticket; t != nil {
+			t.decideLocked(err, t.writing)
+		}
 		s.closing = canceled
 		if !canceled {
 			s.transportErr = err
@@ -89,7 +92,7 @@ func (s *appServerSession) endTransport(err error, id int64, fatal bool) {
 	for key, req := range s.pending {
 		if fatal || key == id {
 			delete(s.pending, key)
-			req.ch <- rpcResponseEnvelope{ID: key, failure: err, completed: req.completed, canceled: canceled}
+			req.ch <- rpcResponseEnvelope{ID: key, failure: err, completed: req.ticket == nil && req.completed, canceled: canceled}
 		}
 	}
 	s.pendingMu.Unlock()
@@ -139,7 +142,7 @@ func (s *appServerSession) sealTransportEvents() {
 }
 
 func (s *appServerSession) closeSealedEventsLocked() {
-	if s.deliverySealed && !s.deliveryClosed && s.deliveryDone == nil {
+	if !s.paused && s.deliverySealed && !s.deliveryClosed && s.deliveryDone == nil {
 		s.deliveryClosed = true
 		if s.events != nil {
 			close(s.events)

@@ -85,6 +85,14 @@ func (s *appServerSession) signalDeferredMessages() {
 
 func (s *appServerSession) ClearMidTurnMessages() int { return s.clearDeferredMessages("command") }
 func (s *appServerSession) clearDeferredMessages(reason string) int {
+	n, notify := s.takeDeferred(reason, false)
+	notify()
+	return n
+}
+func (s *appServerSession) CancelQueuedGoals() (int, func()) {
+	return s.takeDeferred("goal clear", true)
+}
+func (s *appServerSession) takeDeferred(reason string, goals bool) (int, func()) {
 	// Let an in-flight RPC settle before clearing. Otherwise its fallback
 	// SetGoal could land after /goal clear and resurrect the canceled work.
 	s.queueDeliveryMu.Lock()
@@ -95,18 +103,22 @@ func (s *appServerSession) clearDeferredMessages(reason string) int {
 	s.stopDeferredWatchdogLocked()
 	attempts, misses := s.queueAttempts, s.queueMisses
 	s.queueMu.Unlock()
-	s.queueDeliveryMu.Unlock()
-	s.notifyWorkStateChanged()
-	s.signalDeferredMessages()
-	if len(pending) > 0 {
-		slog.Info("codex deferred messages discarded", "count", len(pending), "reason", reason, "steer_attempts", attempts, "steer_misses", misses)
+	if goals {
+		s.cancelGoalStart()
 	}
-	for _, m := range pending {
-		if m.Notify != nil {
-			m.Notify(core.DeferredCanceled, nil)
+	s.queueDeliveryMu.Unlock()
+	return len(pending), func() {
+		s.notifyWorkStateChanged()
+		s.signalDeferredMessages()
+		if len(pending) > 0 {
+			slog.Info("codex deferred messages discarded", "count", len(pending), "reason", reason, "steer_attempts", attempts, "steer_misses", misses)
+		}
+		for _, m := range pending {
+			if m.Notify != nil {
+				m.Notify(core.DeferredCanceled, nil)
+			}
 		}
 	}
-	return len(pending)
 }
 
 func (s *appServerSession) runDeferredMessages() {
@@ -152,13 +164,20 @@ func deferredIdleSince(head *deferredMessage, completed time.Time) time.Time {
 	return head.enqueuedAt
 }
 
+func (s *appServerSession) deferredStartBlocked(head *deferredMessage) bool {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	completed, _ := s.NativeTurnProgress()
+	return s.startPendingLocked() || s.ticket != nil || head.Target != nil && completed != s.acknowledged
+}
+
 func (s *appServerSession) armDeferredWatchdog() {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
 	s.stateMu.Lock()
 	turn, completed := s.currentTurn, s.lastTurnCompletedAt
 	s.stateMu.Unlock()
-	if len(s.messageQueue) == 0 || turn != "" || s.startPending() || !s.GetGoal().Active() || !s.alive.Load() {
+	if len(s.messageQueue) == 0 || turn != "" || s.deferredStartBlocked(s.messageQueue[0]) || !s.GetGoal().Active() || !s.alive.Load() {
 		s.stopDeferredWatchdogLocked()
 		return
 	}
@@ -217,9 +236,23 @@ func (s *appServerSession) dispatchDeferredHead() (bool, func()) {
 		return true, nil
 	}
 	batch := []*deferredMessage{head}
+	var ticket *nativeStart
 	if fallback {
-		batch = append([]*deferredMessage(nil), s.messageQueue...)
-		s.messageQueue = nil
+		if head.Target != nil {
+			var err error
+			ticket, err = s.reserveLocked(0, head.Target)
+			if err != nil {
+				s.queueMu.Unlock()
+				return false, nil
+			}
+		}
+		// Never send another requester's attachments or answer to this target.
+		n := 1
+		for n < len(s.messageQueue) && s.messageQueue[n].Target == head.Target {
+			n++
+		}
+		batch = append([]*deferredMessage(nil), s.messageQueue[:n]...)
+		s.messageQueue = s.messageQueue[n:]
 	} else {
 		s.messageQueue = s.messageQueue[1:]
 		head.lastAttempt = seq
@@ -248,13 +281,32 @@ func (s *appServerSession) dispatchDeferredHead() (bool, func()) {
 		// Goal mode only accepts text objectives. Attachments retain ordinary Send
 		// semantics even on always instances, without changing an existing goal.
 		if asGoal && !watchdog && !goal.Active() && len(images)+len(files) == 0 {
-			_, err = s.setGoal(strings.Join(objectives, "\n\n"))
+			_, err = s.setGoalInput(strings.Join(objectives, "\n\n"), ticket)
 		} else {
-			err = s.send(strings.Join(prompts, "\n\n"), head.MessageID, images, files)
+			err = s.sendInput(strings.Join(prompts, "\n\n"), head.MessageID, images, files, ticket)
 		}
 		status = core.DeferredSent
 	} else {
 		err = s.SendMidTurn(head.Prompt, head.MessageID, nil, nil)
+	}
+	if ticket != nil {
+		// Never hold the delivery gate waiting for an autonomous started.
+		if err == nil {
+			s.queueDeliveryMu.Unlock()
+			select {
+			case <-ticket.Ready():
+				err = ticket.Outcome()
+			case <-s.contextDone():
+				select {
+				case <-ticket.Ready():
+					err = ticket.Outcome()
+				default:
+					err = s.contextErr()
+				}
+			}
+			s.queueDeliveryMu.Lock()
+		}
+		ticket.Release()
 	}
 	s.queueMu.Lock()
 	s.queueInFlight -= len(batch)
@@ -274,7 +326,7 @@ func (s *appServerSession) dispatchDeferredHead() (bool, func()) {
 	// Retry a refused steer on a later turn, or a fallback that lost the
 	// local start reservation. Unknown delivery must never be replayed.
 	var uncertain uncertainDelivery
-	retry := !canceled && s.alive.Load() && (s.ctx == nil || s.ctx.Err() == nil) && err != nil && !errors.As(err, &uncertain) && (!fallback || errors.Is(err, errTurnBusy))
+	retry := !canceled && head.epoch == s.queueEpoch && s.alive.Load() && (s.ctx == nil || s.ctx.Err() == nil) && err != nil && !errors.As(err, &uncertain) && (!fallback || errors.Is(err, errTurnBusy))
 	if retry {
 		s.messageQueue = append(batch, s.messageQueue...)
 		s.queueMisses++

@@ -452,7 +452,30 @@ type DeferredMessageSender interface {
 	PendingMidTurnMessages() int
 	ClearMidTurnMessages() int
 }
+
+// A native backend may start a successor independently of the foreground
+// session lock. Ready closes only when the adapter can prove which input
+// started this turn, or has ruled it out. Release never acknowledges a result.
+type NativeInput interface {
+	Send(string, string, []ImageAttachment, []FileAttachment) error
+	SetGoal(string) (GoalInfo, error)
+	Ready() <-chan struct{}
+	Outcome() error
+	Release()
+}
+type NativeInputReserver interface {
+	ReserveInput(acked uint64) (NativeInput, error)
+	AcknowledgeNative(uint64)
+}
+
+// DeferredTarget is opaque to the adapter and travels only in process.
+type DeferredTarget struct {
+	platform Platform
+	replyCtx any
+}
+
 type DeferredMessage struct {
+	Target                           *DeferredTarget
 	Prompt, GoalObjective, MessageID string
 	Images                           []ImageAttachment
 	Files                            []FileAttachment

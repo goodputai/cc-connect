@@ -98,12 +98,24 @@ func (c *queueCenter) steer(ctx context.Context, id string, req queueSteerReques
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	next := c.items[id].clone()
+	current := c.items[id]
+	if current == nil {
+		return pending, http.StatusBadGateway, errQueueNotRunning
+	}
+	next := current.clone()
 	idx = slices.IndexFunc(next.Steers, func(s queueSteerRecord) bool { return s.Key == req.Key })
+	if idx < 0 {
+		return pending, http.StatusBadGateway, errQueueNotRunning
+	}
 	if next.Steers[idx].State == queueSteerInjected {
 		return next.Steers[idx], http.StatusOK, nil
 	}
 	result := &next.Steers[idx]
+	if next.Status != queueStatusRunning || next.Executor == nil || next.Executor.Instance != instance ||
+		next.Attempt != pending.Attempt || next.TurnID != pending.TurnID || result.State != queueSteerPending ||
+		result.Attempt != pending.Attempt || result.TurnID != pending.TurnID || result.Prompt != pending.Prompt {
+		return *result, http.StatusConflict, errQueueNotRunning
+	}
 	result.State = queueSteerInjected
 	if err != nil {
 		result.State, result.Error = queueSteerRejected, err.Error()
@@ -114,13 +126,57 @@ func (c *queueCenter) steer(ctx context.Context, id string, req queueSteerReques
 	return *result, status, err
 }
 
+// Results live through the final report even when a side session has
+// already been removed. Closing ready publishes both fields to all retries.
+type steerResult struct {
+	prompt string
+	ready  chan struct{}
+	status int
+	err    error
+}
+
 func (x *queueExecutor) steer(ctx context.Context, req queueSteerTurnRequest) (int, error) {
 	x.mu.Lock()
 	entry := x.items[req.ItemID]
 	x.mu.Unlock()
-	if entry == nil || req.Attempt == "" || req.Attempt != entry.request.Attempt || req.TurnID == "" || req.TurnID != entry.start.TurnID {
+	if entry == nil || req.Attempt != entry.request.Attempt || req.TurnID != entry.start.TurnID {
+		// An earlier attempt may already have written this key. A 409
+		// would turn an unconfirmed write into a definite refusal.
+		return http.StatusBadGateway, errQueueNotRunning
+	}
+	if req.Key == "" || req.Attempt == "" || req.TurnID == "" || req.Prompt == "" {
 		return http.StatusConflict, errQueueNotRunning
 	}
+	entry.steerMu.Lock()
+	if prev := entry.steered[req.Key]; prev != nil {
+		entry.steerMu.Unlock()
+		if prev.prompt != req.Prompt {
+			return http.StatusConflict, errors.New("steer key reused for different prompt")
+		}
+		select {
+		case <-ctx.Done():
+			return http.StatusGatewayTimeout, ctx.Err()
+		case <-prev.ready:
+			return prev.status, prev.err
+		}
+	}
+	if entry.steered == nil {
+		entry.steered = make(map[string]*steerResult)
+	}
+	r := &steerResult{prompt: req.Prompt, ready: make(chan struct{})}
+	entry.steered[req.Key] = r
+	entry.steerMu.Unlock()
+	r.status, r.err = entry.sendSteer(ctx, req)
+	entry.steerMu.Lock()
+	if r.status == http.StatusGatewayTimeout {
+		delete(entry.steered, req.Key)
+	}
+	close(r.ready)
+	entry.steerMu.Unlock()
+	return r.status, r.err
+}
+
+func (entry *queueExecution) sendSteer(ctx context.Context, req queueSteerTurnRequest) (int, error) {
 	o := entry.observation
 	o.mu.Lock()
 	key := entry.key
@@ -137,9 +193,6 @@ func (x *queueExecutor) steer(ctx context.Context, req queueSteerTurnRequest) (i
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if _, ok := entry.steered[req.Key]; ok {
-		return http.StatusOK, nil
-	}
 	o.mu.Lock()
 	finished := o.finished || o.stopStarted
 	o.mu.Unlock()
@@ -151,6 +204,10 @@ func (x *queueExecutor) steer(ctx context.Context, req queueSteerTurnRequest) (i
 	}
 	status, err := injectIntoStateLocked(state, req.Prompt, req.Key, nil, nil)
 	if err != nil {
+		var uncertain interface{ DeliveryUncertain() bool }
+		if errors.As(err, &uncertain) && uncertain.DeliveryUncertain() {
+			return http.StatusBadGateway, err
+		}
 		// Mid-turn transports can reject because the agent already moved to a
 		// different turn. The queue never falls through to foreground Send.
 		return http.StatusConflict, err
@@ -158,10 +215,6 @@ func (x *queueExecutor) steer(ctx context.Context, req queueSteerTurnRequest) (i
 	if status != InjectInjected {
 		return http.StatusConflict, errQueueNotRunning
 	}
-	if entry.steered == nil {
-		entry.steered = make(map[string]struct{})
-	}
-	entry.steered[req.Key] = struct{}{}
 	return http.StatusOK, nil
 }
 

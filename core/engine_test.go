@@ -8657,7 +8657,7 @@ func (p *permSignalInlinePlatform) SendWithButtons(ctx context.Context, replyCtx
 	}
 	for _, row := range buttons {
 		for _, b := range row {
-			if b.Data == "perm:allow" {
+			if strings.HasPrefix(b.Data, "perm:allow:") {
 				select {
 				case p.permAllowSent <- struct{}{}:
 				default:
@@ -15572,7 +15572,7 @@ func TestHandlePendingPermission_StalePermissionCallback_Dropped(t *testing.T) {
 	t.Run("matching pending request — callback still resolves", func(t *testing.T) {
 		iKey := "ws:sk-fresh"
 		pending := &pendingPermission{
-			RequestID: "req-fresh",
+			nonce: permissionNonce(), platform: p.Name(), route: "sk-fresh", RequestID: "req-fresh",
 			ToolName:  "Bash",
 			ToolInput: map[string]any{"command": "ls"},
 			Resolved:  make(chan struct{}),
@@ -15589,7 +15589,7 @@ func TestHandlePendingPermission_StalePermissionCallback_Dropped(t *testing.T) {
 			Content:              "allow",
 			IsPermissionResponse: true,
 		}
-		if !e.handlePendingPermission(p, msg, "allow", iKey) {
+		if !e.handlePendingPermission(p, msg, "perm:allow:"+pending.nonce, iKey) {
 			t.Fatal("handlePendingPermission returned false, want true (matching pending must resolve)")
 		}
 		if rec.calls != 1 {
