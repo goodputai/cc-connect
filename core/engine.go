@@ -573,6 +573,7 @@ type interactiveState struct {
 	pending                  *pendingPermission
 	pendingMessages          []queuedMessage  // messages queued while session was busy
 	push                     chan pushRequest // current input only, guarded by mu
+	pushSending              bool             // true until current foreground Send() returns
 	pushSealed               bool             // stopped route retained for explicit use only
 	pushOwner                *Session         // foreground reservation during handoff and drain
 	pushRecovery             bool             // backend detached for /push; queue belongs to foreground drain
@@ -3940,6 +3941,11 @@ func (e *Engine) processInteractiveMessage(p Platform, msg *Message, session *Se
 // and workspaceDir so that multi-workspace mode can route to per-workspace agents.
 // ccSessionKey, when non-empty, is used for CC_SESSION_KEY in the agent env; otherwise interactiveKey is used.
 func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session *Session, agent Agent, sessions *SessionManager, interactiveKey string, workspaceDir string, ccSessionKey string) (turnErr error) {
+	_, turnErr = e.processInteractiveMessageWithOutcome(p, msg, session, agent, sessions, interactiveKey, workspaceDir, ccSessionKey)
+	return turnErr
+}
+
+func (e *Engine) processInteractiveMessageWithOutcome(p Platform, msg *Message, session *Session, agent Agent, sessions *SessionManager, interactiveKey string, workspaceDir string, ccSessionKey string) (firstTurnSucceeded bool, turnErr error) {
 	defer e.topicIdle(msg.SessionKey)
 
 	// session.Unlock() is NOT deferred here — it is called explicitly in
@@ -3970,7 +3976,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 
 	if e.pushConflict(interactiveKey, session) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPushConflict))
-		return errPushConflict
+		return false, errPushConflict
 	}
 	turnStart := time.Now()
 	stallAfter := e.queueStallThreshold()
@@ -4001,7 +4007,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		}()
 	}
 	if session.isDirectPreempted() {
-		return errDirectTurnPreempted
+		return false, errDirectTurnPreempted
 	}
 	e.i18n.DetectAndSet(msg.Content)
 	session.AddHistory("user", msg.Content)
@@ -4032,11 +4038,11 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	}
 	if errors.Is(startErr, errPushConflict) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPushConflict))
-		return startErr
+		return false, startErr
 	}
 	if state == nil {
 		if session.isDirectPreempted() {
-			return errDirectTurnPreempted
+			return false, errDirectTurnPreempted
 		}
 		return
 	}
@@ -4132,7 +4138,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	state.mu.Lock()
 	if state.directPreempted || session.isDirectPreempted() {
 		state.mu.Unlock()
-		return errDirectTurnPreempted
+		return false, errDirectTurnPreempted
 	}
 	state.currentMessageID = msg.MessageID
 	state.queueTurn = msg.queueTurn
@@ -4148,8 +4154,10 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		}
 	}
 
+	pushes := make(chan pushRequest, 1)
 	state.mu.Lock()
-	state.push = make(chan pushRequest, 1)
+	state.push = pushes
+	state.pushSending = true
 	state.mu.Unlock()
 
 	// Run Send concurrently with processInteractiveEvents. Some agents block inside
@@ -4186,12 +4194,19 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 				}
 			}
 		}
+		if err == nil {
+			state.mu.Lock()
+			if state.push == pushes {
+				state.pushSending = false
+			}
+			state.mu.Unlock()
+		}
 		sendDone <- err
 	}()
 
 	marker := restartMarker
 	restartMarker = ""
-	turnErr = e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, interactiveTurnTracking{queueTurn: msg.queueTurn, restartMarker: marker, recoveryInput: newHistoryRecoveryInput(msg.goalObjective, promptContent, msg.Images, msg.Files)})
+	turnErr = e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, interactiveTurnTracking{queueTurn: msg.queueTurn, restartMarker: marker, recoveryInput: newHistoryRecoveryInput(msg.goalObjective, promptContent, msg.Images, msg.Files), firstTurnSucceeded: &firstTurnSucceeded})
 	if elapsed := time.Since(sendStart); elapsed >= slowAgentSend {
 		slog.Warn("slow agent send", "elapsed", elapsed, "session", msg.SessionKey, "content_len", len(msg.Content))
 	}
@@ -5303,9 +5318,10 @@ var agentErrorHandlers = []agentErrorHandler{
 }
 
 type interactiveTurnTracking struct {
-	queueTurn     *queueTurnObservation
-	restartMarker string
-	recoveryInput *historyRecoveryInput
+	queueTurn          *queueTurnObservation
+	restartMarker      string
+	recoveryInput      *historyRecoveryInput
+	firstTurnSucceeded *bool
 }
 
 func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any, tracking ...interactiveTurnTracking) (turnErr error) {
@@ -5324,6 +5340,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		state.mu.Lock()
 		state.midTurnReady = false
 		state.push = nil
+		state.pushSending = false
 		if !inQueuedTurn && !firstTurnCompleted && state.directPreempted && turnErr == nil {
 			turnErr = errDirectTurnPreempted
 		}
@@ -5639,6 +5656,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
 				return
 			}
+			state.mu.Lock()
+			if state.push == pushes {
+				state.pushSending = false
+			}
+			state.mu.Unlock()
 			continue
 		case <-idleCh:
 			slog.Error("agent session idle timeout: no events for too long, killing session",
@@ -6368,6 +6390,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.mu.Lock()
 			state.midTurnReady = false
 			state.push = nil
+			state.pushSending = false
 			state.mu.Unlock()
 			cp.Finalize(ProgressCardStateCompleted)
 			// Use turnBackend.CurrentSessionID() instead of event.SessionID.
@@ -6705,6 +6728,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				firstTurnCompleted = true
 			}
 			state.mu.Unlock()
+			if !inQueuedTurn && turn.firstTurnSucceeded != nil {
+				*turn.firstTurnSucceeded = true
+			}
 
 			deliveryErr := error(nil)
 			if pendingSend != nil {
@@ -6875,22 +6901,33 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.queueTurn = nil
 				pushes = make(chan pushRequest, 1)
 				state.push = pushes
+				state.pushSending = true
 				state.mu.Unlock()
 				turnBackend = as
 				events = as.Events()
 				queueTurn = nil
 
 				nextSend := make(chan error, 1)
+				nextPushes := pushes
 				go func() {
 					if as == nil {
 						nextSend <- fmt.Errorf("agent session became nil")
 						return
 					}
+					var err error
 					if queued.goalObjective {
-						nextSend <- e.sendQueuedGoal(state, as, queued.goalSeq, queued.content, queued.platform, queued.replyCtx, queued)
+						err = e.sendQueuedGoal(state, as, queued.goalSeq, queued.content, queued.platform, queued.replyCtx, queued)
 					} else {
-						nextSend <- sendForegroundMessage(state, as, queuedPrompt, queued.messageID, queued.images, queued.files)
+						err = sendForegroundMessage(state, as, queuedPrompt, queued.messageID, queued.images, queued.files)
 					}
+					if err == nil {
+						state.mu.Lock()
+						if state.push == nextPushes {
+							state.pushSending = false
+						}
+						state.mu.Unlock()
+					}
+					nextSend <- err
 				}()
 				pendingSend = nextSend
 				recoveryInput = newHistoryRecoveryInput(queued.goalObjective, queuedPrompt, queued.images, queued.files)
@@ -7228,6 +7265,7 @@ func (e *Engine) detachForQueue(sessionKey string, state *interactiveState, tool
 	recoveringPush := push != nil || (state.pushDrain && state.pushOwner != nil)
 	if recoveringPush {
 		state.push = nil
+		state.pushSending = false
 		state.pushRecovery = true
 		state.queueTurn = nil
 		// The owner is still busy, but an automatic stop carrying the
@@ -7268,9 +7306,9 @@ func (e *Engine) detachForQueue(sessionKey string, state *interactiveState, tool
 	if dead != nil {
 		// Explicit limits also apply to backends with a long graceful
 		// Close period. Reuse their force-stop capability when available.
-		if stopper, ok := dead.(ForceStopper); toolLimitStopped && ok {
+		if stopper, ok := dead.(ForceStopper); (toolLimitStopped || recoveringPush) && ok {
 			if err := stopper.ForceStop(); err != nil {
-				slog.Warn("force stop at tool step limit failed", "session_key", sessionKey, "error", err)
+				slog.Warn("force stop before queue detach failed", "session_key", sessionKey, "push", recoveringPush, "error", err)
 			}
 		}
 		if err := e.closeAgentSessionWithReceipt(sessionKey, dead, e.trackTopicClose(sessionKey)); err != nil && recoveringPush {
@@ -7416,15 +7454,26 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		state.mu.Lock()
 		as := state.agentSession // capture under lock to avoid race with cleanup (mirrors #1436)
 		stopped := state.stopped || state.directPreempted || session.isDirectPreempted()
-		state.mu.Unlock()
 		if stopped {
+			state.mu.Unlock()
 			continue
 		}
 		if as == nil || !as.Alive() {
+			wasPush := state.pushDrain || state.pushRecovery
+			state.pushDrain = false
+			state.pushRecovery = false
+			state.pushOwner = nil
+			if wasPush {
+				state.agentSession = nil
+				state.markStoppedLocked()
+				state.pushSealed = true
+			}
+			state.mu.Unlock()
 			e.send(queued.platform, queued.replyCtx, fmt.Sprintf(e.i18n.T(MsgError), "agent session ended"))
 			e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent session ended"))
 			return false
 		}
+		state.mu.Unlock()
 
 		// The caller may have started the unsolicited reader before draining.
 		// It must not keep reading Events() during this foreground turn: it would
@@ -7458,21 +7507,32 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			continue
 		}
 		session.setQueueTurn(started, queued.userID, "", e.queueStallThreshold())
-		state.push = make(chan pushRequest, 1)
+		drainPushes := make(chan pushRequest, 1)
+		state.push = drainPushes
+		state.pushSending = true
 		state.mu.Unlock()
 		sendDone := make(chan error, 1)
 		// Bind this send to its own state, even if a later /push replaces it.
-		go func(state *interactiveState) {
+		go func(state *interactiveState, pushes chan pushRequest) {
 			if as == nil {
 				sendDone <- fmt.Errorf("agent session became nil")
 				return
 			}
+			var err error
 			if queued.goalObjective {
-				sendDone <- e.sendQueuedGoal(state, as, queued.goalSeq, queued.content, queued.platform, queued.replyCtx, queued)
+				err = e.sendQueuedGoal(state, as, queued.goalSeq, queued.content, queued.platform, queued.replyCtx, queued)
 			} else {
-				sendDone <- sendForegroundMessage(state, as, prompt, queued.messageID, queued.images, queued.files)
+				err = sendForegroundMessage(state, as, prompt, queued.messageID, queued.images, queued.files)
 			}
-		}(state)
+			if err == nil {
+				state.mu.Lock()
+				if state.push == pushes {
+					state.pushSending = false
+				}
+				state.mu.Unlock()
+			}
+			sendDone <- err
+		}(state, drainPushes)
 
 		var stopTyping func()
 		if ti, ok := queued.platform.(TypingIndicator); ok {
@@ -11765,6 +11825,10 @@ func (e *Engine) stopMatchedInteractiveSession(sessionKey string, notifyQueued b
 	e.interactiveMu.Lock()
 	state, ok := e.interactiveStates[sessionKey]
 	if !ok || state == nil {
+		e.interactiveMu.Unlock()
+		return false
+	}
+	if match == nil && state.isPushSealedTombstone() {
 		e.interactiveMu.Unlock()
 		return false
 	}

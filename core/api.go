@@ -322,6 +322,9 @@ func (s *APIServer) handleSessions(w http.ResponseWriter, r *http.Request) {
 	for name, e := range s.engines {
 		e.interactiveMu.Lock()
 		for key, state := range e.interactiveStates {
+			if state == nil || state.isPushSealedTombstone() {
+				continue
+			}
 			if state.platform != nil {
 				result = append(result, sessionInfo{
 					Project:    name,

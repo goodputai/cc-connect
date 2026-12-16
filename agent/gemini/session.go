@@ -25,19 +25,20 @@ import (
 // with --resume for conversation continuity. The prompt is passed via stdin
 // (using -p - flag) to preserve newlines in multi-line messages.
 type geminiSession struct {
-	cmd       string
-	extraArgs []string // extra args from cmd, prepended before gemini args
-	workDir   string
-	model     string
-	mode      string
-	timeout   time.Duration
-	extraEnv  []string
-	events    chan core.Event
-	chatID    atomic.Value // stores string — Gemini session ID
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	alive     atomic.Bool
+	cmd             string
+	extraArgs       []string // extra args from cmd, prepended before gemini args
+	workDir         string
+	model           string
+	mode            string
+	timeout         time.Duration
+	extraEnv        []string
+	events          chan core.Event
+	closeEventsOnce sync.Once
+	chatID          atomic.Value // stores string — Gemini session ID
+	ctx             context.Context
+	cancel          context.CancelFunc
+	wg              sync.WaitGroup
+	alive           atomic.Bool
 
 	pendingMsgs []string // buffered assistant messages awaiting classification
 }
@@ -487,7 +488,7 @@ func (gs *geminiSession) closeWithin(timeout time.Duration) error {
 	}()
 	select {
 	case <-done:
-		close(gs.events)
+		gs.closeEventsOnce.Do(func() { close(gs.events) })
 	case <-time.After(timeout):
 		slog.Warn("geminiSession: close timed out, abandoning wg.Wait")
 		return fmt.Errorf("gemini: process did not exit within %v", timeout)

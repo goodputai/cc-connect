@@ -52,7 +52,7 @@ func (e *Engine) requestPush(key, route string, req pushRequest) MsgKey {
 	if req.target == nil || state.logicalSessionID != req.target.ID || state.rotationRouteKey != route {
 		return MsgPushEmpty
 	}
-	if state.psSending != 0 || state.stopped || state.pending != nil || state.push == nil {
+	if state.psSending != 0 || state.stopped || state.pending != nil || state.push == nil || state.pushSending {
 		return MsgPushUnavailable
 	}
 	select {
@@ -209,4 +209,10 @@ func (s *interactiveState) replaceablePushSeal() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.pushSealed && s.stopped && !s.pushRecovery && s.agentSession == nil && len(s.pendingMessages) == 0
+}
+
+func (s *interactiveState) isPushSealedTombstone() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pushSealed && s.stopped && s.agentSession == nil
 }

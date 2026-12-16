@@ -2,7 +2,9 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -1206,5 +1208,230 @@ func TestPushImplicitTarget(t *testing.T) {
 				t.Fatalf("wrong attachment target: %v %v", dst, err)
 			}
 		})
+	}
+}
+
+type pushForceStopAgent struct {
+	*pushAgent
+	forceStopped atomic.Int32
+}
+
+type pushForceStopSession struct {
+	*pushSession
+	parent *pushForceStopAgent
+}
+
+func (s *pushForceStopSession) ForceStop() error {
+	s.parent.forceStopped.Add(1)
+	return nil
+}
+
+func (a *pushForceStopAgent) StartSession(ctx context.Context, id string) (AgentSession, error) {
+	sess, err := a.pushAgent.StartSession(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return &pushForceStopSession{pushSession: sess.(*pushSession), parent: a}, nil
+}
+
+func TestPushInterruptsBatchInboxDoesNotFinishBatch(t *testing.T) {
+	e, p, a, send, release := pushEnv(t, "")
+	release()
+	e.markPlatformReady(p)
+	e.dataDir = t.TempDir()
+	if err := e.SetBatchInbox(BatchInboxConfig{
+		ChannelPrefix: "test:chat:",
+		SessionKey:    pushKey,
+		Debounce:      time.Nanosecond,
+		MaxWait:       time.Nanosecond,
+		Prompt:        "Read batch",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.ReceiveMessage(p, &Message{
+		SessionKey: "test:chat:m1",
+		Platform:   "test",
+		MessageID:  "m1",
+		UserID:     "u1",
+		UserName:   "u1",
+		Content:    "batch payload",
+		ReplyCtx:   "batch-ctx",
+	})
+	done := make(chan struct{})
+	go func() { e.runBatchInbox(); close(done) }()
+	batchTurn := tfNext(t, &a.tfAgent, "Read batch")
+	// send("B") includes a file attachment so it bypasses batch inbox interception
+	// and queues directly onto pushKey; /push interrupts the running batch turn.
+	send("B")
+	send("/push")
+	tfNext(t, &a.tfAgent, "B").s.finish("ok-b")
+	<-done
+	qxIdle(t, e, pushKey)
+	_ = batchTurn
+	status := e.batchInbox.status()
+	if got := status["paused"]; got != true {
+		t.Fatalf("expected interrupted batch to stay paused/retained, status=%v", status)
+	}
+	if got := status["pending"]; got != 1 {
+		t.Fatalf("expected interrupted batch item to remain pending, status=%v", status)
+	}
+}
+
+func TestPushIdleStopAndLiveStatusAfterSealed(t *testing.T) {
+	for _, path := range []string{"stop", "close"} {
+		t.Run(path, func(t *testing.T) {
+			e, p, a, send, release := pushEnv(t, path)
+			var endedHooks atomic.Int32
+			hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				endedHooks.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer hookSrv.Close()
+			async := false
+			e.SetHooks(NewHookManager("push", []HookConfig{{
+				Event: string(HookEventSessionEnded),
+				Type:  "http",
+				URL:   hookSrv.URL,
+				Async: &async,
+			}}, "sh", "-c", ""))
+			send("A")
+			tfNext(t, &a.tfAgent, "A")
+			old := e.sessions.LookupActive(pushKey)
+			send("B")
+			send("/push")
+			pushAwait(t, a.closing)
+			if path == "stop" {
+				send("/stop")
+			}
+			release()
+			tfWait(t, func() bool { return !old.Busy() })
+			hooksBefore := endedHooks.Load()
+
+			p.clearSent()
+			send("/stop")
+			got := strings.Join(p.getSent(), " ")
+			if strings.Contains(got, e.i18n.T(MsgExecutionStopped)) || !strings.Contains(got, e.i18n.T(MsgNoExecution)) {
+				t.Fatalf("idle /stop after sealed push = %q, want MsgNoExecution", got)
+			}
+			if endedHooks.Load() != hooksBefore {
+				t.Fatalf("idle /stop fired duplicate HookEventSessionEnded: before=%d after=%d", hooksBefore, endedHooks.Load())
+			}
+
+			// Management detail & list must not report sealed tombstone as live.
+			ms := NewManagementServer(0, "tok", nil)
+			ms.RegisterEngine("push", e)
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/projects/push/sessions/"+old.ID, nil)
+			req.Header.Set("Authorization", "Bearer tok")
+			rec := httptest.NewRecorder()
+			ms.wrap(ms.handleProjectRoutes)(rec, req)
+			var detail struct {
+				Data struct {
+					Live bool `json:"live"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+				t.Fatalf("decode detail: %v (%s)", err, rec.Body.String())
+			}
+			if detail.Data.Live {
+				t.Fatalf("sealed tombstone reported live=true: %s", rec.Body.String())
+			}
+
+			// API server /sessions must not list sealed tombstone as active.
+			api := &APIServer{engines: map[string]*Engine{"push": e}}
+			req2 := httptest.NewRequest(http.MethodGet, "/sessions", nil)
+			rec2 := httptest.NewRecorder()
+			api.handleSessions(rec2, req2)
+			if strings.Contains(rec2.Body.String(), pushKey) {
+				t.Fatalf("api /sessions leaked sealed tombstone: %s", rec2.Body.String())
+			}
+		})
+	}
+}
+
+func TestPushCallsForceStopperBeforeClose(t *testing.T) {
+	p := &pushPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	base := &pushAgent{
+		tfAgent: tfAgent{started: make(chan tfStart, 12)},
+		closing: make(chan struct{}),
+		release: make(chan struct{}),
+		resumes: make(chan string, 8),
+		inputs:  make(chan string, 8),
+	}
+	close(base.release)
+	a := &pushForceStopAgent{pushAgent: base}
+	e := NewEngine("push-force", a, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+	e.markPlatformReady(p)
+	t.Cleanup(func() { e.Stop() })
+
+	send := func(text string) {
+		e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: pushKey, UserID: "commander", ReplyCtx: text, Content: text, MessageID: text})
+	}
+	send("A")
+	tfNext(t, &a.tfAgent, "A")
+	send("B")
+	send("/push")
+	tfNext(t, &a.tfAgent, "B").s.finish("ok-b")
+	qxIdle(t, e, pushKey)
+	if a.forceStopped.Load() == 0 {
+		t.Fatal("expected /push detach to call ForceStopper.ForceStop() before Close()")
+	}
+}
+
+func TestPushUnavailableWhileBlockingSendInFlight(t *testing.T) {
+	e, p, a, send, release := pushEnv(t, "")
+	release()
+	hold, blocked, resume := pushGate()
+	defer resume()
+	a.beforeSend = func(text, _ string) {
+		if text == "A" {
+			hold()
+		}
+	}
+	send("A")
+	pushAwait(t, blocked)
+	send("B")
+	p.clearSent()
+	send("/push")
+	got := strings.Join(p.getSent(), " ")
+	if !strings.Contains(got, e.i18n.T(MsgPushUnavailable)) || strings.Contains(got, e.i18n.T(MsgPushRequested)) {
+		t.Fatalf("/push while blocking Send in-flight = %q, want MsgPushUnavailable", got)
+	}
+	resume()
+	tfNext(t, &a.tfAgent, "A").s.finish("ok-a")
+	tfNext(t, &a.tfAgent, "B").s.finish("ok-b")
+	qxIdle(t, e, pushKey)
+}
+
+func TestPushDrainDeadBackendClearsPushState(t *testing.T) {
+	e, p, a, send, release := pushEnv(t, "dead")
+	send("A")
+	tfNext(t, &a.tfAgent, "A")
+	old := e.sessions.LookupActive(pushKey)
+	send("B")
+	send("C")
+	send("/push")
+	pushAwait(t, a.closing)
+	release()
+	tfWait(t, func() bool { return !old.Busy() })
+
+	e.interactiveMu.Lock()
+	state := e.interactiveStates[pushKey]
+	e.interactiveMu.Unlock()
+	if state == nil {
+		t.Fatal("expected sealed route state preserved for rotation")
+	}
+	state.mu.Lock()
+	drain, recov, owner, sealed := state.pushDrain, state.pushRecovery, state.pushOwner, state.pushSealed
+	state.mu.Unlock()
+	if drain || recov || owner != nil || !sealed {
+		t.Fatalf("dead drain left dirty push state: drain=%v recovery=%v owner=%v sealed=%v", drain, recov, owner != nil, sealed)
+	}
+	if !state.isPushSealedTombstone() || !state.replaceablePushSeal() {
+		t.Fatal("dead drain state must be sealed tombstone and replaceable")
+	}
+	p.clearSent()
+	send("/stop")
+	if got := strings.Join(p.getSent(), " "); !strings.Contains(got, e.i18n.T(MsgNoExecution)) {
+		t.Fatalf("idle /stop after dead drain = %q, want MsgNoExecution", got)
 	}
 }

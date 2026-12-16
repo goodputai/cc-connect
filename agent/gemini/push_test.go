@@ -171,3 +171,16 @@ func TestGeminiPushCloseTimeoutIsNotSuccess(t *testing.T) {
 		t.Fatal("reported termination with reader still running")
 	}
 }
+
+func TestGeminiCloseWithinIdempotent(t *testing.T) {
+	gs, err := newGeminiSession(context.Background(), "unused", nil, t.TempDir(), "", "", "", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gs.closeWithin(time.Second); err != nil {
+		t.Fatalf("first closeWithin: %v", err)
+	}
+	if err := gs.closeWithin(time.Second); err != nil {
+		t.Fatalf("second closeWithin: %v", err)
+	}
+}
