@@ -115,7 +115,19 @@ func (e *Engine) sendForegroundMessage(state *interactiveState, as AgentSession,
 		if detached {
 			return errTurnDetached
 		}
-		return as.Send(prompt, messageID, images, files)
+		err := as.Send(prompt, messageID, images, files)
+		if err != nil {
+			if e.drainCanceled() {
+				return errDrainCanceled
+			}
+			state.mu.Lock()
+			detached = state.stopped || state.agentSession != as
+			state.mu.Unlock()
+			if detached {
+				return errTurnDetached
+			}
+		}
+		return err
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()

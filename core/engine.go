@@ -4173,12 +4173,25 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	// A queued mode belongs to exactly one input, including on a cold start.
 	state.mu.Lock()
 	backend := state.agentSession
+	stopped := state.stopped
 	state.mu.Unlock()
+	if e.drainCanceled() {
+		return
+	}
+	if stopped {
+		return fmt.Errorf("session %q is busy", msg.SessionKey)
+	}
 	var restore func() error
 	if backend != nil && msg.ModeOverride != "" {
 		var modeErr error
 		restore, modeErr = e.beginInputMode(interactiveKey, state, backend, msg.ModeOverride, msg.fromPendingQueue)
 		if modeErr != nil {
+			if errors.Is(modeErr, errDrainCanceled) {
+				return
+			}
+			if errors.Is(modeErr, errTurnDetached) {
+				return fmt.Errorf("session %q is busy", msg.SessionKey)
+			}
 			if msg.queuePlaceholder != nil && state != msg.queuePlaceholder {
 				// A newly spawned backend that never sent its first input
 				// has neither a reader nor an idle timer. Retire it now.
@@ -4272,7 +4285,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	state.fromVoice = msg.FromVoice
 	state.sideText = ""
 	as := state.agentSession // capture under lock to avoid race with cleanup
-	stopped := state.stopped
+	stopped = state.stopped
 	state.mu.Unlock()
 	if as == nil || as != backend || stopped {
 		if e.drainCanceled() {
@@ -4356,7 +4369,11 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		if first := session.FirstInput(); first != nil && first.State == "in_flight" {
 			receipt := "accepted"
 			if err != nil {
-				receipt = "uncertain"
+				if errors.Is(err, errDrainCanceled) || errors.Is(err, errTurnDetached) {
+					receipt = "pending"
+				} else {
+					receipt = "uncertain"
+				}
 			}
 			if saveErr := sessions.SetFirstInputState(session, receipt); saveErr != nil {
 				slog.Error("rotation outbox receipt failed", "session", session.ID, "error", saveErr)
@@ -7165,30 +7182,55 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	}
 
 channelClosed:
-	// Channel closed - process exited unexpectedly
-	slog.Warn("agent process exited", "session_key", sessionKey)
-	if queueTurn != nil && !state.isStopped() && e.ctx.Err() == nil {
-		queueTurn.finish(queueReportFailed, "agent_process_exited", strings.Join(textParts, ""))
-	}
+	// Channel closed - distinguish deliberate detach/shutdown (/new, /stop, Engine.Stop)
+	// from an unexpected backend exit before mutating session history or replying.
+	fullResponse := strings.Join(textParts, "")
+	var p Platform
+	var commitPartial bool
+	e.interactiveMu.Lock()
 	state.mu.Lock()
-	state.eventsNeedResync = true
+	activeOwned := true
+	if sessions != nil && !isSideInteractiveKey(sessionKey) {
+		activeKey := sessions.KeyForSession(session.ID)
+		activeOwned = activeKey != "" && sessions.LookupActive(activeKey) == session
+	}
+	stillInstalled := e.interactiveStates[sessionKey] == state &&
+		!state.stopped &&
+		state.agentSession == turnBackend
+	owned := !e.drainCanceled() && stillInstalled && activeOwned
+	if owned {
+		state.eventsNeedResync = true
+		p = state.platform
+		if len(textParts) > 0 {
+			session.AddHistory("assistant", fullResponse)
+			commitPartial = true
+		}
+	}
 	state.mu.Unlock()
+	e.interactiveMu.Unlock()
+	if !owned {
+		if stillInstalled && !e.drainCanceled() {
+			e.cleanupInteractiveState(sessionKey, state)
+		}
+		sp.discard()
+		return
+	}
+	slog.Warn("agent process exited", "session_key", sessionKey)
+	if queueTurn != nil && e.ctx.Err() == nil {
+		queueTurn.finish(queueReportFailed, "agent_process_exited", fullResponse)
+	}
 	if !e.detachSessionForResume(sessionKey, state, false) {
 		e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent process exited"))
 		e.cleanupInteractiveState(sessionKey, state)
 	}
 
-	if len(textParts) > 0 {
-		state.mu.Lock()
-		p := state.platform
-		state.mu.Unlock()
-
-		fullResponse := strings.Join(textParts, "")
-		session.AddHistory("assistant", fullResponse)
+	if commitPartial {
 		// Persist immediately — this path runs on abnormal channel close,
 		// so deferring the save until the next foreground turn risks losing
 		// the partial assistant response if the process exits next.
-		sessions.Save()
+		if sessions != nil {
+			sessions.Save()
+		}
 
 		// Respect NO_REPLY even on abnormal exit so silent turns stay silent.
 		if isSilentReply(fullResponse) {
@@ -7398,66 +7440,82 @@ func (e *Engine) beginInputMode(key string, state *interactiveState, as AgentSes
 	if mode == "" {
 		return nil, nil
 	}
+	state.mu.Lock()
+	if e.drainCanceled() {
+		state.mu.Unlock()
+		return nil, errDrainCanceled
+	}
+	if state.stopped || state.agentSession != as {
+		state.mu.Unlock()
+		return nil, errTurnDetached
+	}
 	switcher, ok := as.(LiveModeSwitcher)
-	if ok {
-		state.mu.Lock()
-		if state.ordinaryCommands > 0 || state.stopped || state.agentSession != as || e.drainCanceled() {
-			state.mu.Unlock()
+	if !ok {
+		state.mu.Unlock()
+		if queued {
 			return nil, errors.New(e.i18n.Tf(MsgQueuedModeFailed, mode))
 		}
-		agent := state.agent
-		state.modeOverrideActive = true
+		return nil, nil
+	}
+	if state.ordinaryCommands > 0 {
 		state.mu.Unlock()
-		if agent == nil {
-			agent = e.agent
+		if queued {
+			return nil, errors.New(e.i18n.Tf(MsgQueuedModeFailed, mode))
 		}
-		clear := func() {
-			state.mu.Lock()
-			state.modeOverrideActive = false
-			state.mu.Unlock()
-		}
-		if scoped, ok := as.(temporaryModeSwitcher); ok {
-			if restore, ok := scoped.BeginTemporaryMode(mode); ok {
-				return func() error { restore(); clear(); return nil }, nil
-			}
-			clear()
-			if queued {
-				return nil, errors.New(e.i18n.Tf(MsgQueuedModeFailed, mode))
-			}
-			return nil, nil
-		}
-		previous := ""
-		if m, ok := as.(interface{ CurrentMode() string }); ok {
-			previous = m.CurrentMode()
-		}
-		if previous == "" {
-			if m, ok := agent.(interface{ GetMode() string }); ok {
-				previous = m.GetMode()
-			}
-		}
-		if previous == "" {
-			previous = "default"
-		}
-		if switcher.SetLiveMode(mode) {
-			return func() error {
-				// The tool limit deliberately closes the backend, preserving
-				// the pending queue for resume. There is no mode left to reset.
-				attached := func() bool {
-					state.mu.Lock()
-					defer state.mu.Unlock()
-					return !state.stopped && state.agentSession == as
-				}
-				if attached() && !switcher.SetLiveMode(previous) && attached() {
-					// A failed restore must never expose this backend to another turn.
-					e.cleanupInteractiveState(key, state)
-					return errors.New(e.i18n.Tf(MsgTurnModeRestoreFailed, previous))
-				}
-				clear()
-				return nil
-			}, nil
+		return nil, nil
+	}
+	agent := state.agent
+	state.modeOverrideActive = true
+	state.mu.Unlock()
+	if agent == nil {
+		agent = e.agent
+	}
+	clear := func() {
+		state.mu.Lock()
+		state.modeOverrideActive = false
+		state.mu.Unlock()
+	}
+	if scoped, ok := as.(temporaryModeSwitcher); ok {
+		if restore, ok := scoped.BeginTemporaryMode(mode); ok {
+			return func() error { restore(); clear(); return nil }, nil
 		}
 		clear()
+		if queued {
+			return nil, errors.New(e.i18n.Tf(MsgQueuedModeFailed, mode))
+		}
+		return nil, nil
 	}
+	previous := ""
+	if m, ok := as.(interface{ CurrentMode() string }); ok {
+		previous = m.CurrentMode()
+	}
+	if previous == "" {
+		if m, ok := agent.(interface{ GetMode() string }); ok {
+			previous = m.GetMode()
+		}
+	}
+	if previous == "" {
+		previous = "default"
+	}
+	if switcher.SetLiveMode(mode) {
+		return func() error {
+			// The tool limit deliberately closes the backend, preserving
+			// the pending queue for resume. There is no mode left to reset.
+			attached := func() bool {
+				state.mu.Lock()
+				defer state.mu.Unlock()
+				return !e.drainCanceled() && !state.stopped && state.agentSession == as
+			}
+			if attached() && !switcher.SetLiveMode(previous) && attached() {
+				// A failed restore must never expose this backend to another turn.
+				e.cleanupInteractiveState(key, state)
+				return errors.New(e.i18n.Tf(MsgTurnModeRestoreFailed, previous))
+			}
+			clear()
+			return nil
+		}, nil
+	}
+	clear()
 	if queued {
 		return nil, errors.New(e.i18n.Tf(MsgQueuedModeFailed, mode))
 	}
@@ -7500,18 +7558,18 @@ func (e *Engine) commitForegroundTurn(
 		newID = backend.CurrentSessionID()
 	}
 	needSave := false
+	bindName := ""
 	e.interactiveMu.Lock()
 	state.mu.Lock()
-	activeKey := ""
+	activeOwned := true
 	if sessions != nil && !isSideInteractiveKey(interactiveKey) {
-		activeKey = sessions.KeyForSession(session.ID)
+		activeKey := sessions.KeyForSession(session.ID)
+		activeOwned = activeKey != "" && sessions.LookupActive(activeKey) == session
 	}
 	stillInstalled := e.interactiveStates[interactiveKey] == state &&
 		!state.stopped &&
 		state.agentSession == backend
-	owned := !e.drainCanceled() &&
-		stillInstalled &&
-		(activeKey == "" || sessions.LookupActive(activeKey) == session)
+	owned := !e.drainCanceled() && stillInstalled && activeOwned
 	if owned {
 		if resetOnAdmission {
 			// The replacement ID may arrive asynchronously via init.
@@ -7525,7 +7583,7 @@ func (e *Engine) commitForegroundTurn(
 				if wasEmpty && sessions != nil {
 					pendingName := session.GetName()
 					if pendingName != "" && pendingName != "session" && pendingName != "default" {
-						sessions.SetSessionName(newID, pendingName)
+						bindName = pendingName
 					}
 				}
 				needSave = true
@@ -7542,7 +7600,9 @@ func (e *Engine) commitForegroundTurn(
 		}
 		return false
 	}
-	if needSave && sessions != nil {
+	if bindName != "" && sessions != nil {
+		sessions.SetSessionName(newID, bindName)
+	} else if needSave && sessions != nil {
 		sessions.Save()
 	}
 	return true
@@ -7650,7 +7710,11 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 
 		state.mu.Lock()
 		as := state.agentSession // capture under lock to avoid race with cleanup (mirrors #1436)
+		stopped := state.stopped
 		state.mu.Unlock()
+		if e.drainCanceled() || stopped {
+			return false
+		}
 		if as == nil || !as.Alive() {
 			e.send(queued.platform, queued.replyCtx, fmt.Sprintf(e.i18n.T(MsgError), "agent session ended"))
 			e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent session ended"))
@@ -7671,6 +7735,9 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 
 		restore, err := e.beginInputMode(sessionKey, state, as, queued.modeOverride, true)
 		if err != nil {
+			if errors.Is(err, errDrainCanceled) || errors.Is(err, errTurnDetached) {
+				return false
+			}
 			e.reply(queued.platform, queued.replyCtx, err.Error())
 			e.restartUnsolicitedReaderIfClean(state, session, sessions, sessionKey)
 			e.scheduleAgentSessionIdleClose(sessionKey, state)

@@ -1099,3 +1099,196 @@ func TestScheduledPromptModeNewDoesNotWriteClearedHistory(t *testing.T) {
 		assertCleanAfterNew(t, e, p, old, a, "INLINE_Q")
 	})
 }
+
+func TestCommitForegroundTurnDeleteByIDRejectsAndCleansOrphan(t *testing.T) {
+	e, p, a := qxEnv(t)
+	s1 := e.sessions.GetOrCreateActive(qxRoute)
+	tfSend(e, p.tfPlatform, "", "FIRST")
+	firstTurn := tfNext(t, a, "FIRST")
+	firstTurn.s.finish("FIRST_DONE")
+	qxUntil(t, func() bool { return s1.TryLock() && func() bool { s1.Unlock(); return true }() })
+
+	st := qxPrimary(e)
+	if st == nil {
+		t.Fatal("expected live primary interactive state")
+	}
+	st.mu.Lock()
+	backend := st.agentSession
+	st.mu.Unlock()
+	if backend == nil {
+		t.Fatal("expected live backend")
+	}
+	histBefore := len(s1.GetHistory(0))
+
+	if !e.sessions.DeleteByID(s1.ID) {
+		t.Fatal("DeleteByID failed")
+	}
+	if ok := e.commitForegroundTurn(qxRoute, st, backend, s1, e.sessions, "", "AFTER_DELETE", false, false); ok {
+		t.Fatal("expected commitForegroundTurn to reject deleted session")
+	}
+	if len(s1.GetHistory(0)) != histBefore {
+		t.Fatalf("deleted session history mutated: before=%d after=%d", histBefore, len(s1.GetHistory(0)))
+	}
+	if !st.isStopped() {
+		t.Fatal("expected orphaned interactive state to be stopped and cleaned up")
+	}
+	if got := qxPrimary(e); got != nil {
+		t.Fatalf("expected interactiveStates entry removed, got %+v", got)
+	}
+	if backend.Alive() {
+		t.Fatal("expected orphaned backend closed")
+	}
+}
+
+func TestCommitForegroundTurnNamedSessionPersistsNameOutsideLock(t *testing.T) {
+	e, p, a := qxEnv(t)
+	s := e.sessions.GetOrCreateActive(qxRoute)
+	s.SetName("named-patrol")
+	backend, err := a.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	st := &interactiveState{
+		agentSession: backend,
+		agent:        a,
+		platform:     p,
+		replyCtx:     "rc-named",
+		stopCh:       make(chan struct{}),
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[qxRoute] = st
+	e.interactiveMu.Unlock()
+	t.Cleanup(func() { e.cleanupInteractiveState(qxRoute, st) })
+
+	if ok := e.commitForegroundTurn(qxRoute, st, backend, s, e.sessions, a.Name(), "HELLO_NAMED", false, true); !ok {
+		t.Fatal("expected commitForegroundTurn to succeed")
+	}
+	wantID := backend.CurrentSessionID()
+	if got := s.GetAgentSessionID(); got != wantID {
+		t.Fatalf("agent session id = %q, want %q", got, wantID)
+	}
+	if got := e.sessions.GetSessionName(wantID); got != "named-patrol" {
+		t.Fatalf("session name = %q, want %q", got, "named-patrol")
+	}
+	reloaded := NewSessionManager(e.sessions.storePath)
+	if got := reloaded.GetSessionName(wantID); got != "named-patrol" {
+		t.Fatalf("reloaded session name = %q, want %q", got, "named-patrol")
+	}
+	rs := reloaded.GetOrCreateActive(qxRoute)
+	if hist := rs.GetHistory(0); len(hist) != 1 || hist[0].Content != "HELLO_NAMED" {
+		t.Fatalf("reloaded history = %+v, want [HELLO_NAMED]", hist)
+	}
+}
+
+func TestBeginInputModeReturnsSentinelOnDetachAndShutdown(t *testing.T) {
+	e, p, a := qxEnv(t)
+	b, err := a.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	rel := make(chan struct{})
+	close(rel)
+	ms := &qxGateModeSession{tfSession: b.(*tfSession), mode: "dontAsk", entered: make(chan struct{}), release: rel}
+	st := &interactiveState{
+		agentSession: ms,
+		agent:        a,
+		platform:     p,
+		replyCtx:     "rc-mode",
+		stopCh:       make(chan struct{}),
+	}
+
+	// 1. Stopped state returns errTurnDetached (never MsgQueuedModeFailed).
+	st.markStopped()
+	if _, err := e.beginInputMode(qxRoute, st, ms, "dontAsk", true); !errors.Is(err, errTurnDetached) {
+		t.Fatalf("stopped LiveModeSwitcher err = %v, want errTurnDetached", err)
+	}
+	if _, err := e.beginInputMode(qxRoute, st, b, "dontAsk", true); !errors.Is(err, errTurnDetached) {
+		t.Fatalf("stopped plain backend err = %v, want errTurnDetached", err)
+	}
+
+	// 2. Active state with Engine.Stop returns errDrainCanceled, and restore skips SetLiveMode.
+	st2 := &interactiveState{
+		agentSession: ms,
+		agent:        a,
+		platform:     p,
+		replyCtx:     "rc-mode2",
+		stopCh:       make(chan struct{}),
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[qxRoute] = st2
+	e.interactiveMu.Unlock()
+	restore, err := e.beginInputMode(qxRoute, st2, ms, "dontAsk", true)
+	if err != nil || restore == nil {
+		t.Fatalf("active beginInputMode failed: restore=%v err=%v", restore != nil, err)
+	}
+	e.cancel()
+	if err := restore(); err != nil {
+		t.Fatalf("restore after cancel should not fail, got %v", err)
+	}
+	if _, err := e.beginInputMode(qxRoute, st2, ms, "dontAsk", true); !errors.Is(err, errDrainCanceled) {
+		t.Fatalf("canceled err = %v, want errDrainCanceled", err)
+	}
+}
+
+func TestChannelClosedAfterNewDoesNotWritePartialHistory(t *testing.T) {
+	e, p, a := qxEnv(t)
+	old := e.sessions.GetOrCreateActive(qxRoute)
+	tfSend(e, p.tfPlatform, "", "STREAM_TURN")
+	turn := tfNext(t, a, "STREAM_TURN")
+
+	// Emit partial assistant output so len(textParts) > 0 when channel closes.
+	turn.s.events <- Event{Type: EventText, Content: "PARTIAL_SECRET"}
+	// Wait briefly until processInteractiveEvents drains EventText into textParts.
+	qxUntil(t, func() bool { return len(turn.s.events) == 0 })
+	time.Sleep(15 * time.Millisecond)
+
+	// Concurrently run /new (which stops state, closes backend events, and clears old history).
+	tfSend(e, p.tfPlatform, "", "/new")
+
+	// Verify old session stays clean both in memory and after disk reload, and no residual partial text leaked.
+	qxUntil(t, func() bool { return e.sessions.LookupActive(qxRoute) != old })
+	time.Sleep(25 * time.Millisecond)
+	if hist := old.GetHistory(0); len(hist) != 0 {
+		t.Fatalf("cleared old session history polluted on channelClosed: %+v", hist)
+	}
+	reloaded := NewSessionManager(e.sessions.storePath)
+	if rs := reloaded.FindByID(old.ID); rs != nil && len(rs.GetHistory(0)) != 0 {
+		t.Fatalf("reloaded cleared old session history polluted: %+v", rs.GetHistory(0))
+	}
+	for _, msg := range p.getSent() {
+		if strings.Contains(msg, "PARTIAL_SECRET") {
+			t.Fatalf("unexpected residual partial reply sent after /new: %q", msg)
+		}
+	}
+
+	// Deterministic direct check: state is already stopped (simulating /new winning before
+	// channelClosed) while backend delivers partial EventText then closes events channel.
+	// Even if select chooses events before stopCh, channelClosed must not write assistant
+	// history or leak partial text.
+	old2 := e.sessions.GetOrCreateActive(qxRoute)
+	closedCh := make(chan Event, 2)
+	closedCh <- Event{Type: EventText, Content: "DETERMINISTIC_PARTIAL"}
+	close(closedCh)
+	b2 := &tfSession{id: "closed-after-new", a: a, events: closedCh}
+	st2 := &interactiveState{
+		agentSession: b2,
+		agent:        a,
+		platform:     p,
+		replyCtx:     "rc-closed",
+		stopCh:       make(chan struct{}),
+		stopped:      true,
+	}
+	old2.ClearHistory()
+	e.sessions.Save()
+	sendDone := make(chan error, 1)
+	sendDone <- nil
+	_ = e.processInteractiveEvents(st2, old2, e.sessions, qxRoute, "m-closed", time.Now(), func() {}, sendDone, "rc-closed", interactiveTurnTracking{})
+	if hist := old2.GetHistory(0); len(hist) != 0 {
+		t.Fatalf("deterministic channelClosed wrote history to stopped session: %+v", hist)
+	}
+	for _, msg := range p.getSent() {
+		if strings.Contains(msg, "DETERMINISTIC_PARTIAL") {
+			t.Fatalf("deterministic channelClosed leaked partial reply: %q", msg)
+		}
+	}
+}
