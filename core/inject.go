@@ -105,8 +105,15 @@ func agentTurnRunning(as AgentSession) bool {
 // written. Agents whose Send blocks for an entire turn never take this lock.
 func (e *Engine) sendForegroundMessage(state *interactiveState, as AgentSession, prompt, messageID string, images []ImageAttachment, files []FileAttachment) error {
 	if _, ok := as.(MidTurnMessageSender); !ok {
-		if e.drainCanceled() {
+		state.mu.Lock()
+		canceled := e.drainCanceled()
+		detached := state.stopped || state.agentSession != as
+		state.mu.Unlock()
+		if canceled {
 			return errDrainCanceled
+		}
+		if detached {
+			return errTurnDetached
 		}
 		return as.Send(prompt, messageID, images, files)
 	}
@@ -117,7 +124,7 @@ func (e *Engine) sendForegroundMessage(state *interactiveState, as AgentSession,
 		return errDrainCanceled
 	}
 	if state.stopped || state.agentSession != as {
-		return fmt.Errorf("agent session ended before send")
+		return errTurnDetached
 	}
 	err := as.Send(prompt, messageID, images, files)
 	state.midTurnReady = err == nil

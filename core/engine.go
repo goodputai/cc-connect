@@ -4201,70 +4201,6 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		}()
 	}
 
-	if backend != nil && msg.fromPendingQueue && msg.ModeOverride != "" && msg.queuePlaceholder != state {
-		e.interactiveMu.Lock()
-		owned := !e.drainCanceled() && e.interactiveStates[interactiveKey] == state && !state.isStopped() && sessions.LookupActive(ccSessionKey) == session
-		if owned {
-			if resetOnAdmission {
-				// The replacement ID may arrive asynchronously via init.
-				session.SetAgentSessionID("", agent.Name())
-				sessions.Save()
-			}
-			publishSessionID(session, sessions, backend, agent.Name())
-		}
-		e.interactiveMu.Unlock()
-		if !owned {
-			return fmt.Errorf("session %q is busy", msg.SessionKey)
-		}
-	}
-
-	// A dequeued placeholder can lose ownership during startup. Only an
-	// accepted generation may create a restart notice or user history.
-	var restartMarker string
-	if msg.queueItemID == "" {
-		restartMarker = e.recordInterruptibleTurn(msg.SessionKey, turnStart)
-		defer func() {
-			if restartMarker != "" && e.ctx.Err() == nil {
-				removeInterruptibleTurn(restartMarker)
-			}
-		}()
-	}
-	e.i18n.DetectAndSet(msg.Content)
-	session.AddHistory("user", msg.Content)
-	// Persist user message immediately so crashes between user input and
-	// assistant reply don't lose it (the assistant-side Save below depends
-	// on the turn completing without a process crash).
-	sessions.Save()
-
-	e.watchTopicWork(msg.SessionKey, state)
-
-	// Set workspaceDir on the state for idle reaper identification
-	if workspaceDir != "" {
-		state.mu.Lock()
-		state.workspaceDir = workspaceDir
-		state.mu.Unlock()
-	}
-
-	// Update reply context for this turn
-	state.mu.Lock()
-	if state.currentMessageID != msg.MessageID {
-		state.lastRecallProbeMessageID = ""
-		state.lastRecallProbeAt = time.Time{}
-		state.recallProbeInFlight = false
-	}
-	state.rotationRouteKey = msg.SessionKey
-	state.platform = p
-	state.replyCtx = msg.ReplyCtx
-	state.currentMessageID = msg.MessageID
-	state.currentTurnUserMessageTimeMs = msg.UserMessageTimeMs
-	if msg.queueItemID != "" && msg.queuePlaceholder == state {
-		state.patrolReserved = false
-		state.agentSessionIdleToken = 0
-	}
-	state.mu.Unlock()
-	stopRecallMonitor := e.startMessageRecallMonitor(interactiveKey)
-	defer stopRecallMonitor()
-
 	if backend == nil {
 		if msg.rotationState != nil {
 			slog.Info("rotation handoff cancelled before Send", "session", session.ID)
@@ -4280,6 +4216,73 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		return
 	}
 	e.cancelAgentSessionIdleClose(state)
+
+	// Stop the unsolicited reader (if running) and hand off event channel
+	// ownership before committing turn state to the logical session, so a
+	// concurrent /new during mode setup or reader drain never sees stale writes.
+	e.stopUnsolicitedReader(state)
+	state.mu.Lock()
+	needResync := state.eventsNeedResync
+	state.mu.Unlock()
+	if needResync {
+		e.drainAgentEvents(state, session, sessions, interactiveKey)
+	}
+
+	publishDeferredID := msg.fromPendingQueue && msg.ModeOverride != "" && msg.queuePlaceholder != state
+	if !e.commitForegroundTurn(interactiveKey, state, backend, session, sessions, agent.Name(), msg.Content, resetOnAdmission, publishDeferredID) {
+		if e.drainCanceled() {
+			return
+		}
+		return fmt.Errorf("session %q is busy", msg.SessionKey)
+	}
+
+	// Only an accepted generation may create a restart notice or turn side effects.
+	var restartMarker string
+	if msg.queueItemID == "" {
+		restartMarker = e.recordInterruptibleTurn(msg.SessionKey, turnStart)
+		defer func() {
+			if restartMarker != "" && e.ctx.Err() == nil {
+				removeInterruptibleTurn(restartMarker)
+			}
+		}()
+	}
+	e.i18n.DetectAndSet(msg.Content)
+	e.watchTopicWork(msg.SessionKey, state)
+
+	// Set workspaceDir and turn metadata on the state.
+	state.mu.Lock()
+	if workspaceDir != "" {
+		state.workspaceDir = workspaceDir
+	}
+	if state.currentMessageID != msg.MessageID {
+		state.lastRecallProbeMessageID = ""
+		state.lastRecallProbeAt = time.Time{}
+		state.recallProbeInFlight = false
+	}
+	state.rotationRouteKey = msg.SessionKey
+	state.platform = p
+	state.replyCtx = msg.ReplyCtx
+	state.currentMessageID = msg.MessageID
+	state.currentTurnUserMessageTimeMs = msg.UserMessageTimeMs
+	if msg.queueItemID != "" && msg.queuePlaceholder == state {
+		state.patrolReserved = false
+		state.agentSessionIdleToken = 0
+	}
+	state.queueTurn = msg.queueTurn
+	state.fromVoice = msg.FromVoice
+	state.sideText = ""
+	as := state.agentSession // capture under lock to avoid race with cleanup
+	stopped := state.stopped
+	state.mu.Unlock()
+	if as == nil || as != backend || stopped {
+		if e.drainCanceled() {
+			return
+		}
+		return fmt.Errorf("session %q is busy", msg.SessionKey)
+	}
+
+	stopRecallMonitor := e.startMessageRecallMonitor(interactiveKey)
+	defer stopRecallMonitor()
 
 	if workspaceDir != "" && e.workspacePool != nil {
 		ws := e.workspacePool.GetOrCreate(workspaceDir)
@@ -4302,30 +4305,8 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		}
 	}()
 
-	// Stop the unsolicited reader (if running) and hand off event channel
-	// ownership to this foreground turn. Only drain events when the previous
-	// turn ended abnormally (eventsNeedResync=true, the default).
-	e.stopUnsolicitedReader(state)
-	state.mu.Lock()
-	needResync := state.eventsNeedResync
-	state.mu.Unlock()
-	if needResync {
-		e.drainAgentEvents(state, session, sessions, interactiveKey)
-	}
-
 	promptContent := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
-
 	sendStart := time.Now()
-	state.mu.Lock()
-	state.currentMessageID = msg.MessageID
-	state.queueTurn = msg.queueTurn
-	state.fromVoice = msg.FromVoice
-	state.sideText = ""
-	as := state.agentSession // capture under lock to avoid race with cleanup
-	state.mu.Unlock()
-	if as == nil || as != backend || state.isStopped() {
-		return fmt.Errorf("session %q is busy", msg.SessionKey)
-	}
 
 	if first := session.FirstInput(); first != nil && first.State == "pending" {
 		if err := sessions.SetFirstInputState(session, "in_flight"); err != nil {
@@ -4353,9 +4334,14 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		var err error
 		if msg.goalObjective {
 			state.goalControlMu.Lock()
+			state.mu.Lock()
+			detached := state.stopped || state.agentSession != as
+			state.mu.Unlock()
 			// A cold queued goal is already a foreground operation. Check the
 			// same sequence as hot queued goals without deferring it again.
-			if (msg.fromPendingQueue && !state.goalSequenceCurrent(msg.queuedGoalSeq)) || !e.topicGoalCurrent(msg) {
+			if detached {
+				err = errTurnDetached
+			} else if (msg.fromPendingQueue && !state.goalSequenceCurrent(msg.queuedGoalSeq)) || !e.topicGoalCurrent(msg) {
 				err = errGoalCanceled
 			} else {
 				err = e.sendGoalForState(state, as, msg.Content, p, msg.ReplyCtx)
@@ -5764,10 +5750,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 		case err := <-pendingSend:
 			pendingSend = nil
-			if errors.Is(err, errDrainCanceled) {
-				// Same boundary as ctx.Done below. Do not report a backend
-				// failure or drop the tail if the sender observed shutdown first.
+			if errors.Is(err, errDrainCanceled) || errors.Is(err, errTurnDetached) {
+				// Same boundary as ctx.Done / stopCh. Do not report a backend
+				// failure or drop the tail if shutdown or /new detached this turn.
 				sp.discard()
+				if stopTyping != nil {
+					stopTyping()
+					stopTyping = nil
+				}
 				state.mu.Lock()
 				state.eventsNeedResync = true
 				state.mu.Unlock()
@@ -6982,6 +6972,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if e.drainCanceled() {
 					return
 				}
+				state.mu.Lock()
+				as := state.agentSession
+				stopped := state.stopped
+				state.mu.Unlock()
+				if stopped || as == nil {
+					return
+				}
+				if !e.commitForegroundTurn(sessionKey, state, as, session, sessions, "", queued.content, false, false) {
+					return
+				}
 				restartKey := queued.msgSessionKey
 				if restartKey == "" {
 					restartKey = sessionKey
@@ -6992,14 +6992,6 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.lastTurnSucceeded = false
 				state.mu.Unlock()
 				queuedPrompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
-
-				state.mu.Lock()
-				as := state.agentSession
-				stopped := state.stopped
-				state.mu.Unlock()
-				if stopped || as == nil {
-					return
-				}
 				turnBackend = as
 				events = as.Events()
 
@@ -7047,10 +7039,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					e.send(queued.platform, queued.replyCtx, replyContent)
 				}
 
-				session.AddHistory("user", queued.content)
-				// Persist queued user message immediately (mirror of the
-				// initial AddHistory("user",...) save above).
-				sessions.Save()
+				// User history was committed atomically before sending.
 
 				lastEventAt = time.Now()
 				if idleTimer != nil {
@@ -7475,16 +7464,104 @@ func (e *Engine) beginInputMode(key string, state *interactiveState, as AgentSes
 	return nil, nil
 }
 
-var errDrainCanceled = errors.New("drain canceled")
+var (
+	errDrainCanceled = errors.New("drain canceled")
+	errTurnDetached  = errors.New("turn detached")
+)
 
-// Check cancellation in the sending goroutine as well: shutdown can
-// start between dequeue and scheduling the backend write.
+// commitForegroundTurn is the single atomic commit point for a foreground turn
+// to mutate the logical Session (deferred session ID reset/publication and user
+// history). Holding interactiveMu -> state.mu strictly linearizes against
+// cleanupInteractiveState (which marks state.stopped and clears state.agentSession
+// before cmdNew/cmdCancel/cmdSwitch clears session history), while keeping
+// backend CurrentSessionID reads and sessions.Save disk I/O outside both locks.
+func isSideInteractiveKey(interactiveKey string) bool {
+	return strings.Contains(interactiveKey, "#cron:") ||
+		strings.Contains(interactiveKey, "#timer:") ||
+		strings.Contains(interactiveKey, "#queue:")
+}
+
+func (e *Engine) commitForegroundTurn(
+	interactiveKey string,
+	state *interactiveState,
+	backend AgentSession,
+	session *Session,
+	sessions *SessionManager,
+	agentName string,
+	content string,
+	resetOnAdmission bool,
+	publishID bool,
+) bool {
+	if state == nil || backend == nil || session == nil {
+		return false
+	}
+	var newID string
+	if publishID {
+		newID = backend.CurrentSessionID()
+	}
+	needSave := false
+	e.interactiveMu.Lock()
+	state.mu.Lock()
+	activeKey := ""
+	if sessions != nil && !isSideInteractiveKey(interactiveKey) {
+		activeKey = sessions.KeyForSession(session.ID)
+	}
+	stillInstalled := e.interactiveStates[interactiveKey] == state &&
+		!state.stopped &&
+		state.agentSession == backend
+	owned := !e.drainCanceled() &&
+		stillInstalled &&
+		(activeKey == "" || sessions.LookupActive(activeKey) == session)
+	if owned {
+		if resetOnAdmission {
+			// The replacement ID may arrive asynchronously via init.
+			session.SetAgentSessionID("", agentName)
+			needSave = true
+		}
+		if publishID && newID != "" {
+			wasEmpty := session.GetAgentSessionID() == ""
+			if session.GetAgentSessionID() != newID {
+				session.SetAgentSessionID(newID, agentName)
+				if wasEmpty && sessions != nil {
+					pendingName := session.GetName()
+					if pendingName != "" && pendingName != "session" && pendingName != "default" {
+						sessions.SetSessionName(newID, pendingName)
+					}
+				}
+				needSave = true
+			}
+		}
+		session.AddHistory("user", content)
+		needSave = true
+	}
+	state.mu.Unlock()
+	e.interactiveMu.Unlock()
+	if !owned {
+		if stillInstalled && !e.drainCanceled() {
+			e.cleanupInteractiveState(interactiveKey, state)
+		}
+		return false
+	}
+	if needSave && sessions != nil {
+		sessions.Save()
+	}
+	return true
+}
+
+// Check cancellation and state detachment in the sending goroutine as well:
+// shutdown or /new can start between commit and scheduling the backend write.
 func (e *Engine) sendQueuedInput(state *interactiveState, as AgentSession, q queuedMessage, prompt string) error {
 	if e.drainCanceled() {
 		return errDrainCanceled
 	}
 	if as == nil {
 		return fmt.Errorf("agent session became nil")
+	}
+	state.mu.Lock()
+	detached := state.stopped || state.agentSession != as
+	state.mu.Unlock()
+	if detached {
+		return errTurnDetached
 	}
 	if q.goalObjective {
 		return e.sendQueuedGoal(state, as, q.goalSeq, q.content, q.platform, q.replyCtx, q)
@@ -7599,7 +7676,12 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			e.scheduleAgentSessionIdleClose(sessionKey, state)
 			continue
 		}
-		session.AddHistory("user", queued.content)
+		if !e.commitForegroundTurn(sessionKey, state, as, session, sessions, "", queued.content, false, false) {
+			if restore != nil {
+				_ = restore()
+			}
+			return false
+		}
 
 		started := time.Now()
 		restartKey := queued.msgSessionKey

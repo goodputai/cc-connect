@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -943,4 +944,158 @@ func TestQueueExecutorNewSessionDrainsTimersNamedFallback(t *testing.T) {
 	if name := disk.GetSessionName(turn.s.id); name != "named" {
 		t.Fatalf("fresh ID %s lost name: %q", turn.s.id, name)
 	}
+}
+
+type qxGateModeSession struct {
+	*tfSession
+	mode    string
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *qxGateModeSession) SetLiveMode(mode string) bool {
+	if mode == b.mode {
+		b.once.Do(func() {
+			close(b.entered)
+			<-b.release
+		})
+	}
+	return true
+}
+
+type qxGateTypingPlatform struct {
+	*tqPlatform
+	target  any
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (p *qxGateTypingPlatform) StartTyping(_ context.Context, replyCtx any) func() {
+	if replyCtx == p.target {
+		p.once.Do(func() {
+			close(p.entered)
+			<-p.release
+		})
+	}
+	return func() {}
+}
+
+func TestScheduledPromptModeNewDoesNotWriteClearedHistory(t *testing.T) {
+	assertCleanAfterNew := func(t *testing.T, e *Engine, p *tqPlatform, old *Session, a *tfAgent, forbiddenPrompt string) {
+		t.Helper()
+		qxUntil(t, func() bool { return !old.Busy() })
+		disk := NewSessionManager(e.sessions.StorePath()).sessions[old.ID]
+		if disk == nil {
+			t.Fatalf("old session %s missing on disk", old.ID)
+		}
+		if old.GetAgentSessionID() != "" || len(old.GetHistory(1)) != 0 ||
+			disk.GetAgentSessionID() != "" || len(disk.GetHistory(1)) != 0 {
+			t.Fatalf("cleared session polluted after /new: mem=(id=%q hist=%d) disk=(id=%q hist=%d)",
+				old.GetAgentSessionID(), len(old.GetHistory(10)), disk.GetAgentSessionID(), len(disk.GetHistory(10)))
+		}
+		if e.sessions.LookupActive(qxRoute) == old {
+			t.Fatal("active session did not advance after /new")
+		}
+		select {
+		case turn := <-a.started:
+			if strings.Contains(turn.prompt, forbiddenPrompt) {
+				t.Fatalf("detached turn was still sent to backend: %q", turn.prompt)
+			}
+		default:
+		}
+		for _, sent := range p.getSent() {
+			if strings.Contains(sent, "Error:") || strings.Contains(sent, "错误") {
+				t.Fatalf("unexpected error reply after /new: %q", sent)
+			}
+		}
+		tfSend(e, p.tfPlatform, "", "AFTER_NEW")
+		after := tfNext(t, a, "AFTER_NEW")
+		after.s.finish("NEW_OK")
+		fresh := e.sessions.LookupActive(qxRoute)
+		qxUntil(t, func() bool { return !fresh.Busy() })
+	}
+
+	t.Run("cold_direct", func(t *testing.T) {
+		e, p, a := qxEnv(t)
+		entered, release := make(chan struct{}), make(chan struct{})
+		var gated *qxGateModeSession
+		e.agent = &controllableAgent{startSessionFn: func(ctx context.Context, id string) (AgentSession, error) {
+			b, err := a.StartSession(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			if gated == nil {
+				gated = &qxGateModeSession{tfSession: b.(*tfSession), mode: "dontAsk", entered: entered, release: release}
+				return gated, nil
+			}
+			return b, nil
+		}}
+		old := e.sessions.GetOrCreateActive(qxRoute)
+		silent := true
+		done := make(chan error, 1)
+		go func() {
+			done <- e.ExecuteTimerJob(&TimerJob{ID: "cold-new", SessionKey: qxRoute, Prompt: "COLD_MODE", SessionMode: "reuse", Mode: "dontAsk", Silent: &silent})
+		}()
+		qxSignal(t, entered)
+		tfSend(e, p.tfPlatform, "", "/new")
+		close(release)
+		<-done
+		assertCleanAfterNew(t, e, p, old, a, "COLD_MODE")
+	})
+
+	t.Run("hot_drain", func(t *testing.T) {
+		e, p, a := qxEnv(t)
+		entered, release := make(chan struct{}), make(chan struct{})
+		var gated *qxGateModeSession
+		e.agent = &controllableAgent{startSessionFn: func(ctx context.Context, id string) (AgentSession, error) {
+			b, err := a.StartSession(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			if gated == nil {
+				gated = &qxGateModeSession{tfSession: b.(*tfSession), mode: "dontAsk", entered: entered, release: release}
+				return gated, nil
+			}
+			return b, nil
+		}}
+		old := e.sessions.GetOrCreateActive(qxRoute)
+		tfSend(e, p.tfPlatform, "", "MAIN")
+		mainTurn := tfNext(t, a, "MAIN")
+		silent := true
+		if err := e.ExecuteTimerJob(&TimerJob{ID: "hot-new", SessionKey: qxRoute, Prompt: "HOT_MODE", SessionMode: "reuse", Mode: "dontAsk", Silent: &silent}); !errors.Is(err, ErrQueuedForBusySession) {
+			t.Fatalf("expected queued timer, got %v", err)
+		}
+		mainTurn.s.finish("MAIN_DONE")
+		qxSignal(t, entered)
+		tfSend(e, p.tfPlatform, "", "/new")
+		close(release)
+		assertCleanAfterNew(t, e, p, old, a, "HOT_MODE")
+	})
+
+	t.Run("inline_queued", func(t *testing.T) {
+		e, p, a := qxEnv(t)
+		entered, release := make(chan struct{}), make(chan struct{})
+		gp := &qxGateTypingPlatform{tqPlatform: p, target: "rc-inline", entered: entered, release: release}
+		e.platforms = []Platform{gp}
+		old := e.sessions.GetOrCreateActive(qxRoute)
+		e.handleMessage(gp, &Message{SessionKey: qxRoute, Platform: "test", MessageID: "MAIN", Content: "MAIN", ReplyCtx: "rc-main"})
+		mainTurn := tfNext(t, a, "MAIN")
+		e.handleMessage(gp, &Message{SessionKey: qxRoute, Platform: "test", MessageID: "INLINE", Content: "INLINE_Q", ReplyCtx: "rc-inline"})
+		qxUntil(t, func() bool {
+			st := qxPrimary(e)
+			if st == nil {
+				return false
+			}
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			return len(st.pendingMessages) == 1
+		})
+		mainTurn.s.finish("MAIN_DONE")
+		qxSignal(t, entered)
+		e.handleMessage(gp, &Message{SessionKey: qxRoute, Platform: "test", Content: "/new", ReplyCtx: "rc-new"})
+		close(release)
+		assertCleanAfterNew(t, e, p, old, a, "INLINE_Q")
+	})
 }
