@@ -699,6 +699,16 @@ func (s *appServerSession) handleApprovalRequest(rawID json.RawMessage, method s
 	if err := json.Unmarshal(paramsRaw, &params); err != nil {
 		return
 	}
+	threadID, _ := params["threadId"].(string)
+	turnID, _ := params["turnId"].(string)
+	if !s.ownsServerRequest(threadID, turnID) {
+		slog.Warn("codex app-server: declining foreign approval request", "method", method, "thread_id", threadID, "turn_id", turnID)
+		s.replyServerRequestAsync(map[string]any{
+			"jsonrpc": "2.0", "id": rawID,
+			"result": map[string]any{"decision": "decline"},
+		})
+		return
+	}
 
 	toolName, toolInput := method, appServerJSON(params)
 	switch method {
@@ -763,6 +773,16 @@ func (s *appServerSession) handlePermissionsApproval(rawID json.RawMessage, para
 	if err := json.Unmarshal(paramsRaw, &params); err != nil {
 		return
 	}
+	threadID, _ := params["threadId"].(string)
+	turnID, _ := params["turnId"].(string)
+	if !s.ownsServerRequest(threadID, turnID) {
+		slog.Warn("codex app-server: declining foreign permissions request", "thread_id", threadID, "turn_id", turnID)
+		s.replyServerRequestAsync(map[string]any{
+			"jsonrpc": "2.0", "id": rawID,
+			"result": map[string]any{"permissions": map[string]any{}},
+		})
+		return
+	}
 
 	ch := make(chan core.PermissionResult, 1)
 	s.approvalsMu.Lock()
@@ -818,6 +838,15 @@ func (s *appServerSession) handleRequestUserInput(rawID json.RawMessage, paramsR
 		_ = s.writeJSON(map[string]any{
 			"jsonrpc": "2.0", "id": rawID,
 			"error": map[string]any{"code": -32602, "message": "invalid params"},
+		})
+		return
+	}
+
+	if !s.ownsServerRequest(params.ThreadID, params.TurnID) {
+		slog.Warn("codex app-server: declining foreign requestUserInput", "thread_id", params.ThreadID, "turn_id", params.TurnID)
+		s.replyServerRequestAsync(map[string]any{
+			"jsonrpc": "2.0", "id": rawID,
+			"result": appServerRequestUserInputResponse{Answers: map[string]appServerRequestUserInputAnswer{}},
 		})
 		return
 	}
@@ -1251,13 +1280,16 @@ func (s *appServerSession) handleResponse(resp rpcResponseEnvelope) {
 			}
 		case "turn/start":
 			var start turnStartResponse
-			if json.Unmarshal(resp.Result, &start) != nil || strings.TrimSpace(start.Turn.ID) == "" {
-				resp.Error = &rpcError{Message: "codex app-server turn/start returned empty turn id"}
+			if err := json.Unmarshal(resp.Result, &start); err != nil {
+				resp.Error = &rpcError{Message: fmt.Sprintf("decode turn/start response: %v", err)}
+			} else if strings.TrimSpace(start.Turn.ID) == "" {
+				resp.Error = &rpcError{Message: "returned empty turn id"}
 			} else {
 				var conflict bool
 				started, conflict = s.beginTurn(start.Turn.ID)
 				if conflict {
-					resp.Error = &rpcError{Message: "turn/start: conflicting turn id"}
+					slog.Warn("codex app-server: conflicting turn/start response", "turn_id", start.Turn.ID)
+					resp.Error = &rpcError{Message: "conflicting turn id"}
 				}
 			}
 		}
@@ -1280,6 +1312,69 @@ func (s *appServerSession) ownsTurn(threadID, turnID string) bool {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	return turnID == s.currentTurn
+}
+
+func (s *appServerSession) ownsOrCompletedTurn(threadID, turnID string) bool {
+	if !s.ownsThread(threadID) || strings.TrimSpace(turnID) == "" {
+		return false
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if turnID == s.currentTurn {
+		return true
+	}
+	if s.currentTurn != "" {
+		return false
+	}
+	_, done := s.completedTurns[turnID]
+	return done
+}
+
+func (s *appServerSession) ownsServerRequest(threadID, turnID string) bool {
+	threadID = strings.TrimSpace(threadID)
+	turnID = strings.TrimSpace(turnID)
+	if threadID != "" {
+		if !s.ownsThread(threadID) {
+			return false
+		}
+		if turnID != "" {
+			return s.ownsTurn(threadID, turnID)
+		}
+		return true
+	}
+	if turnID != "" {
+		s.stateMu.Lock()
+		match := turnID == s.currentTurn
+		s.stateMu.Unlock()
+		return match
+	}
+	return true
+}
+
+func (s *appServerSession) replyServerRequestAsync(payload map[string]any) {
+	go func() {
+		if err := s.writeJSON(payload); err != nil {
+			slog.Debug("codex app-server: write foreign server request decline failed", "error", err)
+		}
+	}()
+}
+
+func (s *appServerSession) failTurn(turnID string) bool {
+	s.stateMu.Lock()
+	if s.currentTurn == "" || (turnID != "" && s.currentTurn != turnID) {
+		s.stateMu.Unlock()
+		return false
+	}
+	if s.completedTurns == nil {
+		s.completedTurns = make(map[string]struct{})
+	}
+	s.completedTurns[s.currentTurn] = struct{}{}
+	s.currentTurn = ""
+	s.pendingMsgs = s.pendingMsgs[:0]
+	s.lastTurnCompletedAt = time.Now()
+	s.lastNativeTurnActivity = s.lastTurnCompletedAt
+	s.stateMu.Unlock()
+	return true
 }
 
 // Either turn/started or the turn/start response may arrive first. A delayed
@@ -1315,7 +1410,11 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 		if json.Unmarshal(paramsRaw, &notif) != nil || !s.ownsThread(notif.ThreadID) || strings.TrimSpace(notif.Turn.ID) == "" {
 			return
 		}
-		if started, _ := s.beginTurn(notif.Turn.ID); started {
+		started, conflict := s.beginTurn(notif.Turn.ID)
+		if conflict {
+			slog.Warn("codex app-server: ignoring conflicting turn/started", "thread_id", notif.ThreadID, "turn_id", notif.Turn.ID)
+		}
+		if started {
 			s.wakeTurn()
 			s.notifyWorkStateChanged()
 		}
@@ -1354,7 +1453,7 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 		var notif threadGoalNotification
 		if json.Unmarshal(paramsRaw, &notif) != nil || !s.ownsThread(notif.ThreadID) ||
 			(notif.Goal.ThreadID != "" && notif.Goal.ThreadID != notif.ThreadID) ||
-			(notif.TurnID != "" && !s.ownsTurn(notif.ThreadID, notif.TurnID)) {
+			(notif.TurnID != "" && !s.ownsOrCompletedTurn(notif.ThreadID, notif.TurnID)) {
 			return
 		}
 		s.handleGoalUpdated(notif.Goal)
@@ -1397,9 +1496,22 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 
 	case "error":
 		var notif errorNotification
-		if json.Unmarshal(paramsRaw, &notif) == nil && !notif.WillRetry &&
-			s.ownsTurn(notif.ThreadID, notif.TurnID) && strings.TrimSpace(notif.Message) != "" {
-			s.emitError(fmt.Errorf("%s", notif.Message))
+		if json.Unmarshal(paramsRaw, &notif) != nil || notif.WillRetry || strings.TrimSpace(notif.Message) == "" {
+			return
+		}
+		turnID := strings.TrimSpace(notif.TurnID)
+		if turnID != "" {
+			if !s.ownsTurn(notif.ThreadID, turnID) {
+				return
+			}
+		} else if !s.ownsThread(notif.ThreadID) {
+			return
+		}
+		cleared := s.failTurn(turnID)
+		s.emitError(fmt.Errorf("%s", notif.Message))
+		if cleared {
+			s.signalDeferredMessages()
+			s.notifyWorkStateChanged()
 		}
 	}
 }
@@ -2103,6 +2215,7 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 			s.pendingMu.Unlock()
 			if withdrawn {
 				if abort {
+					slog.Warn("codex app-server write timed out, closing session", "method", method, "timeout", timeout)
 					s.abortTransport()
 				}
 				return failure

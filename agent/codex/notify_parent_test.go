@@ -299,3 +299,163 @@ func TestNotifyParentWriteAuthorization(t *testing.T) {
 		})
 	}
 }
+
+func TestNotifyParentErrorReleasesTurnAndAllowsNextSend(t *testing.T) {
+	s := parentSession()
+	s.handleNotification("turn/started", []byte(parentStart))
+	s.queueWake = make(chan struct{}, 1)
+	wakes := 0
+	s.SetWorkStateCallback(func() { wakes++ })
+	s.handleNotification("item/completed", []byte(parentText))
+
+	// Foreign thread error is ignored.
+	s.handleNotification("error", []byte(`{"threadId":"child","turnId":"","message":"child boom"}`))
+	if len(s.events) != 0 || s.currentTurn != "p1" {
+		t.Fatalf("foreign thread error mutated parent: turn=%q events=%d", s.currentTurn, len(s.events))
+	}
+
+	// Parent non-retriable turn error emits EventError, clears currentTurn, and drops partial text.
+	s.handleNotification("error", []byte(`{"threadId":"parent","turnId":"p1","willRetry":false,"message":"rate limit"}`))
+	ev := drainEvents(s)
+	if len(ev) != 1 || ev[0].Type != core.EventError || ev[0].Error == nil || ev[0].Error.Error() != "rate limit" {
+		t.Fatalf("expected single EventError, got %+v", ev)
+	}
+	if s.currentTurn != "" || len(s.pendingMsgs) != 0 || len(s.queueWake) != 1 || wakes != 1 {
+		t.Fatalf("turn not released after error: turn=%q pending=%d wake=%d callbacks=%d", s.currentTurn, len(s.pendingMsgs), len(s.queueWake), wakes)
+	}
+
+	// Late turn/completed for the failed turn must not leak an empty EventResult.
+	s.handleNotification("turn/completed", []byte(parentEnd))
+	if ev := drainEvents(s); len(ev) != 0 {
+		t.Fatalf("late turn/completed after error leaked events: %+v", ev)
+	}
+
+	// Next Send on the same alive session succeeds without conflicting turn id.
+	processed := make(chan struct{})
+	s.stdin = &steerRPCWriter{write: func([]byte) {
+		defer close(processed)
+		s.handleResponse(rpcResponseEnvelope{ID: 1, Result: json.RawMessage(`{"turn":{"id":"p2"}}`)})
+	}}
+	if err := s.Send("next", "msg", nil, nil); err != nil {
+		t.Fatalf("next Send() after error failed: %v", err)
+	}
+	<-processed
+	if s.currentTurn != "p2" {
+		t.Fatalf("currentTurn = %q, want p2", s.currentTurn)
+	}
+
+	// Parent thread-level error (empty turnId) also emits EventError and releases the active turn.
+	s.handleNotification("error", []byte(`{"threadId":"parent","message":"thread fatal"}`))
+	ev = drainEvents(s)
+	if len(ev) != 1 || ev[0].Type != core.EventError || ev[0].Error == nil || ev[0].Error.Error() != "thread fatal" {
+		t.Fatalf("expected thread-level EventError, got %+v", ev)
+	}
+	if s.currentTurn != "" {
+		t.Fatalf("currentTurn = %q, want empty after thread-level error", s.currentTurn)
+	}
+}
+
+func TestNotifyParentForeignServerRequestsDoNotFlushParentText(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stdin := &lockedWriteCloser{}
+	s := parentSession()
+	s.ctx = ctx
+	s.pendingApprovals = make(map[string]chan core.PermissionResult)
+	s.stdin = stdin
+
+	s.handleNotification("turn/started", []byte(parentStart))
+	s.handleNotification("item/completed", []byte(parentText))
+
+	cases := []struct {
+		id     string
+		method string
+		params map[string]any
+		check  string
+	}{
+		{
+			id:     `"child-cmd"`,
+			method: "item/commandExecution/requestApproval",
+			params: map[string]any{"threadId": "child", "turnId": "c1", "command": "ls"},
+			check:  `"decision":"decline"`,
+		},
+		{
+			id:     `"child-perm"`,
+			method: "item/permissions/requestApproval",
+			params: map[string]any{"threadId": "child", "turnId": "c1", "permissions": map[string]any{"fs": "write"}},
+			check:  `"permissions":{}`,
+		},
+		{
+			id:     `"stale-rui"`,
+			method: "item/tool/requestUserInput",
+			params: map[string]any{
+				"threadId": "parent",
+				"turnId":   "other",
+				"itemId":   "call-1",
+				"questions": []any{
+					map[string]any{"id": "q1", "question": "Pick?"},
+				},
+			},
+			check: `"answers":{}`,
+		},
+	}
+
+	for _, tc := range cases {
+		stdin.mu.Lock()
+		stdin.buf.Reset()
+		stdin.mu.Unlock()
+
+		s.handleServerRequest(serverRequestProbe(t, tc.id, tc.method, tc.params))
+		line := waitForWrittenJSONLine(t, stdin)
+		if !strings.Contains(line, tc.check) {
+			t.Fatalf("%s decline response = %q, want substring %q", tc.method, line, tc.check)
+		}
+		if len(s.events) != 0 {
+			t.Fatalf("%s emitted parent events: %+v", tc.method, drainEvents(s))
+		}
+		if len(s.pendingMsgs) != 1 || s.pendingMsgs[0] != "PARENT_DONE" {
+			t.Fatalf("%s flushed parent pendingMsgs: %+v", tc.method, s.pendingMsgs)
+		}
+	}
+
+	// Parent turn completion still emits full answer (not empty_response).
+	s.handleNotification("turn/completed", []byte(parentEnd))
+	checkParentAnswer(t, s)
+}
+
+func TestNotifyParentGoalUpdatedAfterTurnCompleted(t *testing.T) {
+	s := parentSession()
+	s.handleNotification("turn/started", []byte(parentStart))
+	s.handleNotification("item/completed", []byte(parentText))
+	s.handleNotification("turn/completed", []byte(parentEnd))
+	checkParentAnswer(t, s)
+
+	// Goal completion carrying the just-finished parent turnId must still be accepted.
+	s.handleNotification("thread/goal/updated", []byte(`{"threadId":"parent","turnId":"p1","goal":{"objective":"ship","status":"complete"}}`))
+	if got := s.GetGoal(); got.Status != "complete" || got.Objective != "ship" {
+		t.Fatalf("post-completion goal update dropped: %+v", got)
+	}
+
+	// Unrelated turnId is still rejected when idle.
+	s.handleNotification("thread/goal/updated", []byte(`{"threadId":"parent","turnId":"other","goal":{"objective":"bad","status":"active"}}`))
+	if got := s.GetGoal(); got.Status != "complete" || got.Objective != "ship" {
+		t.Fatalf("foreign turnId overwrote goal: %+v", got)
+	}
+}
+
+func TestNotifyParentThreadStartResponseBindsThreadIDBeforeNotifications(t *testing.T) {
+	s := &appServerSession{events: make(chan core.Event, 16), pending: make(map[int64]pendingRPC)}
+	s.alive.Store(true)
+	reply := make(chan rpcResponseEnvelope, 1)
+	s.pending[1] = pendingRPC{method: "thread/start", reply: reply, deadline: time.Now().Add(time.Minute)}
+
+	s.handleResponse(rpcResponseEnvelope{ID: 1, Result: json.RawMessage(`{"thread":{"id":"parent"}}`)})
+	if got := s.CurrentSessionID(); got != "parent" {
+		t.Fatalf("CurrentSessionID() = %q, want parent", got)
+	}
+	s.handleNotification("turn/started", []byte(parentStart))
+	s.handleNotification("item/completed", []byte(parentText))
+	s.handleNotification("turn/completed", []byte(parentEnd))
+	checkParentAnswer(t, s)
+}
