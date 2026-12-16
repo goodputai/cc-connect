@@ -1261,34 +1261,348 @@ func TestChannelClosedAfterNewDoesNotWritePartialHistory(t *testing.T) {
 		}
 	}
 
-	// Deterministic direct check: state is already stopped (simulating /new winning before
-	// channelClosed) while backend delivers partial EventText then closes events channel.
-	// Even if select chooses events before stopCh, channelClosed must not write assistant
-	// history or leak partial text.
+	// Deterministic direct check that genuinely enters processInteractiveEvents and
+	// reaches channelClosed: st2 starts active (stopped: false) on an unbuffered events
+	// channel so delivering EventText synchronizes with the event loop. DeleteByID then
+	// revokes active ownership WITHOUT closing stopCh, and closing the events channel
+	// deterministically executes channelClosed, which must skip history/reply and clean up st2.
 	old2 := e.sessions.GetOrCreateActive(qxRoute)
-	closedCh := make(chan Event, 2)
-	closedCh <- Event{Type: EventText, Content: "DETERMINISTIC_PARTIAL"}
-	close(closedCh)
-	b2 := &tfSession{id: "closed-after-new", a: a, events: closedCh}
+	old2.ClearHistory()
+	e.sessions.Save()
+	evCh2 := make(chan Event)
+	b2 := &tfSession{id: "closed-after-delete", a: a, events: evCh2}
 	st2 := &interactiveState{
 		agentSession: b2,
 		agent:        a,
 		platform:     p,
 		replyCtx:     "rc-closed",
 		stopCh:       make(chan struct{}),
-		stopped:      true,
 	}
-	old2.ClearHistory()
-	e.sessions.Save()
+	e.interactiveMu.Lock()
+	e.interactiveStates[qxRoute] = st2
+	e.interactiveMu.Unlock()
 	sendDone := make(chan error, 1)
 	sendDone <- nil
-	_ = e.processInteractiveEvents(st2, old2, e.sessions, qxRoute, "m-closed", time.Now(), func() {}, sendDone, "rc-closed", interactiveTurnTracking{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = e.processInteractiveEvents(st2, old2, e.sessions, qxRoute, "m-closed", time.Now(), func() {}, sendDone, "rc-closed", interactiveTurnTracking{})
+	}()
+	// Synchronous send on unbuffered channel guarantees the event loop has entered select
+	// and consumed EventText into textParts before we revoke ownership and close evCh2.
+	evCh2 <- Event{Type: EventText, Content: "DETERMINISTIC_PARTIAL"}
+	// Second synchronous event ensures EventText handling finished and loop returned to select.
+	evCh2 <- Event{Type: EventText, Content: "_PART2"}
+	if !e.sessions.DeleteByID(old2.ID) {
+		t.Fatalf("DeleteByID(%s) returned false", old2.ID)
+	}
+	_ = b2.Close()
+	<-done
+
 	if hist := old2.GetHistory(0); len(hist) != 0 {
-		t.Fatalf("deterministic channelClosed wrote history to stopped session: %+v", hist)
+		t.Fatalf("deterministic channelClosed wrote history to deleted session: %+v", hist)
 	}
 	for _, msg := range p.getSent() {
 		if strings.Contains(msg, "DETERMINISTIC_PARTIAL") {
 			t.Fatalf("deterministic channelClosed leaked partial reply: %q", msg)
 		}
+	}
+	e.interactiveMu.Lock()
+	left := e.interactiveStates[qxRoute]
+	e.interactiveMu.Unlock()
+	if left != nil {
+		t.Fatalf("channelClosed leaked orphan interactiveState after DeleteByID: %+v", left)
+	}
+}
+
+type qxFailOnDetachModeSession struct {
+	*tfSession
+	entered chan struct{}
+	release chan struct{}
+	result  bool
+}
+
+func (s *qxFailOnDetachModeSession) SetLiveMode(mode string) bool {
+	close(s.entered)
+	<-s.release
+	return s.result
+}
+
+func TestBeginInputModeInFlightFailureChecksDetachAndCancel(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		detach  bool
+		wantErr error
+	}{
+		{name: "detached_during_SetLiveMode", detach: true, wantErr: errTurnDetached},
+		{name: "canceled_during_SetLiveMode", detach: false, wantErr: errDrainCanceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, p, a := qxEnv(t)
+			b, err := a.StartSession(context.Background(), "")
+			if err != nil {
+				t.Fatalf("StartSession: %v", err)
+			}
+			ms := &qxFailOnDetachModeSession{
+				tfSession: b.(*tfSession),
+				entered:   make(chan struct{}),
+				release:   make(chan struct{}),
+				result:    false,
+			}
+			st := &interactiveState{
+				agentSession: ms,
+				agent:        a,
+				platform:     p,
+				replyCtx:     "rc-mode-fail",
+				stopCh:       make(chan struct{}),
+			}
+			resultCh := make(chan error, 1)
+			go func() {
+				_, err := e.beginInputMode(qxRoute, st, ms, "dontAsk", true)
+				resultCh <- err
+			}()
+			<-ms.entered
+			if tc.detach {
+				st.markStopped()
+			} else {
+				e.cancel()
+			}
+			close(ms.release)
+			gotErr := <-resultCh
+			if !errors.Is(gotErr, tc.wantErr) {
+				t.Fatalf("beginInputMode err = %v, want %v", gotErr, tc.wantErr)
+			}
+			st.mu.Lock()
+			active := st.modeOverrideActive
+			st.mu.Unlock()
+			if active {
+				t.Fatalf("modeOverrideActive remained true after abort")
+			}
+		})
+	}
+}
+
+type qxBlockingSendSession struct {
+	*tfSession
+	sendEntered chan struct{}
+	sendRelease chan struct{}
+	sendErr     error
+	sendCount   atomic.Int32
+}
+
+func (s *qxBlockingSendSession) Send(prompt, id string, images []ImageAttachment, files []FileAttachment) error {
+	s.sendCount.Add(1)
+	if s.sendEntered != nil {
+		close(s.sendEntered)
+	}
+	if s.sendRelease != nil {
+		<-s.sendRelease
+	}
+	return s.sendErr
+}
+
+func TestFirstInputOutboxPostSendInterruptAndPreSendAbort(t *testing.T) {
+	t.Run("post_send_interrupt_stays_uncertain_and_silent", func(t *testing.T) {
+		e, p, a := qxEnv(t)
+		fresh := e.sessions.GetOrCreateActive(qxRoute)
+		fresh.SetAgentSessionID("blocking-send", a.Name())
+		fresh.PendingFirstInput = &FirstInput{State: "pending", Text: "handoff prompt"}
+		e.sessions.Save()
+
+		bs := &qxBlockingSendSession{
+			tfSession:   &tfSession{id: "blocking-send", a: a, events: make(chan Event, 4)},
+			sendEntered: make(chan struct{}),
+			sendRelease: make(chan struct{}),
+			sendErr:     errors.New("transport closed"),
+		}
+		st := &interactiveState{
+			agentSession:     bs,
+			agent:            a,
+			platform:         p,
+			replyCtx:         "rc-outbox",
+			stopCh:           make(chan struct{}),
+			logicalSessionID: fresh.ID,
+		}
+		e.interactiveMu.Lock()
+		e.interactiveStates[qxRoute] = st
+		e.interactiveMu.Unlock()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			e.processInteractiveMessageWith(p, &Message{
+				SessionKey: qxRoute,
+				Platform:   p.Name(),
+				MessageID:  "m-outbox",
+				Content:    "handoff prompt",
+				ReplyCtx:   "rc-outbox",
+			}, fresh, a, e.sessions, qxRoute, "", qxRoute)
+		}()
+
+		// Wait until blocking as.Send has started executing (backend acceptance is now uncertain).
+		<-bs.sendEntered
+		e.cancel()
+		close(bs.sendRelease)
+		<-done
+
+		// Wait for the concurrent send goroutine to persist the outbox receipt before
+		// asserting state and before t.TempDir cleanup tears down the sessions directory.
+		qxUntil(t, func() bool {
+			f := fresh.FirstInput()
+			return f != nil && f.State == "uncertain"
+		})
+		if bs.sendCount.Load() != 1 {
+			t.Fatalf("as.Send call count = %d, want 1", bs.sendCount.Load())
+		}
+		for _, sent := range p.getSent() {
+			if strings.Contains(sent, "transport closed") {
+				t.Fatalf("post-send cancel unexpectedly sent error to user: %q", sent)
+			}
+		}
+	})
+
+	t.Run("pre_send_detach_rolls_back_to_pending", func(t *testing.T) {
+		e, p, a := qxEnv(t)
+		fresh := e.sessions.GetOrCreateActive(qxRoute)
+		fresh.SetAgentSessionID("never-send", a.Name())
+		fresh.PendingFirstInput = &FirstInput{State: "pending", Text: "goal handoff"}
+		e.sessions.Save()
+
+		bs := &qxBlockingSendSession{
+			tfSession: &tfSession{id: "never-send", a: a, events: make(chan Event, 4)},
+		}
+		st := &interactiveState{
+			agentSession:     bs,
+			agent:            a,
+			platform:         p,
+			replyCtx:         "rc-outbox-2",
+			stopCh:           make(chan struct{}),
+			logicalSessionID: fresh.ID,
+		}
+		e.interactiveMu.Lock()
+		e.interactiveStates[qxRoute] = st
+		e.interactiveMu.Unlock()
+
+		// Hold goalControlMu so the send goroutine pauses AFTER SetFirstInputState("in_flight")
+		// and BEFORE any backend Send call.
+		st.goalControlMu.Lock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			e.processInteractiveMessageWith(p, &Message{
+				SessionKey:    qxRoute,
+				Platform:      p.Name(),
+				MessageID:     "m-outbox-2",
+				Content:       "goal handoff",
+				ReplyCtx:      "rc-outbox-2",
+				goalObjective: true,
+			}, fresh, a, e.sessions, qxRoute, "", qxRoute)
+		}()
+
+		qxUntil(t, func() bool {
+			f := fresh.FirstInput()
+			return f != nil && f.State == "in_flight"
+		})
+		// Detach before Send is invoked, then release goalControlMu.
+		st.markStopped()
+		st.goalControlMu.Unlock()
+		<-done
+
+		// Wait for the concurrent send goroutine to persist the rolled-back receipt
+		// before t.TempDir cleanup tears down the sessions directory.
+		qxUntil(t, func() bool {
+			f := fresh.FirstInput()
+			return f != nil && f.State == "pending"
+		})
+		if bs.sendCount.Load() != 0 {
+			t.Fatalf("as.Send should not be called after pre-send detach, got %d", bs.sendCount.Load())
+		}
+	})
+}
+
+func TestDrainPendingMessagesStoppedPreservesQueuedMessages(t *testing.T) {
+	e, p, a := qxEnv(t)
+	s := e.sessions.GetOrCreateActive(qxRoute)
+	b, err := a.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	st := &interactiveState{
+		agentSession: b,
+		agent:        a,
+		platform:     p,
+		replyCtx:     "rc-drain",
+		stopCh:       make(chan struct{}),
+		stopped:      true,
+		pendingMessages: []queuedMessage{
+			{platform: p, replyCtx: "rc-q1", content: "MUST_NOT_SWALLOW", messageID: "q1"},
+		},
+	}
+	if !s.TryLock() {
+		t.Fatalf("TryLock failed")
+	}
+	released := e.drainPendingMessages(st, s, e.sessions, qxRoute)
+	if released {
+		t.Fatalf("drainPendingMessages on stopped state returned released=true, want false")
+	}
+	s.Unlock()
+	st.mu.Lock()
+	left := len(st.pendingMessages)
+	st.mu.Unlock()
+	if left != 1 {
+		t.Fatalf("stopped drainPendingMessages popped queued message: remaining=%d, want 1", left)
+	}
+}
+
+func TestDeleteByIDBlocksCommitIDAndEventResult(t *testing.T) {
+	e, p, a := qxEnv(t)
+	s := e.sessions.GetOrCreateActive(qxRoute)
+	s.SetName("CustomName")
+	e.sessions.Save()
+
+	evCh := make(chan Event)
+	b := &tfSession{id: "late-agent-id", a: a, events: evCh}
+	st := &interactiveState{
+		agentSession: b,
+		agent:        a,
+		platform:     p,
+		replyCtx:     "rc-del",
+		stopCh:       make(chan struct{}),
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[qxRoute] = st
+	e.interactiveMu.Unlock()
+
+	sendDone := make(chan error, 1)
+	sendDone <- nil
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = e.processInteractiveEvents(st, s, e.sessions, qxRoute, "m-del", time.Now(), func() {}, sendDone, "rc-del", interactiveTurnTracking{})
+	}()
+
+	evCh <- Event{Type: EventThinking, Content: "armed"}
+	if !e.sessions.DeleteByID(s.ID) {
+		t.Fatalf("DeleteByID(%s) returned false", s.ID)
+	}
+	evCh <- Event{Type: EventResult, SessionID: "late-agent-id", Content: "DELETED_REPLY", Done: true}
+	<-done
+
+	if got := e.sessions.GetSessionName("late-agent-id"); got != "" {
+		t.Fatalf("commitID persisted orphan session name after DeleteByID: %q", got)
+	}
+	if hist := s.GetHistory(0); len(hist) != 0 {
+		t.Fatalf("EventResult wrote history to deleted session: %+v", hist)
+	}
+	for _, msg := range p.getSent() {
+		if strings.Contains(msg, "DELETED_REPLY") {
+			t.Fatalf("EventResult sent reply for deleted session: %q", msg)
+		}
+	}
+	e.interactiveMu.Lock()
+	left := e.interactiveStates[qxRoute]
+	e.interactiveMu.Unlock()
+	if left != nil {
+		t.Fatalf("DeleteByID orphan interactiveState not cleaned up: %+v", left)
 	}
 }

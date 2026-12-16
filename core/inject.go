@@ -117,14 +117,17 @@ func (e *Engine) sendForegroundMessage(state *interactiveState, as AgentSession,
 		}
 		err := as.Send(prompt, messageID, images, files)
 		if err != nil {
+			// as.Send already ran, so backend acceptance is uncertain. Return
+			// errSendInterrupted (never a pre-send abort sentinel) so the
+			// outbox marks FirstInput "uncertain" while the UI stays silent.
 			if e.drainCanceled() {
-				return errDrainCanceled
+				return errSendInterrupted
 			}
 			state.mu.Lock()
 			detached = state.stopped || state.agentSession != as
 			state.mu.Unlock()
 			if detached {
-				return errTurnDetached
+				return errSendInterrupted
 			}
 		}
 		return err
@@ -162,6 +165,10 @@ func (e *Engine) injectUserMessageForBusySession(p Platform, msg *Message, key s
 	}
 	state.mu.Lock()
 	e.interactiveMu.Unlock()
+	if e.drainCanceled() {
+		state.mu.Unlock()
+		return false
+	}
 	if session != nil && state.logicalSessionID != "" && state.logicalSessionID != session.ID {
 		state.mu.Unlock()
 		return false

@@ -4336,16 +4336,12 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	// EventPermissionRequest while blocked — the event loop must run in parallel.
 	sendDone := make(chan error, 1)
 	go func() {
-		if msg.queuePlaceholder != nil && e.drainCanceled() {
-			sendDone <- errDrainCanceled
-			return
-		}
-		if as == nil {
-			sendDone <- fmt.Errorf("agent session became nil")
-			return
-		}
 		var err error
-		if msg.goalObjective {
+		if msg.queuePlaceholder != nil && e.drainCanceled() {
+			err = errDrainCanceled
+		} else if as == nil {
+			err = errTurnDetached
+		} else if msg.goalObjective {
 			state.goalControlMu.Lock()
 			state.mu.Lock()
 			detached := state.stopped || state.agentSession != as
@@ -4369,7 +4365,10 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		if first := session.FirstInput(); first != nil && first.State == "in_flight" {
 			receipt := "accepted"
 			if err != nil {
-				if errors.Is(err, errDrainCanceled) || errors.Is(err, errTurnDetached) {
+				// Only pre-send aborts (as.Send never invoked) may roll back to
+				// "pending"; post-send interrupts (errSendInterrupted) and all
+				// other errors stay "uncertain" to uphold at-most-once delivery.
+				if errors.Is(err, errDrainCanceled) || errors.Is(err, errTurnDetached) || errors.Is(err, errGoalCanceled) {
 					receipt = "pending"
 				} else {
 					receipt = "uncertain"
@@ -5708,24 +5707,37 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	// Reading a backend ID or updating a progress card may yield to
 	// /new. Fence the actual session mutation with the detach lock.
 	commitID := func(id string) bool {
+		e.interactiveMu.Lock()
 		state.mu.Lock()
-		if state.stopped || state.agentSession != turnBackend {
+		owned, stillInstalled := e.isEventTurnOwnedLocked(sessionKey, state, turnBackend, session, sessions)
+		if !owned {
 			state.mu.Unlock()
+			e.interactiveMu.Unlock()
+			if stillInstalled && !e.drainCanceled() {
+				e.cleanupInteractiveState(sessionKey, state)
+			}
+			sp.discard()
 			return false
 		}
 		prev := session.GetAgentSessionID()
 		changed := id != "" && id != ContinueSession && prev != id
+		var bindName string
 		if changed {
 			session.SetAgentSessionID(id, replyAgent.Name())
-		}
-		state.mu.Unlock()
-		if changed {
 			if prev == "" {
 				if name := session.GetName(); name != "" && name != "session" && name != "default" {
-					sessions.SetSessionName(id, name)
+					bindName = name
 				}
 			}
-			sessions.Save()
+		}
+		state.mu.Unlock()
+		e.interactiveMu.Unlock()
+		if changed {
+			if bindName != "" {
+				sessions.SetSessionName(id, bindName)
+			} else {
+				sessions.Save()
+			}
 		}
 		return true
 	}
@@ -5767,7 +5779,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 		case err := <-pendingSend:
 			pendingSend = nil
-			if errors.Is(err, errDrainCanceled) || errors.Is(err, errTurnDetached) {
+			if errors.Is(err, errDrainCanceled) || errors.Is(err, errTurnDetached) || errors.Is(err, errSendInterrupted) {
 				// Same boundary as ctx.Done / stopCh. Do not report a backend
 				// failure or drop the tail if shutdown or /new detached this turn.
 				sp.discard()
@@ -6061,13 +6073,26 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					turnErr = fmt.Errorf("%w: %s", ErrToolStepLimit, notice)
 				}
 				e.noteUserTurnCompleted(state)
+				e.interactiveMu.Lock()
 				state.mu.Lock()
-				if state.stopped || !state.toolLimitStopped || !state.rotationRecovery || state.agentSession != nil {
+				installed := e.interactiveStates[sessionKey]
+				stillInstalled := installed == state
+				activeOwned := e.isSessionActiveOwned(sessionKey, session, sessions)
+				owned := !e.drainCanceled() &&
+					(installed == nil || stillInstalled) &&
+					activeOwned &&
+					!state.stopped && state.toolLimitStopped && state.rotationRecovery && state.agentSession == nil
+				if !owned {
 					state.mu.Unlock()
+					e.interactiveMu.Unlock()
+					if stillInstalled && !e.drainCanceled() {
+						e.cleanupInteractiveState(sessionKey, state)
+					}
 					return
 				}
 				session.AddHistory("assistant", notice)
 				state.mu.Unlock()
+				e.interactiveMu.Unlock()
 				sessions.Save()
 				if streamCard == nil || streamCard.Failed() || streamCard.Finalize(e.ctx, notice) != nil {
 					sendWorkspace(p, replyCtx, notice)
@@ -6579,13 +6604,21 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			//   3. trailing marker with empty strip result   → fully silent
 			// History records the ORIGINAL baseResponse so the agent retains context of its own
 			// decision; only the outbound platform text gets rewritten/suppressed.
+			e.interactiveMu.Lock()
 			state.mu.Lock()
-			if state.stopped || state.agentSession != turnBackend {
+			owned, stillInstalled := e.isEventTurnOwnedLocked(sessionKey, state, turnBackend, session, sessions)
+			if !owned {
 				state.mu.Unlock()
+				e.interactiveMu.Unlock()
+				if stillInstalled && !e.drainCanceled() {
+					e.cleanupInteractiveState(sessionKey, state)
+				}
+				sp.discard()
 				return
 			}
 			session.AddHistory("assistant", baseResponse)
 			state.mu.Unlock()
+			e.interactiveMu.Unlock()
 			sessions.Save()
 
 			isSilent := isSilentReply(baseResponse)
@@ -6930,7 +6963,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// for the next turn instead of returning. A mode boundary must
 			// go through the outer loop, which restores before the next Send.
 			state.mu.Lock()
-			if e.drainCanceled() || state.modeOverrideActive {
+			if e.drainCanceled() || state.stopped || state.modeOverrideActive {
 				state.mu.Unlock()
 				return
 			}
@@ -7189,15 +7222,7 @@ channelClosed:
 	var commitPartial bool
 	e.interactiveMu.Lock()
 	state.mu.Lock()
-	activeOwned := true
-	if sessions != nil && !isSideInteractiveKey(sessionKey) {
-		activeKey := sessions.KeyForSession(session.ID)
-		activeOwned = activeKey != "" && sessions.LookupActive(activeKey) == session
-	}
-	stillInstalled := e.interactiveStates[sessionKey] == state &&
-		!state.stopped &&
-		state.agentSession == turnBackend
-	owned := !e.drainCanceled() && stillInstalled && activeOwned
+	owned, stillInstalled := e.isEventTurnOwnedLocked(sessionKey, state, turnBackend, session, sessions)
 	if owned {
 		state.eventsNeedResync = true
 		p = state.platform
@@ -7475,11 +7500,26 @@ func (e *Engine) beginInputMode(key string, state *interactiveState, as AgentSes
 		state.modeOverrideActive = false
 		state.mu.Unlock()
 	}
+	clearAndCheckAbort := func() error {
+		state.mu.Lock()
+		state.modeOverrideActive = false
+		detached := state.stopped || state.agentSession != as
+		state.mu.Unlock()
+		if e.drainCanceled() {
+			return errDrainCanceled
+		}
+		if detached {
+			return errTurnDetached
+		}
+		return nil
+	}
 	if scoped, ok := as.(temporaryModeSwitcher); ok {
 		if restore, ok := scoped.BeginTemporaryMode(mode); ok {
 			return func() error { restore(); clear(); return nil }, nil
 		}
-		clear()
+		if abortErr := clearAndCheckAbort(); abortErr != nil {
+			return nil, abortErr
+		}
 		if queued {
 			return nil, errors.New(e.i18n.Tf(MsgQueuedModeFailed, mode))
 		}
@@ -7515,7 +7555,9 @@ func (e *Engine) beginInputMode(key string, state *interactiveState, as AgentSes
 			return nil
 		}, nil
 	}
-	clear()
+	if abortErr := clearAndCheckAbort(); abortErr != nil {
+		return nil, abortErr
+	}
 	if queued {
 		return nil, errors.New(e.i18n.Tf(MsgQueuedModeFailed, mode))
 	}
@@ -7523,9 +7565,32 @@ func (e *Engine) beginInputMode(key string, state *interactiveState, as AgentSes
 }
 
 var (
-	errDrainCanceled = errors.New("drain canceled")
-	errTurnDetached  = errors.New("turn detached")
+	errDrainCanceled   = errors.New("drain canceled")
+	errTurnDetached    = errors.New("turn detached")
+	errSendInterrupted = errors.New("foreground send interrupted")
 )
+
+func (e *Engine) isSessionActiveOwned(interactiveKey string, session *Session, sessions *SessionManager) bool {
+	if sessions == nil || session == nil || isSideInteractiveKey(interactiveKey) {
+		return true
+	}
+	activeKey := sessions.KeyForSession(session.ID)
+	return activeKey != "" && sessions.LookupActive(activeKey) == session
+}
+
+// isEventTurnOwnedLocked checks whether an in-progress event loop still owns
+// (interactiveKey, state, backend, session). Caller must hold e.interactiveMu
+// then state.mu. Allowing installed == nil preserves direct unit tests that
+// invoke processInteractiveEvents without registering in e.interactiveStates;
+// in production every deletion from e.interactiveStates first sets state.stopped,
+// clears state.agentSession, or cancels e.ctx.
+func (e *Engine) isEventTurnOwnedLocked(interactiveKey string, state *interactiveState, backend AgentSession, session *Session, sessions *SessionManager) (owned bool, stillInstalled bool) {
+	installed := e.interactiveStates[interactiveKey]
+	stillInstalled = installed == state && !state.stopped && state.agentSession == backend
+	notReplaced := (installed == nil || installed == state) && !state.stopped && state.agentSession == backend
+	owned = !e.drainCanceled() && notReplaced && e.isSessionActiveOwned(interactiveKey, session, sessions)
+	return owned, stillInstalled
+}
 
 // commitForegroundTurn is the single atomic commit point for a foreground turn
 // to mutate the logical Session (deferred session ID reset/publication and user
@@ -7561,11 +7626,7 @@ func (e *Engine) commitForegroundTurn(
 	bindName := ""
 	e.interactiveMu.Lock()
 	state.mu.Lock()
-	activeOwned := true
-	if sessions != nil && !isSideInteractiveKey(interactiveKey) {
-		activeKey := sessions.KeyForSession(session.ID)
-		activeOwned = activeKey != "" && sessions.LookupActive(activeKey) == session
-	}
+	activeOwned := e.isSessionActiveOwned(interactiveKey, session, sessions)
 	stillInstalled := e.interactiveStates[interactiveKey] == state &&
 		!state.stopped &&
 		state.agentSession == backend
@@ -7678,6 +7739,11 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 				"session", sessionKey,
 				"dropped", droppedStale,
 			)
+		}
+		if state.stopped {
+			state.mu.Unlock()
+			e.rotationMu.Unlock()
+			return false
 		}
 		if e.drainCanceled() || len(state.pendingMessages) == 0 {
 			session.Unlock()
