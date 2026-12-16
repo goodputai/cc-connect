@@ -459,3 +459,84 @@ func TestNotifyParentThreadStartResponseBindsThreadIDBeforeNotifications(t *test
 	s.handleNotification("turn/completed", []byte(parentEnd))
 	checkParentAnswer(t, s)
 }
+
+func TestNotifyParentV2NestedErrorAndFailedTurnCompleted(t *testing.T) {
+	t.Run("v2-nested-error-flushes-goal-notice-and-releases-turn", func(t *testing.T) {
+		s := &appServerSession{
+			events: make(chan core.Event, 16),
+		}
+		s.threadID.Store("parent")
+		s.handleNotification("turn/started", json.RawMessage(`{"threadId":"parent","turn":{"id":"p1"}}`))
+		s.handleNotification("thread/goal/updated", json.RawMessage(`{"threadId":"parent","turnId":"p1","goal":{"threadId":"parent","objective":"ship fix","status":"usageLimited","tokensUsed":42}}`))
+		// Foreign v2 nested error must be ignored.
+		s.handleNotification("error", json.RawMessage(`{"threadId":"child","turnId":"c1","willRetry":false,"error":{"message":"child rate limit"}}`))
+		// Retriable parent v2 nested error must be ignored.
+		s.handleNotification("error", json.RawMessage(`{"threadId":"parent","turnId":"p1","willRetry":true,"error":{"message":"transient"}}`))
+		if s.currentTurn != "p1" || len(s.events) != 0 {
+			t.Fatalf("unexpected state before terminal error: turn=%q events=%d", s.currentTurn, len(s.events))
+		}
+		// Terminal Codex v2 nested error must flush goal notice first, then emit EventError and release p1.
+		s.handleNotification("error", json.RawMessage(`{"threadId":"parent","turnId":"p1","willRetry":false,"error":{"message":"usage limit reached","codexErrorInfo":"usageLimitExceeded"}}`))
+		// Late failed turn/completed for p1 must be ignored (no duplicate EventError or empty EventResult).
+		s.handleNotification("turn/completed", json.RawMessage(`{"threadId":"parent","turn":{"id":"p1","status":"failed","error":{"message":"usage limit reached"}}}`))
+
+		if s.currentTurn != "" {
+			t.Fatalf("currentTurn = %q, want empty after v2 nested error", s.currentTurn)
+		}
+		var evs []core.Event
+		for len(s.events) > 0 {
+			evs = append(evs, <-s.events)
+		}
+		if len(evs) != 2 {
+			t.Fatalf("events = %#v, want [goal notice, EventError]", evs)
+		}
+		if evs[0].Type != core.EventGoal || !strings.Contains(evs[0].Content, "usage") {
+			t.Fatalf("first event = %#v, want flushed goal notice before EventError", evs[0])
+		}
+		if evs[1].Type != core.EventError || evs[1].Error == nil || evs[1].Error.Error() != "usage limit reached" {
+			t.Fatalf("second event = %#v, want EventError(usage limit reached)", evs[1])
+		}
+		// Subsequent turn starts cleanly without conflicting turn id.
+		if started, conflict := s.beginTurn("p2"); !started || conflict {
+			t.Fatalf("beginTurn(p2) = (%v, %v), want (true, false)", started, conflict)
+		}
+	})
+
+	t.Run("turn-completed-failed-without-prior-error", func(t *testing.T) {
+		s := &appServerSession{
+			events: make(chan core.Event, 16),
+		}
+		s.threadID.Store("parent")
+		s.handleNotification("turn/started", json.RawMessage(`{"threadId":"parent","turn":{"id":"p1"}}`))
+		s.handleNotification("turn/completed", json.RawMessage(`{"threadId":"parent","turn":{"id":"p1","status":"failed","error":{"message":"turn aborted"}}}`))
+		if s.currentTurn != "" {
+			t.Fatalf("currentTurn = %q, want empty", s.currentTurn)
+		}
+		var evs []core.Event
+		for len(s.events) > 0 {
+			evs = append(evs, <-s.events)
+		}
+		if len(evs) != 1 || evs[0].Type != core.EventError || evs[0].Error == nil || evs[0].Error.Error() != "turn aborted" {
+			t.Fatalf("events = %#v, want single EventError(turn aborted) without empty EventResult", evs)
+		}
+	})
+
+	t.Run("stale-completed-turn-cannot-overwrite-later-goal", func(t *testing.T) {
+		s := &appServerSession{
+			events: make(chan core.Event, 16),
+		}
+		s.threadID.Store("parent")
+		s.handleNotification("turn/started", json.RawMessage(`{"threadId":"parent","turn":{"id":"p1"}}`))
+		s.handleNotification("turn/completed", json.RawMessage(`{"threadId":"parent","turn":{"id":"p1","status":"completed"}}`))
+		s.handleNotification("turn/started", json.RawMessage(`{"threadId":"parent","turn":{"id":"p2"}}`))
+		s.handleNotification("turn/completed", json.RawMessage(`{"threadId":"parent","turn":{"id":"p2","status":"completed"}}`))
+		s.handleNotification("thread/goal/updated", json.RawMessage(`{"threadId":"parent","turnId":"p2","goal":{"threadId":"parent","objective":"latest","status":"complete","tokensUsed":20}}`))
+		s.handleNotification("thread/goal/updated", json.RawMessage(`{"threadId":"parent","turnId":"p1","goal":{"threadId":"parent","objective":"stale","status":"active","tokensUsed":5}}`))
+		s.goalMu.Lock()
+		gotObj, gotStatus := s.goalObjective, s.goalStatus
+		s.goalMu.Unlock()
+		if gotObj != "latest" || gotStatus != "complete" {
+			t.Fatalf("stale p1 goal overwrote p2: objective=%q status=%q", gotObj, gotStatus)
+		}
+	})
+}

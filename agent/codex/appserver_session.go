@@ -121,6 +121,18 @@ type errorNotification struct {
 	TurnID    string `json:"turnId"`
 	WillRetry bool   `json:"willRetry"`
 	Message   string `json:"message"`
+	Error     *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func (n errorNotification) errorMessage() string {
+	if n.Error != nil {
+		if msg := strings.TrimSpace(n.Error.Message); msg != "" {
+			return msg
+		}
+	}
+	return strings.TrimSpace(n.Message)
 }
 
 type appServerRateLimitsResponse struct {
@@ -234,6 +246,7 @@ type appServerSession struct {
 	pendingMsgs            []string
 	currentTurn            string
 	completedTurns         map[string]struct{} // session-local IDs only, guarded by stateMu
+	lastCompletedTurn      string              // most recently completed/failed turn for post-turn goal notices
 	lastNativeTurnActivity time.Time           // guarded by stateMu; also refreshed by a new goal
 	preambleSent           bool
 
@@ -1326,8 +1339,7 @@ func (s *appServerSession) ownsOrCompletedTurn(threadID, turnID string) bool {
 	if s.currentTurn != "" {
 		return false
 	}
-	_, done := s.completedTurns[turnID]
-	return done
+	return turnID == s.lastCompletedTurn
 }
 
 func (s *appServerSession) ownsServerRequest(threadID, turnID string) bool {
@@ -1369,6 +1381,7 @@ func (s *appServerSession) failTurn(turnID string) bool {
 		s.completedTurns = make(map[string]struct{})
 	}
 	s.completedTurns[s.currentTurn] = struct{}{}
+	s.lastCompletedTurn = s.currentTurn
 	s.currentTurn = ""
 	s.pendingMsgs = s.pendingMsgs[:0]
 	s.lastTurnCompletedAt = time.Now()
@@ -1442,6 +1455,22 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 		if json.Unmarshal(paramsRaw, &notif) != nil || !s.ownsTurn(notif.ThreadID, notif.Turn.ID) {
 			return
 		}
+		if strings.EqualFold(strings.TrimSpace(notif.Turn.Status), "failed") {
+			msg := "codex turn failed"
+			if notif.Turn.Error != nil && strings.TrimSpace(notif.Turn.Error.Message) != "" {
+				msg = strings.TrimSpace(notif.Turn.Error.Message)
+			}
+			cleared := s.failTurn(notif.Turn.ID)
+			if cleared {
+				s.flushGoalNotice(false)
+			}
+			s.emitError(fmt.Errorf("%s", msg))
+			if cleared {
+				s.signalDeferredMessages()
+				s.notifyWorkStateChanged()
+			}
+			return
+		}
 		s.completeTurn()
 
 	case "thread/status/changed":
@@ -1496,7 +1525,11 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 
 	case "error":
 		var notif errorNotification
-		if json.Unmarshal(paramsRaw, &notif) != nil || notif.WillRetry || strings.TrimSpace(notif.Message) == "" {
+		if json.Unmarshal(paramsRaw, &notif) != nil || notif.WillRetry {
+			return
+		}
+		msg := notif.errorMessage()
+		if msg == "" {
 			return
 		}
 		turnID := strings.TrimSpace(notif.TurnID)
@@ -1508,7 +1541,10 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 			return
 		}
 		cleared := s.failTurn(turnID)
-		s.emitError(fmt.Errorf("%s", notif.Message))
+		if cleared {
+			s.flushGoalNotice(false)
+		}
+		s.emitError(fmt.Errorf("%s", msg))
 		if cleared {
 			s.signalDeferredMessages()
 			s.notifyWorkStateChanged()
@@ -1873,6 +1909,7 @@ func (s *appServerSession) completeTurn() {
 		s.completedTurns = make(map[string]struct{})
 	}
 	s.completedTurns[s.currentTurn] = struct{}{}
+	s.lastCompletedTurn = s.currentTurn
 	s.currentTurn = ""
 	s.turnCompletions++
 	s.lastTurnCompletedAt = time.Now()
@@ -2309,6 +2346,8 @@ func (s *appServerSession) writeRequest(v any, id int64, call pendingRPC) error 
 		case !time.Now().Before(req.deadline):
 			err = context.DeadlineExceeded
 		}
+	} else if s.ctx != nil && s.ctx.Err() != nil {
+		err = s.ctx.Err()
 	}
 	s.procMu.Unlock()
 	if id != 0 {
