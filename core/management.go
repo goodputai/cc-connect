@@ -651,7 +651,10 @@ func (m *ManagementServer) handleProjectDetail(w http.ResponseWriter, r *http.Re
 
 		e.interactiveMu.Lock()
 		keys := make([]string, 0, len(e.interactiveStates))
-		for k := range e.interactiveStates {
+		for k, state := range e.interactiveStates {
+			if state == nil || state.isPushSealedTombstone() {
+				continue
+			}
 			keys = append(keys, k)
 		}
 		e.interactiveMu.Unlock()

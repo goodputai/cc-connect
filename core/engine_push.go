@@ -134,8 +134,12 @@ func (e *Engine) rememberTurnSession(state *interactiveState, backend AgentSessi
 		return false
 	}
 	old := session.GetAgentSessionID()
+	agentName := e.agent.Name()
+	if state.agent != nil {
+		agentName = state.agent.Name()
+	}
 	if old != id {
-		session.SetAgentSessionID(id, e.agent.Name())
+		session.SetAgentSessionID(id, agentName)
 	}
 	state.mu.Unlock()
 	if old == "" {
@@ -183,7 +187,7 @@ func (e *Engine) pushInProgress(key string, owner *Session) bool {
 		return true
 	}
 	return state.logicalSessionID == owner.ID &&
-		(state.pushRecovery || (state.pushDrain && (state.stopped || state.push == nil))) && owner.Busy()
+		(state.pushRecovery || state.pushSealed || (state.pushDrain && (state.stopped || state.push == nil))) && owner.Busy()
 }
 
 // Called under interactiveMu and state.mu. An in-flight drain still owns
@@ -195,7 +199,7 @@ func (e *Engine) sealPushLocked(key string, state *interactiveState) bool {
 	}
 	state.markStoppedLocked()
 	e.interactiveStates[key] = &interactiveState{
-		stopped: true, pushDrain: true, pushSealed: true, logicalSessionID: state.logicalSessionID,
+		stopped: true, pushSealed: true, logicalSessionID: state.logicalSessionID,
 		platform: state.platform, replyCtx: state.replyCtx, agent: state.agent,
 		rotationRouteKey: state.rotationRouteKey, workspaceDir: state.workspaceDir,
 	}
@@ -208,7 +212,7 @@ func (e *Engine) sealPushLocked(key string, state *interactiveState) bool {
 func (s *interactiveState) replaceablePushSeal() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.pushSealed && s.stopped && !s.pushRecovery && s.agentSession == nil && len(s.pendingMessages) == 0
+	return s.pushSealed && s.stopped && !s.pushRecovery && !s.pushDrain && s.pushOwner == nil && s.agentSession == nil && len(s.pendingMessages) == 0
 }
 
 func (s *interactiveState) isPushSealedTombstone() bool {

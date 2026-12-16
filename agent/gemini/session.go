@@ -486,10 +486,12 @@ func (gs *geminiSession) closeWithin(timeout time.Duration) error {
 		gs.wg.Wait()
 		close(done)
 	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case <-done:
 		gs.closeEventsOnce.Do(func() { close(gs.events) })
-	case <-time.After(timeout):
+	case <-timer.C:
 		slog.Warn("geminiSession: close timed out, abandoning wg.Wait")
 		return fmt.Errorf("gemini: process did not exit within %v", timeout)
 	}

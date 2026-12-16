@@ -1491,7 +1491,7 @@ func (e *Engine) ActiveSessionKeys() []string {
 	defer e.interactiveMu.Unlock()
 	var keys []string
 	for key, state := range e.interactiveStates {
-		if state.platform != nil {
+		if state != nil && state.platform != nil && !state.isPushSealedTombstone() {
 			keys = append(keys, key)
 		}
 	}
@@ -4419,7 +4419,7 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 	}
 	existing.mu.Lock()
 	newState.goalSeq = existing.goalSeq
-	if len(existing.pendingMessages) > 0 {
+	if !existing.pushSealed && len(existing.pendingMessages) > 0 {
 		newState.pendingMessages = existing.pendingMessages
 		existing.pendingMessages = nil
 	}
@@ -7037,12 +7037,35 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 					resetPresentation(p, replyCtx)
 
+					oldPushes := pushes
+					retryPushes := make(chan pushRequest, 1)
+					pushes = retryPushes
+					var rejected pushRequest
+					state.mu.Lock()
+					state.push = retryPushes
+					state.pushSending = true
+					select {
+					case rejected = <-oldPushes:
+					default:
+					}
+					state.mu.Unlock()
+					if rejected.platform != nil {
+						e.reply(rejected.platform, rejected.replyCtx, e.i18n.T(MsgPushUnavailable))
+					}
 					retrySend := make(chan error, 1)
 					pendingSend = retrySend
 					turnBackend = fresh
 					events = fresh.Events()
 					go func() {
-						retrySend <- sendForegroundMessage(state, fresh, prompt, msgID, input.images, input.files)
+						err := sendForegroundMessage(state, fresh, prompt, msgID, input.images, input.files)
+						if err == nil {
+							state.mu.Lock()
+							if state.push == retryPushes {
+								state.pushSending = false
+							}
+							state.mu.Unlock()
+						}
+						retrySend <- err
 					}()
 					continue
 				} else {
@@ -7460,17 +7483,27 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 		if as == nil || !as.Alive() {
 			wasPush := state.pushDrain || state.pushRecovery
-			state.pushDrain = false
-			state.pushRecovery = false
-			state.pushOwner = nil
 			if wasPush {
 				state.agentSession = nil
 				state.markStoppedLocked()
 				state.pushSealed = true
+				state.push = nil
+				state.pushSending = false
 			}
 			state.mu.Unlock()
 			e.send(queued.platform, queued.replyCtx, fmt.Sprintf(e.i18n.T(MsgError), "agent session ended"))
 			e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent session ended"))
+			if wasPush {
+				e.rotationMu.Lock()
+				state.mu.Lock()
+				state.pushDrain = false
+				state.pushRecovery = false
+				state.pushOwner = nil
+				session.Unlock()
+				state.mu.Unlock()
+				e.rotationMu.Unlock()
+				return true
+			}
 			return false
 		}
 		state.mu.Unlock()

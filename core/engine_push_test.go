@@ -1435,3 +1435,133 @@ func TestPushDrainDeadBackendClearsPushState(t *testing.T) {
 		t.Fatalf("idle /stop after dead drain = %q, want MsgNoExecution", got)
 	}
 }
+
+func TestPushDrainDeadBackendBlocksSwitchAndRotationDuringNotice(t *testing.T) {
+	e, p, a, send, release := pushEnv(t, "dead")
+	hold, blocked, resume := pushGate()
+	defer resume()
+	p.beforeSend = func(rc any, content string) {
+		if rc == "B" && strings.Contains(content, "agent session ended") {
+			hold()
+		}
+	}
+
+	send("A")
+	tfNext(t, &a.tfAgent, "A")
+	old := e.sessions.LookupActive(pushKey)
+	send("B")
+	send("C")
+	send("/push")
+	pushAwait(t, a.closing)
+	release()
+	pushAwait(t, blocked)
+
+	// While reporting dead-backend failure for B, C is still queued and old still holds the lock:
+	// 1) ScheduleRotation on old must see pushInProgress (ErrRotationStale).
+	if _, err := e.ScheduleRotation(RotateRequest{SessionKey: pushKey, ExpectedSessionID: old.ID, RequestID: "during-dead-notice", Handoff: "next"}); !errors.Is(err, ErrRotationStale) {
+		t.Fatalf("ScheduleRotation during dead-drain notice err = %v, want ErrRotationStale", err)
+	}
+	// 2) Management switch to S2 + message D must be refused with MsgPushConflict and never steal C.
+	next := e.sessions.NewSession(pushKey, "next-during-dead")
+	p.clearSent()
+	send("D")
+	if got := strings.Join(p.getSent(), " "); !strings.Contains(got, e.i18n.T(MsgPushConflict)) {
+		t.Fatalf("message to switched session during dead-drain notice = %q, want MsgPushConflict", got)
+	}
+	select {
+	case st := <-a.started:
+		t.Fatalf("switched session must not start or steal queued input, got %q", st.prompt)
+	default:
+	}
+
+	resume()
+	tfWait(t, func() bool { return !old.Busy() })
+	if next.HistoryLen() != 0 {
+		t.Fatalf("switched session received leaked history: %v", next.GetHistory(0))
+	}
+	if !strings.Contains(strings.Join(p.getSent(), " "), "agent session ended") {
+		t.Fatalf("expected C dropped notice, got %v", p.getSent())
+	}
+}
+
+func TestPushSealedTombstoneCleanupAndActiveKeys(t *testing.T) {
+	e, _, a, send, release := pushEnv(t, "")
+	send("A")
+	tfNext(t, &a.tfAgent, "A")
+	old := e.sessions.LookupActive(pushKey)
+	send("B")
+	send("/push")
+	pushAwait(t, a.closing)
+	send("/stop")
+	release()
+	tfWait(t, func() bool { return !old.Busy() })
+
+	// 1) Engine.ActiveSessionKeys must exclude sealed tombstones.
+	if keys := e.ActiveSessionKeys(); len(keys) != 0 {
+		t.Fatalf("ActiveSessionKeys() leaked sealed tombstone: %v", keys)
+	}
+	// 2) Management GET /api/v1/projects/{name} active_session_keys must exclude sealed tombstones.
+	ms := &ManagementServer{engines: map[string]*Engine{"push": e}}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/projects/push", nil)
+	rec := httptest.NewRecorder()
+	ms.handleProjectRoutes(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/projects/push status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var proj struct {
+		Data struct {
+			ActiveSessionKeys []string `json:"active_session_keys"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &proj); err != nil {
+		t.Fatalf("decode project detail: %v (%s)", err, rec.Body.String())
+	}
+	if len(proj.Data.ActiveSessionKeys) != 0 {
+		t.Fatalf("project detail active_session_keys leaked sealed tombstone: %v", proj.Data.ActiveSessionKeys)
+	}
+	// 3) Subsequent /new (cleanupInteractiveState) must delete the tombstone instead of self-replicating.
+	send("/new")
+	e.interactiveMu.Lock()
+	remaining := e.interactiveStates[pushKey]
+	e.interactiveMu.Unlock()
+	if remaining != nil {
+		t.Fatalf("cleanupInteractiveState(/new) failed to delete sealed tombstone: %+v", remaining)
+	}
+	// Fresh session works normally after cleanup.
+	send("E")
+	tfNext(t, &a.tfAgent, "E").s.finish("ok-e")
+	qxIdle(t, e, pushKey)
+}
+
+func TestPushUnavailableDuringHistoryRecoveryRetrySend(t *testing.T) {
+	e, p, a, send, release := pushEnv(t, "")
+	release()
+	hold, blocked, resume := pushGate()
+	defer resume()
+	a.beforeSend = func(text, _ string) {
+		if strings.Contains(text, "A") && text != "A" {
+			// History recovery handoff prompt on the fresh backend.
+			hold()
+		}
+	}
+
+	send("A")
+	first := tfNext(t, &a.tfAgent, "A")
+	send("B")
+	// Trigger ErrAgentHistoryRejected so engine spawns fresh backend and blocks in retrySend.
+	first.s.events <- Event{Type: EventError, Error: ErrAgentHistoryRejected}
+	pushAwait(t, blocked)
+
+	p.clearSent()
+	send("/push")
+	got := strings.Join(p.getSent(), " ")
+	if !strings.Contains(got, e.i18n.T(MsgPushUnavailable)) || strings.Contains(got, e.i18n.T(MsgPushRequested)) {
+		t.Fatalf("/push during history recovery retrySend = %q, want MsgPushUnavailable", got)
+	}
+
+	resume()
+	retry := <-a.started
+	retry.s.finish("recovered-a")
+	tfNext(t, &a.tfAgent, "B").s.finish("ok-b")
+	qxIdle(t, e, pushKey)
+}
