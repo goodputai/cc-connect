@@ -178,6 +178,11 @@ const (
 	MsgTurnFailedNotice          MsgKey = "turn_failed_notice"
 	MsgSessionCancelled          MsgKey = "session_cancelled"
 	MsgNoExecution               MsgKey = "no_execution"
+	MsgPushConflict              MsgKey = "push_conflict"
+	MsgPushFailed                MsgKey = "push_failed"
+	MsgPushUnavailable           MsgKey = "push_unavailable"
+	MsgPushRequested             MsgKey = "push_requested"
+	MsgPushEmpty                 MsgKey = "push_empty"
 	MsgPreviousProcessing        MsgKey = "previous_processing"
 	MsgQueueFull                 MsgKey = "queue_full"
 	MsgMessageQueued             MsgKey = "message_queued"
@@ -525,14 +530,16 @@ const (
 
 	MsgCommandTimeout MsgKey = "command_timeout"
 
-	MsgBannedWordBlocked MsgKey = "banned_word_blocked"
-	MsgCommandDisabled   MsgKey = "command_disabled"
-	MsgAdminRequired     MsgKey = "admin_required"
-	MsgRateLimited       MsgKey = "rate_limited"
-	MsgPsSent            MsgKey = "ps_sent"
-	MsgPsSendFailed      MsgKey = "ps_send_failed"
-	MsgPsEmpty           MsgKey = "ps_empty"
-	MsgPsNoSession       MsgKey = "ps_no_session"
+	MsgBannedWordBlocked     MsgKey = "banned_word_blocked"
+	MsgCommandDisabled       MsgKey = "command_disabled"
+	MsgAdminRequired         MsgKey = "admin_required"
+	MsgRateLimited           MsgKey = "rate_limited"
+	MsgPsSent                MsgKey = "ps_sent"
+	MsgPsSendFailed          MsgKey = "ps_send_failed"
+	MsgPsEmpty               MsgKey = "ps_empty"
+	MsgPermissionUnavailable MsgKey = "permission_unavailable"
+	MsgPsDuringPush          MsgKey = "ps_during_push"
+	MsgPsNoSession           MsgKey = "ps_no_session"
 
 	MsgWhoamiTitle     MsgKey = "whoami_title"
 	MsgWhoamiCardTitle MsgKey = "whoami_card_title"
@@ -582,6 +589,7 @@ const (
 	MsgBuiltinCmdQuiet     MsgKey = "quiet"
 	MsgBuiltinCmdCompress  MsgKey = "compress"
 	MsgBuiltinCmdStop      MsgKey = "stop"
+	MsgBuiltinCmdPush      MsgKey = "push"
 	MsgBuiltinCmdCron      MsgKey = "cron"
 	MsgBuiltinCmdCommands  MsgKey = "commands"
 	MsgBuiltinCmdAlias     MsgKey = "alias"
@@ -768,6 +776,41 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "會話已取消。可以繼續新的對話。",
 		LangJapanese:           "セッションをキャンセルしました。新しい指示を受け付けます。",
 		LangSpanish:            "Sesion cancelada. Listo para nuevas instrucciones.",
+	},
+	MsgPushEmpty: {
+		LangEnglish:            "No messages are queued in this session.",
+		LangChinese:            "当前会话没有排队消息。",
+		LangTraditionalChinese: "目前工作階段沒有排隊訊息。",
+		LangJapanese:           "このセッションに待機中のメッセージはありません。",
+		LangSpanish:            "No hay mensajes en cola en esta sesión.",
+	},
+	MsgPushRequested: {
+		LangEnglish:            "Requested an interruption to process queued messages in order.",
+		LangChinese:            "已请求中断当前回合，接下来按顺序处理排队消息。",
+		LangTraditionalChinese: "已要求中斷目前回合，接著依序處理佇列訊息。",
+		LangJapanese:           "現在の処理の中断を要求しました。待機中のメッセージを順に処理します。",
+		LangSpanish:            "Se ha solicitado interrumpir el turno para procesar los mensajes en orden.",
+	},
+	MsgPushUnavailable: {
+		LangEnglish:            "Cannot interrupt this turn with /push. Queued messages will keep their place.",
+		LangChinese:            "当前回合暂时不能用 /push 中断，排队消息会保留。",
+		LangTraditionalChinese: "目前回合暫時無法使用 /push 中斷，排隊訊息會保留。",
+		LangJapanese:           "現在の処理は /push で中断できません。待機中のメッセージはそのままです。",
+		LangSpanish:            "No se puede interrumpir este turno con /push. Se conserva la cola.",
+	},
+	MsgPushConflict: {
+		LangEnglish:            "Another session is processing queued messages. This message was not sent. Please resend it later.",
+		LangChinese:            "另一会话正在处理排队消息。此消息未发送，请稍后重发。",
+		LangTraditionalChinese: "另一工作階段正在處理佇列訊息。此訊息未傳送，請稍後重傳。",
+		LangJapanese:           "別のセッションで待機中のメッセージを処理しています。このメッセージは送信されませんでした。後でもう一度送信してください。",
+		LangSpanish:            "Otra sesión está procesando mensajes en cola. Este mensaje no se ha enviado. Vuelve a enviarlo más tarde.",
+	},
+	MsgPushFailed: {
+		LangEnglish:            "Could not restart the agent. This queued message was not sent. Please resend it.",
+		LangChinese:            "无法重新启动 agent，这条排队消息未发送，请重发。",
+		LangTraditionalChinese: "無法重新啟動 agent，這則排隊訊息未送出，請重傳。",
+		LangJapanese:           "エージェントを再起動できませんでした。このメッセージを再送してください。",
+		LangSpanish:            "No se pudo reiniciar el agente. Este mensaje no se envió. Vuelve a enviarlo.",
 	},
 	MsgNoExecution: {
 		LangEnglish:            "No execution in progress.",
@@ -1078,6 +1121,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/shell [--timeout <sec>] <command>\n  Run a shell command and return the output (! prefix shortcut: !cmd)\n\n" +
 			"/show <ref>\n  View a file, directory, or code snippet by reference\n\n" +
 			"/dir [path|reset]\n  Show, switch, or reset agent working directory\n\n" +
+			"/push\n  Interrupt this turn and process queued messages\n\n" +
 			"/stop\n  Stop current execution\n\n" +
 			"/cron [add|list|exec|del|enable|disable]\n  Manage scheduled tasks\n\n" +
 			"/timer [add|list|del|mute|unmute]\n  Manage one-shot timers\n\n" +
@@ -1122,6 +1166,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/shell [--timeout <秒>] <命令>\n  执行 Shell 命令并返回结果（快捷方式：!命令）\n\n" +
 			"/show <引用>\n  按引用查看文件、目录或代码片段\n\n" +
 			"/dir [路径|reset]\n  查看、切换或重置 Agent 工作目录\n\n" +
+			"/push\n  中断当前回合，按顺序处理排队消息\n\n" +
 			"/stop\n  停止当前执行\n\n" +
 			"/cron [add|list|exec|del|enable|disable]\n  管理定时任务\n\n" +
 			"/timer [add|list|del|mute|unmute]\n  管理一次性定时器\n\n" +
@@ -1165,6 +1210,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/tts [always|voice_only]\n  查看/切換語音合成模式\n\n" +
 			"/shell [--timeout <秒>] <命令>\n  執行 Shell 命令並返回結果（快捷方式：!命令）\n\n" +
 			"/dir [路徑|reset]\n  查看、切換或重置 Agent 工作目錄\n\n" +
+			"/push\n  中斷目前回合，依序處理佇列訊息\n\n" +
 			"/stop\n  停止當前執行\n\n" +
 			"/cron [add|list|exec|del|enable|disable]\n  管理定時任務\n\n" +
 			"/timer [add|list|del|mute|unmute]\n  管理一次性定時器\n\n" +
@@ -1207,6 +1253,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/tts [always|voice_only]\n  音声合成モードの表示/切り替え\n\n" +
 			"/shell [--timeout <秒>] <コマンド>\n  シェルコマンドを実行して結果を返す（ショートカット：!コマンド）\n\n" +
 			"/dir [パス|reset]\n  エージェントの作業ディレクトリを表示/切り替え/リセット\n\n" +
+			"/push\n  現在の処理を中断して待機中のメッセージを順に処理\n\n" +
 			"/stop\n  現在の実行を停止\n\n" +
 			"/cron [add|list|exec|del|enable|disable]\n  スケジュールタスク管理\n\n" +
 			"/timer [add|list|del|mute|unmute]\n  ワンショットタイマー管理\n\n" +
@@ -1249,6 +1296,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/tts [always|voice_only]\n  Ver/cambiar modo de síntesis de voz\n\n" +
 			"/shell [--timeout <seg>] <comando>\n  Ejecutar un comando shell y devolver la salida (atajo: !comando)\n\n" +
 			"/dir [ruta|reset]\n  Ver, cambiar o restablecer el directorio de trabajo del agente\n\n" +
+			"/push\n  Interrumpir el turno y procesar los mensajes en cola\n\n" +
 			"/stop\n  Detener ejecución actual\n\n" +
 			"/cron [add|list|exec|del|enable|disable]\n  Gestionar tareas programadas\n\n" +
 			"/timer [add|list|del|mute|unmute]\n  Gestionar temporizadores de uso único\n\n" +
@@ -1375,6 +1423,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/alias [add|del] — Command aliases\n" +
 			"/skills — List agent skills\n" +
 			"/compress — Compress context\n" +
+			"/push — Interrupt this turn and process queued messages\n" +
 			"/stop — Stop current execution",
 		LangChinese: "**工具与自动化**\n" +
 			"/shell <命令> — 执行 Shell 命令（!快捷方式）\n" +
@@ -1386,6 +1435,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/alias [add|del] — 命令别名\n" +
 			"/skills — 列出 Agent Skills\n" +
 			"/compress — 压缩上下文\n" +
+			"/push — 中断当前回合，按顺序处理排队消息\n" +
 			"/stop — 停止当前执行",
 		LangTraditionalChinese: "**工具與自動化**\n" +
 			"/shell <命令> — 執行 Shell 命令（!快捷方式）\n" +
@@ -1397,6 +1447,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/alias [add|del] — 命令別名\n" +
 			"/skills — 列出 Agent Skills\n" +
 			"/compress — 壓縮上下文\n" +
+			"/push — 中斷目前回合，依序處理佇列訊息\n" +
 			"/stop — 停止當前執行",
 		LangJapanese: "**ツール・自動化**\n" +
 			"/shell <コマンド> — シェルコマンド実行（!ショートカット）\n" +
@@ -1408,6 +1459,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/alias [add|del] — コマンドエイリアス\n" +
 			"/skills — エージェントスキル一覧\n" +
 			"/compress — コンテキスト圧縮\n" +
+			"/push — 現在の処理を中断して待機中のメッセージを順に処理\n" +
 			"/stop — 現在の実行を停止",
 		LangSpanish: "**Herramientas y automatización**\n" +
 			"/shell <comando> — Ejecutar comando shell (! atajo)\n" +
@@ -1419,6 +1471,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/alias [add|del] — Alias de comandos\n" +
 			"/skills — Listar skills del agente\n" +
 			"/compress — Comprimir contexto\n" +
+			"/push — Interrumpir el turno y procesar los mensajes en cola\n" +
 			"/stop — Detener ejecución actual",
 	},
 	MsgHelpSystemSection: {
@@ -3478,6 +3531,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "使い方：`/ps <メッセージ>`",
 		LangSpanish:            "Uso: `/ps <mensaje>`",
 	},
+	MsgPermissionUnavailable: {
+		LangEnglish:            "This prompt is no longer accepting answers. Your message was not sent. Please resend it if needed.",
+		LangChinese:            "这项请求已不再接收回答。本条消息未发送，如有需要请重发。",
+		LangTraditionalChinese: "這項請求已不再接收回答。本則訊息未送出，如有需要請重新傳送。",
+		LangJapanese:           "この質問は回答の受付を終了しました。メッセージは送信されていません。必要であれば再送してください。",
+		LangSpanish:            "Esta solicitud ya no acepta respuestas. El mensaje no se envió. Vuelve a enviarlo si es necesario.",
+	},
+	MsgPsDuringPush: {
+		LangEnglish:            "Cannot send a supplement while /push is processing the queue. Please retry later.",
+		LangChinese:            "/push 正在处理队列，暂时无法补充消息，请稍后重试。",
+		LangTraditionalChinese: "/push 正在處理佇列，暫時無法補充訊息，請稍後再試。",
+		LangJapanese:           "/push の処理中は補足を送信できません。後でもう一度お試しください。",
+		LangSpanish:            "No se pueden enviar mensajes adicionales mientras /push procesa la cola. Inténtalo más tarde.",
+	},
 	MsgPsNoSession: {
 		LangEnglish:            "No task is currently running.",
 		LangChinese:            "当前没有正在执行的任务。",
@@ -3769,6 +3836,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "壓縮會話上下文",
 		LangJapanese:           "会話コンテキストを圧縮",
 		LangSpanish:            "Comprimir contexto de conversación",
+	},
+	MsgBuiltinCmdPush: {
+		LangEnglish:            "Interrupt this turn and process queued messages",
+		LangChinese:            "中断当前回合，按顺序处理排队消息",
+		LangTraditionalChinese: "中斷目前回合，依序處理佇列訊息",
+		LangJapanese:           "現在の処理を中断して待機中のメッセージを順に処理",
+		LangSpanish:            "Interrumpir el turno y procesar los mensajes en cola",
 	},
 	MsgBuiltinCmdStop: {
 		LangEnglish:            "Stop current execution",

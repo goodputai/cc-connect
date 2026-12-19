@@ -201,6 +201,9 @@ func (x *queueExecutor) stopSession(ctx context.Context, req queueSessionStopReq
 			return false
 		}
 		if req.Preempt {
+			if state.pushRecovery || state.pushDrain || state.pushSealed || state.psSending != 0 {
+				return false
+			}
 			if !isPreemptibleDirectTurnSource(session.queueTurnSource) || state.logicalSessionID != session.ID || session.directPreemptDone != nil {
 				return false
 			}

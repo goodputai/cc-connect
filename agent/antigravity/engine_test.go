@@ -398,3 +398,24 @@ func TestAntigravityEngine_SignatureRecoveryGuards(t *testing.T) {
 		})
 	}
 }
+
+func TestAntigravityEngine_PushResumesQueuedInput(t *testing.T) {
+	h := newAgyEngineTest(t, "AGY_RELEASE_FILE="+filepath.Join(t.TempDir(), "hold"))
+	const key = "agy-test:group:user"
+	h.message(key, "STOP-TEST")
+	old := h.started(t)
+	deadline := time.Now().Add(4 * time.Second)
+	for old.CurrentSessionID() == "" {
+		if time.Now().After(deadline) {
+			t.Fatal("agent did not publish a conversation")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	h.message(key, "next task")
+	h.reply(t, "message received")
+	h.message(key, "/push")
+	next := h.started(t)
+	assertAgyClosed(t, old)
+	assertAgyResumed(t, old, next)
+	h.reply(t, "OK-1")
+}

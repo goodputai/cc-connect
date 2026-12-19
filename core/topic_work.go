@@ -176,7 +176,7 @@ func isTopicControlCommand(text string) bool {
 	}
 	id := matchPrefix(strings.ToLower(strings.TrimPrefix(parts[0], "/")), builtinCommands)
 	switch id {
-	case "new", "list", "switch", "name", "current", "status", "usage", "history", "allow", "model", "reasoning", "mode", "lang", "quiet", "provider", "memory", "stop", "cancel", "help", "version", "commands", "skills", "config", "doctor", "upgrade", "restart", "alias", "delete", "bind", "search", "show", "dir", "tts", "workspace", "whoami", "web", "ps", "diff":
+	case "new", "list", "switch", "name", "current", "status", "usage", "history", "allow", "model", "reasoning", "mode", "lang", "quiet", "provider", "memory", "stop", "push", "cancel", "help", "version", "commands", "skills", "config", "doctor", "upgrade", "restart", "alias", "delete", "bind", "search", "show", "dir", "tts", "workspace", "whoami", "web", "ps", "diff":
 		return true
 	case "goal":
 		return len(parts) == 1 || (len(parts) == 2 && (strings.EqualFold(parts[1], "clear") || strings.EqualFold(parts[1], "status")))

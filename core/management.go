@@ -651,7 +651,10 @@ func (m *ManagementServer) handleProjectDetail(w http.ResponseWriter, r *http.Re
 
 		e.interactiveMu.Lock()
 		keys := make([]string, 0, len(e.interactiveStates))
-		for k := range e.interactiveStates {
+		for k, state := range e.interactiveStates {
+			if state == nil || state.isPushSealedTombstone() {
+				continue
+			}
 			keys = append(keys, k)
 		}
 		e.interactiveMu.Unlock()
@@ -928,6 +931,9 @@ func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.
 		activeKeys := make(map[string]string) // sessionKey → platform
 		e.interactiveMu.Lock()
 		for key, state := range e.interactiveStates {
+			if state == nil || state.isPushSealedTombstone() {
+				continue
+			}
 			pName := ""
 			if state.platform != nil {
 				pName = state.platform.Name()
@@ -1052,7 +1058,10 @@ func (m *ManagementServer) handleProjectSessionDetail(w http.ResponseWriter, r *
 		sessionKey := idToKey[s.ID]
 
 		e.interactiveMu.Lock()
-		_, live := e.interactiveStates[sessionKey]
+		state, live := e.interactiveStates[sessionKey]
+		if live && (state == nil || state.isPushSealedTombstone()) {
+			live = false
+		}
 		e.interactiveMu.Unlock()
 
 		s.mu.Lock()

@@ -1285,7 +1285,7 @@ func TestQueueDirectPreemptRebaseGuards(t *testing.T) {
 			UserID:     "timer",
 			Content:    "queued timer",
 			ReplyCtx:   "ctx",
-		}, iKey)
+		}, iKey, nil)
 		if resTimer != busyQueueQueued {
 			t.Fatalf("queue timer = %v, want busyQueueQueued", resTimer)
 		}
@@ -1340,7 +1340,7 @@ func TestQueueDirectPreemptRebaseGuards(t *testing.T) {
 			UserID:     "ou_real_human",
 			Content:    "stop and look here",
 			ReplyCtx:   "ctx",
-		}, iKey)
+		}, iKey, nil)
 		if resHuman != busyQueueQueued {
 			t.Fatalf("queue human = %v, want busyQueueQueued", resHuman)
 		}

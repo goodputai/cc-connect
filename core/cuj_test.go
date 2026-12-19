@@ -2026,7 +2026,9 @@ func TestCUJ_H2_TwoPlatformsConcurrentNoBleed(t *testing.T) {
 				userB++
 			}
 		}
-		if userA >= 5 && userB >= 5 {
+		// Queued input is recorded before the reply and its final disk save.
+		// Keep the temporary session store until both foreground drains finish.
+		if userA >= 5 && userB >= 5 && !e.sessions.GetOrCreateActive("platA:userA").Busy() && !e.sessions.GetOrCreateActive("platB:userB").Busy() {
 			break
 		}
 		select {
@@ -2794,4 +2796,22 @@ func TestCUJ_Q1_ManualStopCancelsQueueOrder(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A backend without live steering is still working when the user changes priorities.
+func TestCUJ_C7_PushQueuedMessages(t *testing.T) {
+	e, p, a := tfEnv(t, 1)
+	tfSend(e, p, "", "slow task")
+	tfNext(t, a, "slow task")
+	tfSend(e, p, "", "urgent change")
+	tfSend(e, p, "", "then verify")
+	tfSend(e, p, "", "/push")
+	tfNext(t, a, "urgent change").s.finish("change-applied")
+	tfNext(t, a, "then verify").s.finish("verification-complete")
+	tfWait(t, func() bool { return tfSaw(p, "verification-complete") })
+	got := strings.Join(p.getSent(), "\n")
+	if strings.Count(got, "change-applied") != 1 || strings.Count(got, "verification-complete") != 1 || strings.Index(got, "change-applied") > strings.Index(got, "verification-complete") || !strings.Contains(got, "interrupt") {
+		t.Fatalf("unexpected replies: %s", got)
+	}
+	qxIdle(t, e, "test:chat:commander")
 }
