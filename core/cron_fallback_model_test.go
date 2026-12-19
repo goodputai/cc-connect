@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -12,6 +13,16 @@ import (
 const cronFallbackModelOnlineErr = `antigravity: invalid model selection (--model "gemini-4-neon-high" --effort ""): model gemini-4-neon-high is not recognized as a known model or custom model in settings`
 
 const cronFallbackModelOnlineErrWithList = cronFallbackModelOnlineErr + "\nAvailable models:\n  Gemini 4 Hydrogen (High)\n  Gemini 4 Neon (High on 12-19)"
+
+func cronFallbackModelRealLongErr() string {
+	var b strings.Builder
+	b.WriteString(cronFallbackModelOnlineErr)
+	b.WriteString("\nAvailable models:")
+	for i := 1; i <= 23; i++ {
+		fmt.Fprintf(&b, "\n  Gemini 4 Candidate-%02d (High) [preview]", i)
+	}
+	return b.String()
+}
 
 func TestCronFallbackModelReasonClassification(t *testing.T) {
 	cases := []struct {
@@ -60,6 +71,34 @@ func TestCronFallbackModelReasonClassification(t *testing.T) {
 			name:       "cascade_timeout_exact",
 			reason:     "agent_error",
 			detail:     "timeout waiting for cascade to start running",
+			wantReason: queueReasonModelUnavailable,
+			wantOK:     true,
+		},
+		{
+			name:       "cascade_timeout_with_context_deadline_exceeded",
+			reason:     "agent_error",
+			detail:     "antigravity: timeout waiting for cascade to start running: context deadline exceeded",
+			wantReason: queueReasonModelUnavailable,
+			wantOK:     true,
+		},
+		{
+			name:       "cascade_timeout_with_60s",
+			reason:     "agent_error",
+			detail:     "timeout waiting for cascade to start running (60s)",
+			wantReason: queueReasonModelUnavailable,
+			wantOK:     true,
+		},
+		{
+			name:       "cascade_timeout_desc_prefix",
+			reason:     "agent_error",
+			detail:     "desc = timeout waiting for cascade to start running",
+			wantReason: queueReasonModelUnavailable,
+			wantOK:     true,
+		},
+		{
+			name:       "cascade_timeout_multiline_stderr",
+			reason:     "agent_error",
+			detail:     "Error: timeout waiting for cascade to start running\n[bili] exited with code 1",
 			wantReason: queueReasonModelUnavailable,
 			wantOK:     true,
 		},
@@ -118,6 +157,27 @@ func TestCronFallbackModelReasonClassification(t *testing.T) {
 			detail:     "",
 			wantReason: "",
 			wantOK:     false,
+		},
+		{
+			name:       "negative_agent_process_exited_body_mentions_invalid_model_selection",
+			reason:     "agent_process_exited",
+			detail:     "The log said invalid model selection in antigravity; here is the report",
+			wantReason: "",
+			wantOK:     false,
+		},
+		{
+			name:       "negative_agent_process_exited_body_mentions_cascade_timeout",
+			reason:     "agent_process_exited",
+			detail:     "Earlier we saw timeout waiting for cascade to start running and retried",
+			wantReason: "",
+			wantOK:     false,
+		},
+		{
+			name:       "positive_agent_process_exited_empty_detail",
+			reason:     "agent_process_exited",
+			detail:     "",
+			wantReason: queueReasonEmptyResponse,
+			wantOK:     true,
 		},
 		{
 			name:       "priority_bot_not_in_chat_reason",
@@ -306,21 +366,134 @@ func TestCronFallbackModelExhaustedAndHalted(t *testing.T) {
 	})
 }
 
-func TestCronFallbackModelEngineEventErrorClassification(t *testing.T) {
+func TestCronFallbackModelCompactDetail(t *testing.T) {
+	longSingleLine := cronFallbackModelOnlineErr + ": " + strings.Repeat("detail-padding ", 40)
+	beforeLogs := strings.Repeat("worker: ordinary log line before failure\n", 12)
+	afterLogs := strings.Repeat("worker: ordinary log line after failure\n", 12)
+	placeholderLine := "unknown model key MODEL_PLACEHOLDER_M532: model not found"
+	tailTimeout := strings.Repeat("worker: ordinary log line before timeout\n", 12) +
+		"antigravity: timeout waiting for cascade to start running (60s)"
+
 	cases := []struct {
-		name       string
-		errMsg     string
-		wantReason string
+		name         string
+		errText      string
+		wantContains string
+		wantLenGT    int
 	}{
 		{
-			name:       "invalid_model_selection_maps_to_model_unavailable",
-			errMsg:     cronFallbackModelOnlineErr,
-			wantReason: queueReasonModelUnavailable,
+			name:         "real_23_line_available_models_error",
+			errText:      cronFallbackModelRealLongErr(),
+			wantContains: "invalid model selection",
+			wantLenGT:    finalReplyTailRunes,
 		},
 		{
-			name:       "ordinary_error_stays_agent_error",
-			errMsg:     "agent exploded unexpectedly",
-			wantReason: "agent_error",
+			name:         "single_long_invalid_model_selection_line",
+			errText:      longSingleLine,
+			wantContains: "invalid model selection",
+			wantLenGT:    finalReplyTailRunes,
+		},
+		{
+			name:         "middle_placeholder_line_with_long_logs_before_and_after",
+			errText:      beforeLogs + placeholderLine + "\n" + afterLogs,
+			wantContains: "unknown model key MODEL_PLACEHOLDER_M532: model not found",
+			wantLenGT:    finalReplyTailRunes,
+		},
+		{
+			name:         "long_log_tail_cascade_timeout",
+			errText:      tailTimeout,
+			wantContains: "timeout waiting for cascade to start running",
+			wantLenGT:    finalReplyTailRunes,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := len([]rune(tc.errText)); got <= tc.wantLenGT {
+				t.Fatalf("test fixture too short: %d runes, want > %d", got, tc.wantLenGT)
+			}
+			compact := compactModelUnavailableDetail(tc.errText)
+			if !strings.Contains(compact, tc.wantContains) {
+				t.Fatalf("compactModelUnavailableDetail lost key error %q: %q", tc.wantContains, compact)
+			}
+			if !isModelUnavailableText(compact) {
+				t.Fatalf("compactModelUnavailableDetail output not classified as model_unavailable: %q", compact)
+			}
+			tail := finalReplyTail(compact)
+			if !strings.Contains(tail, tc.wantContains) || !isModelUnavailableText(tail) {
+				t.Fatalf("finalReplyTail(compact) lost key error %q: %q", tc.wantContains, tail)
+			}
+		})
+	}
+
+	t.Run("short_single_line_preserved_verbatim", func(t *testing.T) {
+		if got := compactModelUnavailableDetail(cronFallbackModelOnlineErr); got != cronFallbackModelOnlineErr {
+			t.Fatalf("short error changed: %q", got)
+		}
+	})
+}
+
+func TestCronFallbackModelNonCronItemDoesNotSwitch(t *testing.T) {
+	e := newFBEnv(t)
+	req := cronFallbackReq("cron:daily-bug-scan:20261212T0020")
+	req.FallbackExecutors = nil
+	res, code, err := e.c.enqueue(req)
+	if err != nil || code != http.StatusCreated {
+		t.Fatalf("enqueue: HTTP %d err=%v", code, err)
+	}
+	e.c.step(context.Background())
+	if got := e.sentInstances(); len(got) != 1 || got[0] != "ser7" {
+		t.Fatalf("initial dispatch = %v, want [ser7]", got)
+	}
+	e.finish(res.ID, queueReportFailed, queueReasonModelUnavailable, cronFallbackModelOnlineErr)
+	e.c.step(context.Background())
+
+	if got := e.sentInstances(); len(got) != 1 {
+		t.Fatalf("non-fallback item must not be redispatched: dispatched=%v", got)
+	}
+	it := e.c.lookup(res.ID)
+	if it.Executor != nil || it.LastError != queueReasonModelUnavailable {
+		t.Fatalf("unexpected non-fallback failure state: exec=%+v lastError=%q", it.Executor, it.LastError)
+	}
+	if it.FallbackAlert != "" || len(it.FallbackHistory) != 0 || len(e.alerts) != 0 || len(e.notes) != 0 {
+		t.Fatalf("non-fallback item must not emit fallback alerts: alert=%q history=%+v alerts=%+v notes=%+v",
+			it.FallbackAlert, it.FallbackHistory, e.alerts, e.notes)
+	}
+}
+
+func TestCronFallbackModelEngineEventErrorClassification(t *testing.T) {
+	realLongErr := cronFallbackModelRealLongErr()
+	cases := []struct {
+		name             string
+		errMsg           string
+		wantReason       string
+		wantTailExact    bool
+		wantTailContains string
+		wantTailAbsent   string
+	}{
+		{
+			name:          "invalid_model_selection_short_maps_to_model_unavailable",
+			errMsg:        cronFallbackModelOnlineErr,
+			wantReason:    queueReasonModelUnavailable,
+			wantTailExact: true,
+		},
+		{
+			name:             "real_long_available_models_error_keeps_first_line",
+			errMsg:           realLongErr,
+			wantReason:       queueReasonModelUnavailable,
+			wantTailContains: "invalid model selection",
+			wantTailAbsent:   "Available models",
+		},
+		{
+			name:          "quota_beats_model_unavailable",
+			errMsg:        "API Error: 429 Individual quota reached: " + cronFallbackModelOnlineErr,
+			wantReason:    queueReasonQuotaExceeded,
+			wantTailExact: true,
+		},
+		{
+			name:          "ordinary_error_stays_agent_error",
+			errMsg:        "agent exploded unexpectedly",
+			wantReason:    "agent_error",
+			wantTailExact: true,
 		},
 	}
 
@@ -359,8 +532,17 @@ func TestCronFallbackModelEngineEventErrorClassification(t *testing.T) {
 						if report.body.Status != queueReportFailed || report.body.Reason != tc.wantReason {
 							t.Fatalf("finished report status=%q reason=%q, want failed/%q", report.body.Status, report.body.Reason, tc.wantReason)
 						}
-						if report.body.Tail != tc.errMsg {
+						if tc.wantTailExact && report.body.Tail != tc.errMsg {
 							t.Fatalf("finished report tail=%q, want original error %q", report.body.Tail, tc.errMsg)
+						}
+						if tc.wantTailContains != "" && !strings.Contains(report.body.Tail, tc.wantTailContains) {
+							t.Fatalf("finished report tail=%q, want contains %q", report.body.Tail, tc.wantTailContains)
+						}
+						if tc.wantTailAbsent != "" && strings.Contains(report.body.Tail, tc.wantTailAbsent) {
+							t.Fatalf("finished report tail=%q, want absent %q", report.body.Tail, tc.wantTailAbsent)
+						}
+						if len([]rune(report.body.Tail)) > finalReplyTailRunes {
+							t.Fatalf("finished report tail length %d exceeds %d", len([]rune(report.body.Tail)), finalReplyTailRunes)
 						}
 					}
 				case <-ctx.Done():

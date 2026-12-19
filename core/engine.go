@@ -6765,15 +6765,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if event.Error != nil {
 				errMsg := event.Error.Error()
 				if queueTurn != nil {
-					reason := "agent_error"
+					reason, reportDetail := "agent_error", errMsg
 					if isBotNotInChatText(errMsg) {
 						reason = queueReasonBotNotInChat
 					} else if isQuotaOrRateLimitText(errMsg) {
 						reason = queueReasonQuotaExceeded
 					} else if isModelUnavailableText(errMsg) {
 						reason = queueReasonModelUnavailable
+						reportDetail = compactModelUnavailableDetail(errMsg)
 					}
-					queueTurn.finish(queueReportFailed, reason, errMsg)
+					queueTurn.finish(queueReportFailed, reason, reportDetail)
 				}
 				slog.Error("agent error", "error", event.Error)
 				e.hooks.Emit(HookEvent{

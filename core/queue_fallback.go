@@ -236,20 +236,30 @@ func isEmptyResponseText(text string) bool {
 
 func isModelUnavailableText(text string) bool {
 	lower := strings.ToLower(strings.TrimSpace(text))
-	if lower == "" {
-		return false
+	return strings.Contains(lower, "invalid model selection") ||
+		strings.Contains(lower, "is not recognized as a known model or custom model in settings") ||
+		(strings.Contains(lower, "unknown model key model_placeholder_") && strings.Contains(lower, "model not found")) ||
+		strings.Contains(lower, "timeout waiting for cascade to start running")
+}
+
+func compactModelUnavailableDetail(text string) string {
+	s := strings.TrimSpace(text)
+	if idx := strings.Index(strings.ToLower(s), "\navailable models:"); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
 	}
-	if strings.Contains(lower, "invalid model selection") ||
-		strings.Contains(lower, "is not recognized as a known model or custom model in settings") {
-		return true
+	if len([]rune(s)) <= finalReplyTailRunes || isModelUnavailableText(finalReplyTail(s)) {
+		return s
 	}
-	if strings.Contains(lower, "unknown model key model_placeholder_") &&
-		strings.Contains(lower, "model not found") {
-		return true
+	for _, line := range strings.Split(s, "\n") {
+		if line = strings.TrimSpace(line); isModelUnavailableText(line) {
+			s = line
+			break
+		}
 	}
-	msg := strings.TrimSuffix(lower, ".")
-	return msg == "timeout waiting for cascade to start running" ||
-		strings.HasSuffix(msg, ": timeout waiting for cascade to start running")
+	if r := []rune(s); len(r) > finalReplyTailRunes {
+		return string(r[:finalReplyTailRunes])
+	}
+	return s
 }
 
 // cronFallbackReason classifies a failure reason/detail into a canonical fallback
@@ -258,6 +268,11 @@ func cronFallbackReason(reason, detail string) (string, bool) {
 	r := strings.TrimSpace(reason)
 	rLower := strings.ToLower(r)
 	switch {
+	case rLower == "agent_process_exited":
+		if strings.TrimSpace(detail) == "" {
+			return queueReasonEmptyResponse, true
+		}
+		return "", false
 	case rLower == queueReasonBotNotInChat || isBotNotInChatText(r) || isBotNotInChatText(detail):
 		return queueReasonBotNotInChat, true
 	case rLower == queueReasonQuotaExceeded || strings.HasPrefix(rLower, queueReasonQuotaExceeded+":") ||
@@ -268,8 +283,6 @@ func cronFallbackReason(reason, detail string) (string, bool) {
 		isModelUnavailableText(r) || isModelUnavailableText(detail):
 		return queueReasonModelUnavailable, true
 	case isEmptyResponseText(r) || isEmptyResponseText(detail):
-		return queueReasonEmptyResponse, true
-	case rLower == "agent_process_exited" && strings.TrimSpace(detail) == "":
 		return queueReasonEmptyResponse, true
 	case rLower == queueReasonExecutorUnavail ||
 		rLower == "dispatch_failed" ||
