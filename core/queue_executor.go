@@ -364,9 +364,8 @@ func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManag
 	}
 	state := e.interactiveStates[key]
 	if state == nil {
-		e.ensureInteractiveStateForQueueingLocked(key, p, replyCtx)
+		e.ensureInteractiveStateForQueueingLocked(key, p, replyCtx, active)
 		state = e.interactiveStates[key]
-		state.logicalSessionID = active.ID
 		return state, http.StatusAccepted, nil
 	}
 	state.mu.Lock()

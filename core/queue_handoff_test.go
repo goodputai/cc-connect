@@ -1730,7 +1730,6 @@ func TestDeleteByIDBlocksCommitIDAndEventResult(t *testing.T) {
 	}
 }
 
-
 type qxGated230002Platform struct {
 	*tqPlatform
 	mu        sync.Mutex
@@ -1762,9 +1761,9 @@ func TestQueueExecutorFastFail230002HotDoesNotBlockReporting(t *testing.T) {
 			base := &tqPlatform{&tfPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, limit: 4}}
 			gp := &qxGated230002Platform{
 				tqPlatform: base,
-				entered:  make(chan struct{}),
-				release:  make(chan struct{}),
-				sendErr:  feishuErr,
+				entered:    make(chan struct{}),
+				release:    make(chan struct{}),
+				sendErr:    feishuErr,
 			}
 
 			blockStart := make(chan struct{})
@@ -1892,5 +1891,98 @@ func TestQueueExecutorFastFail230002HotDoesNotBlockReporting(t *testing.T) {
 				qxUntil(t, func() bool { return !active.Busy() })
 			}
 		})
+	}
+}
+
+// A hot drain recovering an empty rotation reservation must stay in recovery
+// even if a concurrent /goal clear empties the queue after the async drain
+// passed its ownership check. The pending rotation must complete instead of
+// being marked FAILED and later arrivals must not be dropped as ended.
+func TestFinishHotDrainConcurrentGoalClearRecovery(t *testing.T) {
+	e, p, a := qxEnv(t)
+	s := e.sessions.GetOrCreateActive(qxRoute)
+	if !s.TryLock() {
+		t.Fatal("busy")
+	}
+	goal := &qxQueuedGoalBackend{goalTestSession: &goalTestSession{queuingAgentSession: newQueuingSession("main")}}
+	e.agent = &qxGoalAgent{tfAgent: a, primary: goal}
+	st := &interactiveState{
+		platform:         p,
+		replyCtx:         tfContext{"chat", "", "root"},
+		rotationRecovery: true,
+		logicalSessionID: s.ID,
+		agent:            e.agent,
+		rotationRouteKey: qxRoute,
+		eventsNeedResync: true,
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[qxRoute] = st
+	e.interactiveMu.Unlock()
+	tfSend(e, p.tfPlatform, "", "/goal OLD")
+	st.mu.Lock()
+	queued := len(st.pendingMessages)
+	st.mu.Unlock()
+	if queued != 1 {
+		t.Fatalf("goal not queued: %d", queued)
+	}
+	op, err := e.ScheduleRotation(RotateRequest{
+		Project:           "test",
+		SessionKey:        qxRoute,
+		ExpectedSessionID: s.ID,
+		RequestID:         "hot-drain-goal-clear",
+		Handoff:           "HANDOFF-NEXT",
+	})
+	if err != nil || op.Status != "SCHEDULED" {
+		t.Fatalf("ScheduleRotation: status=%q err=%v", op.Status, err)
+	}
+
+	// Hold rotationMu so the async drain stops after its first ownership
+	// check. /goal clear empties the queue before finishHotDrain inspects
+	// state, the exact window where recovery used to look like a dead turn.
+	e.rotationMu.Lock()
+	go e.drainOrphanedQueueMode(s, e.sessions, qxRoute, e.agent, "", true)
+	qxWaitCallers(t, "drainOrphanedQueueMode", 1)
+	tfSend(e, p.tfPlatform, "", "/goal clear")
+	st.mu.Lock()
+	remaining := len(st.pendingMessages)
+	st.mu.Unlock()
+	if remaining != 0 {
+		e.rotationMu.Unlock()
+		t.Fatalf("goal clear left %d queued messages", remaining)
+	}
+	if !tfSaw(p.tfPlatform, e.i18n.Tf(MsgDeferredQueueCleared, 1)) {
+		e.rotationMu.Unlock()
+		t.Fatalf("clear reply missing: %q", p.getSent())
+	}
+	e.rotationMu.Unlock()
+
+	qxUntil(t, func() bool {
+		op, err := e.sessions.Rotation("hot-drain-goal-clear")
+		return err == nil && op.Status != "SCHEDULED"
+	})
+	final, err := e.sessions.Rotation("hot-drain-goal-clear")
+	if err != nil {
+		t.Fatalf("rotation receipt: %v", err)
+	}
+	if final.Status != "SWITCHED" {
+		t.Fatalf("rotation status=%q err=%q, want SWITCHED", final.Status, final.Error)
+	}
+	if _, pending := e.sessions.PendingRotation(qxRoute, s.ID); pending {
+		t.Fatal("rotation still pending after recovery drain")
+	}
+	if tfSaw(p.tfPlatform, "agent session ended") {
+		t.Fatalf("recovery turn dropped with agent session ended: %q", p.getSent())
+	}
+
+	handoff := tfNext(t, a, "HANDOFF-NEXT")
+	tfSend(e, p.tfPlatform, "", "AFTER-CLEAR")
+	handoff.s.finish("HANDOFF-DONE")
+	tfNext(t, a, "AFTER-CLEAR").s.finish("AFTER-DONE")
+	qxUntil(t, func() bool {
+		cur := e.sessions.LookupActive(qxRoute)
+		return cur != nil && cur.ID != s.ID && !cur.Busy() && !s.Busy()
+	})
+	if tfSaw(p.tfPlatform, "agent session ended") {
+		t.Fatalf("later message dropped with agent session ended: %q", p.getSent())
 	}
 }

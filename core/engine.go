@@ -3223,7 +3223,7 @@ sessionLocked:
 			session.UnlockWithoutUpdate()
 			return
 		}
-		e.reserveInputLocked(interactiveKey, p, msg)
+		e.reserveInputLocked(interactiveKey, p, msg, session)
 		e.interactiveMu.Unlock()
 	}
 	// Record that a real user message is being processed. This keeps
@@ -3463,7 +3463,7 @@ func (e *Engine) tryLockSessionForQueueing(session *Session, sessions *SessionMa
 	current := e.interactiveStates[interactiveKey]
 	locked := (current == nil || !current.isStopped()) && session.TryLock()
 	if locked {
-		e.reserveInputLocked(interactiveKey, p, msg)
+		e.reserveInputLocked(interactiveKey, p, msg, session)
 	}
 	e.interactiveMu.Unlock()
 	e.rotationMu.Unlock()
@@ -3473,9 +3473,17 @@ func (e *Engine) tryLockSessionForQueueing(session *Session, sessions *SessionMa
 // Bind even a warm input to its exact generation. OnAccepted and a visible
 // prompt copy can run concurrently with /new, before startup checks the map.
 // Caller holds interactiveMu and the session reservation.
-func (e *Engine) reserveInputLocked(key string, p Platform, msg *Message) {
-	e.ensureInteractiveStateForQueueingLocked(key, p, msg.ReplyCtx)
-	msg.queuePlaceholder = e.interactiveStates[key]
+func (e *Engine) reserveInputLocked(key string, p Platform, msg *Message, active *Session) {
+	e.ensureInteractiveStateForQueueingLocked(key, p, msg.ReplyCtx, active)
+	state := e.interactiveStates[key]
+	if state != nil && active != nil {
+		state.mu.Lock()
+		if state.logicalSessionID == "" {
+			state.logicalSessionID = active.ID
+		}
+		state.mu.Unlock()
+	}
+	msg.queuePlaceholder = state
 	e.cancelAgentSessionIdleClose(msg.queuePlaceholder)
 }
 
@@ -3487,17 +3495,21 @@ func (e *Engine) reserveInputLocked(key string, p Platform, msg *Message) {
 func (e *Engine) ensureInteractiveStateForQueueing(key string, p Platform, replyCtx any) {
 	e.interactiveMu.Lock()
 	defer e.interactiveMu.Unlock()
-	e.ensureInteractiveStateForQueueingLocked(key, p, replyCtx)
+	e.ensureInteractiveStateForQueueingLocked(key, p, replyCtx, nil)
 }
 
-func (e *Engine) ensureInteractiveStateForQueueingLocked(key string, p Platform, replyCtx any) {
+func (e *Engine) ensureInteractiveStateForQueueingLocked(key string, p Platform, replyCtx any, active *Session) {
 	if e.interactiveStates[key] == nil {
-		e.interactiveStates[key] = &interactiveState{
+		state := &interactiveState{
 			placeholder:      true,
 			platform:         p,
 			replyCtx:         replyCtx,
 			eventsNeedResync: true,
 		}
+		if active != nil {
+			state.logicalSessionID = active.ID
+		}
+		e.interactiveStates[key] = state
 	}
 }
 
@@ -3540,7 +3552,7 @@ func (e *Engine) retryReleasedQueue(session *Session, sm *SessionManager, key st
 	}
 	acquired := session.TryLock()
 	if acquired {
-		e.reserveInputLocked(key, p, msg)
+		e.reserveInputLocked(key, p, msg, session)
 	}
 	e.interactiveMu.Unlock()
 	e.rotationMu.Unlock()
@@ -3595,7 +3607,7 @@ func (e *Engine) drainOrphanedQueueMode(session *Session, sessions *SessionManag
 		}
 	}()
 	if route == "" || sessions.LookupActive(route) != session {
-		orphan := e.detachOrphanedReservationLocked(interactiveKey, session.ID)
+		orphan := e.detachOrphanedReservationLocked(interactiveKey, session.ID, nil)
 		e.interactiveMu.Unlock()
 		if orphan != nil && !asyncWork {
 			e.cleanupInteractiveState(interactiveKey, orphan)
@@ -3683,7 +3695,7 @@ func (e *Engine) drainOrphanedQueueMode(session *Session, sessions *SessionManag
 			return
 		}
 		currentBackend := state.agentSession
-		currentRecovering := state.rotationRecovery && len(state.pendingMessages) > 0
+		currentRecovering := state.rotationRecovery
 		state.mu.Unlock()
 
 		// A dead process whose queue was retained for --resume is recovered by
@@ -3711,7 +3723,7 @@ func (e *Engine) drainOrphanedQueueMode(session *Session, sessions *SessionManag
 		currentRoute := sessions.KeyForSession(session.ID)
 		if currentRoute == "" || sessions.LookupActive(currentRoute) != session {
 			e.interactiveMu.Lock()
-			orphan := e.detachOrphanedReservationLocked(interactiveKey, session.ID)
+			orphan := e.detachOrphanedReservationLocked(interactiveKey, session.ID, nil)
 			e.interactiveMu.Unlock()
 			session.Unlock()
 			e.rotationMu.Unlock()
@@ -3758,11 +3770,18 @@ func (e *Engine) drainOrphanedQueueMode(session *Session, sessions *SessionManag
 	finishHotDrain()
 }
 
-// detachOrphanedReservationLocked clears patrolReserved on an inactive
-// session's interactiveState and either deletes an empty cold placeholder
-// immediately or returns the state for out-of-lock cleanup.
+// detachOrphanedReservationLocked sets the stop fence on an inactive session's
+// interactiveState and either deletes an empty cold placeholder immediately or
+// returns the state for out-of-lock cleanup. Every matched state is stopped
+// before the locks are released, so a replacement session cannot adopt it.
 // Caller holds e.interactiveMu (and optionally e.rotationMu).
-func (e *Engine) detachOrphanedReservationLocked(key, sessionID string) *interactiveState {
+//
+// expected is non-nil only on the exact-pointer path in
+// startInteractiveStateWith, where the placeholder may not have had its
+// logicalSessionID assigned yet. Every other caller passes nil and must match
+// state.logicalSessionID == sessionID strictly so a freshly-created state
+// without an ID can never be detached by mistake.
+func (e *Engine) detachOrphanedReservationLocked(key, sessionID string, expected *interactiveState) *interactiveState {
 	if e.drainCanceled() {
 		return nil
 	}
@@ -3772,18 +3791,28 @@ func (e *Engine) detachOrphanedReservationLocked(key, sessionID string) *interac
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if state.stopped || state.logicalSessionID != sessionID {
+	if state.stopped {
+		return nil
+	}
+	if expected != nil {
+		if state != expected {
+			return nil
+		}
+		if state.logicalSessionID != "" && state.logicalSessionID != sessionID {
+			return nil
+		}
+	} else if state.logicalSessionID != sessionID {
 		return nil
 	}
 	state.patrolReserved = false
+	if state.agentSessionIdleCancel != nil {
+		state.agentSessionIdleCancel()
+		state.agentSessionIdleCancel = nil
+	}
+	state.agentSessionIdleToken = 0
+	state.markStoppedLocked()
 	if state.agentSession == nil && len(state.pendingMessages) == 0 &&
 		state.unsolicitedDone == nil && state.pending == nil {
-		state.markStoppedLocked()
-		if state.agentSessionIdleCancel != nil {
-			state.agentSessionIdleCancel()
-			state.agentSessionIdleCancel = nil
-		}
-		state.agentSessionIdleToken = 0
 		delete(e.interactiveStates, key)
 		return nil
 	}
@@ -4821,15 +4850,27 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 		}
 	}()
 	e.interactiveMu.Lock()
-	defer e.interactiveMu.Unlock()
-
 	state, ok := e.interactiveStates[sessionKey]
 	// A lifecycle command may have removed the placeholder after the
 	// dequeue. Never recycle or adopt the replacement's backend or queue.
-	if expected := options.Placeholder; expected != nil &&
-		(drainCanceled() || state != expected || state.isStopped() || sessions.LookupActive(ccSessionKey) != session) {
-		return nil, nil
+	if expected := options.Placeholder; expected != nil {
+		if drainCanceled() || state != expected || state.isStopped() {
+			e.interactiveMu.Unlock()
+			return nil, nil
+		}
+		if sessions.LookupActive(ccSessionKey) != session {
+			// The reservation now belongs to an inactive session. Fence it
+			// before releasing interactiveMu, then close its backend outside
+			// all locks (no sessionSpawnMu is held on this early path).
+			orphan := e.detachOrphanedReservationLocked(sessionKey, session.ID, expected)
+			e.interactiveMu.Unlock()
+			if orphan != nil {
+				e.cleanupInteractiveState(sessionKey, orphan)
+			}
+			return nil, nil
+		}
 	}
+	defer e.interactiveMu.Unlock()
 	if options.ResumeOnly {
 		if state == nil || state != options.Expected {
 			return nil, errors.New("the stopped session is no longer active")

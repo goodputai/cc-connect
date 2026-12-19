@@ -534,7 +534,7 @@ func (e *Engine) releaseRotationReservation(session *Session, sm *SessionManager
 		var orphan *interactiveState
 		if !e.drainCanceled() {
 			e.interactiveMu.Lock()
-			orphan = e.detachOrphanedReservationLocked(key, session.ID)
+			orphan = e.detachOrphanedReservationLocked(key, session.ID, nil)
 			e.interactiveMu.Unlock()
 		}
 		session.Unlock()

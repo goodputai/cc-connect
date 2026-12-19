@@ -99,7 +99,7 @@ func TestCleanupCAS_MissingState(t *testing.T) {
 				go func() {
 					e.interactiveMu.Lock()
 					defer e.interactiveMu.Unlock()
-					e.ensureInteractiveStateForQueueingLocked(qxRoute, p, nil)
+					e.ensureInteractiveStateForQueueingLocked(qxRoute, p, nil, nil)
 					published <- e.interactiveStates[qxRoute]
 				}()
 				e.interactiveMu.Unlock()

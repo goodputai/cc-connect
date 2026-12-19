@@ -626,7 +626,6 @@ func (s *qxDeadCloseTrackSession) Close() error {
 	return s.tfSession.Close()
 }
 
-
 func TestQueueExecutorDeleteOrSwitchCleansOrphanReservation(t *testing.T) {
 	for _, kind := range []string{"hot_delete_by_id", "hot_switch_session", "cold_placeholder_delete_by_id", "release_rotation_reservation_delete_by_id"} {
 		t.Run(kind, func(t *testing.T) {
@@ -720,6 +719,371 @@ func TestQueueExecutorDeleteOrSwitchCleansOrphanReservation(t *testing.T) {
 				t.Fatalf("reserve on replacement session s2: code=%d err=%v (permanent 409 regression)", code, err)
 			}
 			s2.Unlock()
+		})
+	}
+}
+
+// While the orphan cleanup of an already-preempted s1 is blocked in the old
+// backend's Close, s2 must never adopt the fenced state, silently accept a
+// message through OnAccepted, or run s1's queued work. After cleanup finishes
+// s2 runs normally.
+func TestQueueExecutorOrphanCleanupWindowDoesNotBindReplacementSession(t *testing.T) {
+	for _, kind := range []string{"delete_by_id", "switch_session"} {
+		t.Run(kind, func(t *testing.T) {
+			e, p, a := qxEnv(t)
+			s1 := e.sessions.GetOrCreateActive(qxRoute)
+			closedCh := make(chan struct{})
+			blockClose := make(chan struct{})
+			live := &qxDeadCloseTrackSession{
+				tfSession: &tfSession{id: "hot-s1", a: a, events: make(chan Event, 4)},
+				onClose: func() {
+					close(closedCh)
+					<-blockClose
+				},
+			}
+			orphan := &interactiveState{
+				agentSession:     live,
+				agent:            a,
+				platform:         p,
+				replyCtx:         tfContext{"chat", "", "root"},
+				logicalSessionID: s1.ID,
+				patrolReserved:   true,
+				pendingMessages: []queuedMessage{{
+					platform:      p.tfPlatform,
+					replyCtx:      tfContext{"chat", "", "root"},
+					content:       "S1-QUEUED",
+					messageID:     "S1-QUEUED",
+					msgSessionKey: qxRoute,
+					msgPlatform:   "test",
+				}},
+			}
+			e.interactiveMu.Lock()
+			e.interactiveStates[qxRoute] = orphan
+			e.interactiveMu.Unlock()
+
+			var s2 *Session
+			if kind == "delete_by_id" {
+				if !e.sessions.DeleteByID(s1.ID) {
+					t.Fatal("DeleteByID failed")
+				}
+				s2 = e.sessions.GetOrCreateActive(qxRoute)
+			} else {
+				s2 = e.sessions.NewSession(qxRoute, "switched")
+				if _, err := e.sessions.SwitchSession(qxRoute, s2.ID); err != nil {
+					t.Fatalf("SwitchSession: %v", err)
+				}
+			}
+			if s2.ID == s1.ID {
+				t.Fatalf("replacement session reused id %q", s1.ID)
+			}
+
+			if !s1.TryLock() {
+				t.Fatal("lock s1")
+			}
+			go e.releaseRotationReservation(s1, e.sessions, qxRoute)
+			qxSignal(t, closedCh)
+
+			// Cleanup is now blocked inside the old backend's Close while the
+			// fenced orphan state is still registered under the route.
+			if got := qxPrimary(e); got != orphan {
+				t.Fatalf("orphan no longer registered while cleanup is in flight: %v", got)
+			}
+			orphan.mu.Lock()
+			stopped, reserved := orphan.stopped, orphan.patrolReserved
+			orphan.mu.Unlock()
+			if !stopped || reserved {
+				t.Fatalf("orphan fence: stopped=%v patrolReserved=%v", stopped, reserved)
+			}
+			if !tfSaw(p.tfPlatform, "session reset") {
+				t.Fatalf("queued s1 message was not dropped during cleanup: %q", p.getSent())
+			}
+			p.clearSent()
+
+			var accepted atomic.Int32
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				e.ReceiveMessage(p.tfPlatform, &Message{
+					Platform: "test", SessionKey: qxRoute, MessageID: "S2-LIVE", Content: "S2-LIVE",
+					UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"},
+					OnAccepted: func() { accepted.Add(1) },
+				})
+			}()
+			select {
+			case <-done:
+			case <-time.After(4 * time.Second):
+				t.Fatal("s2 message blocked during orphan cleanup window")
+			}
+			if accepted.Load() != 0 {
+				t.Fatal("s2 message accepted while the s1 orphan cleanup is in flight")
+			}
+			if !tfSaw(p.tfPlatform, e.i18n.T(MsgPreviousProcessing)) {
+				t.Fatalf("s2 replies=%q, want previous-processing", p.getSent())
+			}
+			if len(a.started) != 0 {
+				t.Fatal("s2 adopted the orphaned reservation or stole s1 queued work")
+			}
+			if s2.Busy() {
+				t.Fatal("rejected s2 message left the session locked")
+			}
+			if got := qxPrimary(e); got != orphan {
+				t.Fatalf("orphan removed before cleanup finished: %v", got)
+			}
+
+			close(blockClose)
+			qxUntil(t, func() bool {
+				return qxPrimary(e) == nil && !s1.Busy() && !live.Alive()
+			})
+
+			tfSend(e, p.tfPlatform, "", "S2-AFTER")
+			tfNext(t, a, "S2-AFTER").s.finish("S2-DONE")
+			qxUntil(t, func() bool { return !s2.Busy() })
+			if len(a.started) != 0 {
+				t.Fatal("queued s1 work was replayed on s2")
+			}
+		})
+	}
+
+	t.Run("detach_expected_strictness", func(t *testing.T) {
+		e, _, a := qxEnv(t)
+		newState := func(id string, queued bool) *interactiveState {
+			st := &interactiveState{logicalSessionID: id, patrolReserved: true, agent: a}
+			if queued {
+				st.pendingMessages = []queuedMessage{{content: "Q"}}
+			}
+			return st
+		}
+		install := func(key string, st *interactiveState) {
+			e.interactiveMu.Lock()
+			e.interactiveStates[key] = st
+			e.interactiveMu.Unlock()
+		}
+		detach := func(key, sessionID string, expected *interactiveState) *interactiveState {
+			e.interactiveMu.Lock()
+			defer e.interactiveMu.Unlock()
+			return e.detachOrphanedReservationLocked(key, sessionID, expected)
+		}
+		registered := func(key string) *interactiveState {
+			e.interactiveMu.Lock()
+			defer e.interactiveMu.Unlock()
+			return e.interactiveStates[key]
+		}
+		snapshot := func(st *interactiveState) (bool, bool) {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			return st.stopped, st.patrolReserved
+		}
+
+		// A nil expected caller must strictly match logicalSessionID: an
+		// unassigned fresh state can never be detached by another session.
+		stA := newState("", false)
+		install(qxRoute+"#a", stA)
+		if got := detach(qxRoute+"#a", "other-session", nil); got != nil {
+			t.Fatal("nil-expected detach matched an unassigned state")
+		}
+		if stopped, reserved := snapshot(stA); stopped || !reserved || registered(qxRoute+"#a") != stA {
+			t.Fatal("unassigned state was fenced by a foreign session")
+		}
+
+		// A pointer mismatch must also refuse.
+		stB := newState("sess-x", false)
+		install(qxRoute+"#b", stB)
+		if got := detach(qxRoute+"#b", "sess-x", &interactiveState{}); got != nil {
+			t.Fatal("pointer mismatch detached the registered state")
+		}
+		if stopped, reserved := snapshot(stB); stopped || !reserved || registered(qxRoute+"#b") != stB {
+			t.Fatal("pointer mismatch mutated the registered state")
+		}
+
+		// The exact expected pointer may have no logicalSessionID yet.
+		stC := newState("", false)
+		install(qxRoute+"#c", stC)
+		if got := detach(qxRoute+"#c", "sess-x", stC); got != nil {
+			t.Fatal("empty expected state should be deleted inline, not cleaned")
+		}
+		if stopped, reserved := snapshot(stC); !stopped || reserved || registered(qxRoute+"#c") != nil {
+			t.Fatal("empty expected state was not fenced and deleted")
+		}
+
+		// Expected pointer with payload is fenced and handed to cleanup.
+		stD := newState("sess-x", true)
+		install(qxRoute+"#d", stD)
+		if got := detach(qxRoute+"#d", "sess-x", stD); got != stD {
+			t.Fatalf("expected state with queued payload = %v, want state", got)
+		}
+		if stopped, reserved := snapshot(stD); !stopped || reserved || registered(qxRoute+"#d") != stD {
+			t.Fatal("expected state with payload was not fenced for cleanup")
+		}
+
+		// An assigned expected state must still match the session being detached.
+		stE := newState("other-sess", true)
+		install(qxRoute+"#e", stE)
+		if got := detach(qxRoute+"#e", "sess-x", stE); got != nil {
+			t.Fatal("expected detach ignored a mismatched logicalSessionID")
+		}
+		if stopped, reserved := snapshot(stE); stopped || !reserved || registered(qxRoute+"#e") != stE {
+			t.Fatal("mismatched expected state was mutated")
+		}
+
+		// Nil-expected strict match fences and returns a payload state.
+		stF := newState("sess-x", true)
+		install(qxRoute+"#f", stF)
+		if got := detach(qxRoute+"#f", "sess-x", nil); got != stF {
+			t.Fatalf("strict match with payload = %v, want state", got)
+		}
+		if stopped, reserved := snapshot(stF); !stopped || reserved || registered(qxRoute+"#f") != stF {
+			t.Fatal("strict matched payload state was not fenced")
+		}
+
+		// Nil-expected strict match with an empty state is deleted inline.
+		stG := newState("sess-x", false)
+		install(qxRoute+"#g", stG)
+		if got := detach(qxRoute+"#g", "sess-x", nil); got != nil {
+			t.Fatal("strict match empty state should be deleted inline")
+		}
+		if stopped, reserved := snapshot(stG); !stopped || reserved || registered(qxRoute+"#g") != nil {
+			t.Fatal("strict matched empty state was not fenced and deleted")
+		}
+	})
+}
+
+// A center queue turn with NewSession=false sends its visible prompt copy
+// before entering the placeholder start path. If DeleteByID or SwitchSession
+// replaces the main session during that window, the old reservation must be
+// fenced, its backend and queue cleaned, patrolReserved cleared, and s2 able
+// to accept immediately afterwards.
+func TestQueueExecutorNewSessionFalseDeleteOrSwitchCleansReservation(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		hot           bool
+		switchSession bool
+	}{
+		{"hot_delete_by_id", true, false},
+		{"hot_switch_session", true, true},
+		{"cold_queue_delete_by_id", false, false},
+		{"cold_queue_switch_session", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, p, a := qxEnv(t)
+			gate := &qxPromptGate{tqPlatform: p, entered: make(chan struct{}), release: make(chan struct{})}
+			e.platforms = []Platform{gate}
+			s1 := e.sessions.GetOrCreateActive(qxRoute)
+			closedCh := make(chan struct{})
+			old := &interactiveState{
+				agent:            a,
+				platform:         gate,
+				replyCtx:         tfContext{"chat", "", "root"},
+				logicalSessionID: s1.ID,
+			}
+			var live *qxDeadCloseTrackSession
+			if tc.hot {
+				live = &qxDeadCloseTrackSession{
+					tfSession: &tfSession{id: "hot-s1", a: a, events: make(chan Event, 4)},
+					onClose:   func() { close(closedCh) },
+				}
+				old.agentSession = live
+			} else {
+				old.placeholder = true
+				old.eventsNeedResync = true
+				old.pendingMessages = []queuedMessage{{
+					platform:      p.tfPlatform,
+					replyCtx:      tfContext{"chat", "", "root"},
+					content:       "COLD-Q",
+					messageID:     "COLD-Q",
+					msgSessionKey: qxRoute,
+					msgPlatform:   "test",
+				}}
+			}
+			e.interactiveMu.Lock()
+			e.interactiveStates[qxRoute] = old
+			e.interactiveMu.Unlock()
+
+			newExec := func() *queueExecutor {
+				return newQueueExecutor(&APIServer{engines: map[string]*Engine{"test": e}}, t.Context(), func(context.Context, string, string, queueTurnReport) error { return nil })
+			}
+			x := newExec()
+			_, code, err := x.accept(queueTurnRequest{
+				ItemID: "q_visible", Project: "test", SessionKey: qxRoute,
+				Prompt: "VISIBLE", Visible: true,
+			})
+			if err != nil || code != http.StatusAccepted {
+				t.Fatalf("accept: code=%d err=%v", code, err)
+			}
+			qxSignal(t, gate.entered)
+			old.mu.Lock()
+			if tc.hot {
+				if !old.patrolReserved {
+					old.mu.Unlock()
+					t.Fatal("hot reservation not marked patrolReserved on accept")
+				}
+				if old.agentSession == nil || !old.agentSession.Alive() {
+					old.mu.Unlock()
+					t.Fatal("hot backend not alive before preemption")
+				}
+			} else {
+				if old.patrolReserved {
+					old.mu.Unlock()
+					t.Fatal("cold placeholder kept patrolReserved after accept")
+				}
+				old.patrolReserved = true
+			}
+			old.mu.Unlock()
+
+			var s2 *Session
+			if tc.switchSession {
+				s2 = e.sessions.NewSession(qxRoute, "switched")
+				if _, err := e.sessions.SwitchSession(qxRoute, s2.ID); err != nil {
+					t.Fatalf("SwitchSession: %v", err)
+				}
+			} else {
+				if !e.sessions.DeleteByID(s1.ID) {
+					t.Fatal("DeleteByID failed")
+				}
+				s2 = e.sessions.GetOrCreateActive(qxRoute)
+			}
+			if s2.ID == s1.ID {
+				t.Fatalf("replacement session reused id %q", s1.ID)
+			}
+			p.clearSent()
+			close(gate.release)
+
+			if tc.hot {
+				qxSignal(t, closedCh)
+			} else {
+				qxUntil(t, func() bool { return tfSaw(p.tfPlatform, "session reset") })
+			}
+			qxUntil(t, func() bool {
+				e.interactiveMu.Lock()
+				defer e.interactiveMu.Unlock()
+				return e.interactiveStates[qxRoute] == nil
+			})
+			qxUntil(t, func() bool { return !s1.Busy() })
+			qxWaitReported(t, x)
+
+			old.mu.Lock()
+			stopped, reserved, pending, backend := old.stopped, old.patrolReserved, len(old.pendingMessages), old.agentSession
+			old.mu.Unlock()
+			if !stopped || reserved || pending != 0 || backend != nil {
+				t.Fatalf("old reservation not cleaned: stopped=%v patrolReserved=%v pending=%d backend=%v", stopped, reserved, pending, backend)
+			}
+			if tc.hot && live.Alive() {
+				t.Fatal("old backend still alive after cleanup")
+			}
+			if len(a.started) != 0 {
+				t.Fatal("orphaned visible turn started a backend")
+			}
+
+			x2 := newExec()
+			_, code, err = x2.accept(queueTurnRequest{
+				ItemID: "q_s2", Project: "test", SessionKey: qxRoute,
+				Prompt: "S2-VISIBLE",
+			})
+			if err != nil || code != http.StatusAccepted {
+				t.Fatalf("s2 accept after cleanup: code=%d err=%v (409 regression)", code, err)
+			}
+			tfNext(t, a, "S2-VISIBLE").s.finish("S2-DONE")
+			qxUntil(t, func() bool { return !s2.Busy() })
+			qxWaitReported(t, x2)
 		})
 	}
 }
