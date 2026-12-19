@@ -1401,6 +1401,14 @@ func (s *qxBlockingSendSession) Send(prompt, id string, images []ImageAttachment
 	return s.sendErr
 }
 
+type qxMidTurnBlockingSendSession struct {
+	*qxBlockingSendSession
+}
+
+func (s *qxMidTurnBlockingSendSession) SendMidTurn(prompt, messageID string, images []ImageAttachment, files []FileAttachment) error {
+	return nil
+}
+
 func TestFirstInputOutboxPostSendInterruptAndPreSendAbort(t *testing.T) {
 	t.Run("post_send_interrupt_stays_uncertain_and_silent", func(t *testing.T) {
 		e, p, a := qxEnv(t)
@@ -1427,6 +1435,9 @@ func TestFirstInputOutboxPostSendInterruptAndPreSendAbort(t *testing.T) {
 		e.interactiveStates[qxRoute] = st
 		e.interactiveMu.Unlock()
 
+		if !fresh.TryLock() {
+			t.Fatal("fresh.TryLock failed")
+		}
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -1445,18 +1456,116 @@ func TestFirstInputOutboxPostSendInterruptAndPreSendAbort(t *testing.T) {
 		close(bs.sendRelease)
 		<-done
 
-		// Wait for the concurrent send goroutine to persist the outbox receipt before
-		// asserting state and before t.TempDir cleanup tears down the sessions directory.
-		qxUntil(t, func() bool {
-			f := fresh.FirstInput()
-			return f != nil && f.State == "uncertain"
-		})
+		// Receipt must already be persisted before processInteractiveMessageWith returns and unlocks.
+		if fresh.Busy() {
+			t.Fatal("session remained locked after turn return")
+		}
+		if f := fresh.FirstInput(); f == nil || f.State != "uncertain" {
+			t.Fatalf("FirstInput immediately after return = %+v, want uncertain", f)
+		}
 		if bs.sendCount.Load() != 1 {
 			t.Fatalf("as.Send call count = %d, want 1", bs.sendCount.Load())
 		}
 		for _, sent := range p.getSent() {
 			if strings.Contains(sent, "transport closed") {
 				t.Fatalf("post-send cancel unexpectedly sent error to user: %q", sent)
+			}
+		}
+	})
+
+	t.Run("mid_turn_post_send_interrupt_returns_sentinel_and_preserves_queue", func(t *testing.T) {
+		// Direct deterministic check: MidTurnMessageSender branch must convert
+		// a post-send shutdown error into errSendInterrupted.
+		eDirect, pDirect, aDirect := qxEnv(t)
+		bsDirect := &qxMidTurnBlockingSendSession{
+			qxBlockingSendSession: &qxBlockingSendSession{
+				tfSession:   &tfSession{id: "midturn-direct", a: aDirect, events: make(chan Event, 4)},
+				sendEntered: make(chan struct{}),
+				sendRelease: make(chan struct{}),
+				sendErr:     errors.New("transport closed"),
+			},
+		}
+		stDirect := &interactiveState{
+			agentSession: bsDirect,
+			agent:        aDirect,
+			platform:     pDirect,
+			replyCtx:     "rc-midturn-direct",
+			stopCh:       make(chan struct{}),
+		}
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- eDirect.sendForegroundMessage(stDirect, bsDirect, "hello", "m-mid", nil, nil)
+		}()
+		<-bsDirect.sendEntered
+		eDirect.cancel()
+		close(bsDirect.sendRelease)
+		if err := <-errCh; !errors.Is(err, errSendInterrupted) {
+			t.Fatalf("sendForegroundMessage(MidTurnMessageSender) err = %v, want errSendInterrupted", err)
+		}
+
+		// End-to-end check: shutdown during MidTurnMessageSender.Send keeps
+		// FirstInput uncertain, stays silent, and does not drop queued messages.
+		e, p, a := qxEnv(t)
+		fresh := e.sessions.GetOrCreateActive(qxRoute)
+		fresh.SetAgentSessionID("midturn-e2e", a.Name())
+		fresh.PendingFirstInput = &FirstInput{State: "pending", Text: "handoff prompt"}
+		e.sessions.Save()
+
+		bs := &qxMidTurnBlockingSendSession{
+			qxBlockingSendSession: &qxBlockingSendSession{
+				tfSession:   &tfSession{id: "midturn-e2e", a: a, events: make(chan Event, 4)},
+				sendEntered: make(chan struct{}),
+				sendRelease: make(chan struct{}),
+				sendErr:     errors.New("transport closed"),
+			},
+		}
+		st := &interactiveState{
+			agentSession:     bs,
+			agent:            a,
+			platform:         p,
+			replyCtx:         "rc-midturn",
+			stopCh:           make(chan struct{}),
+			logicalSessionID: fresh.ID,
+			pendingMessages: []queuedMessage{
+				{platform: p, replyCtx: "rc-q", content: "KEEP_TAIL", messageID: "q1"},
+			},
+		}
+		e.interactiveMu.Lock()
+		e.interactiveStates[qxRoute] = st
+		e.interactiveMu.Unlock()
+
+		if !fresh.TryLock() {
+			t.Fatal("fresh.TryLock failed")
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			e.processInteractiveMessageWith(p, &Message{
+				SessionKey: qxRoute,
+				Platform:   p.Name(),
+				MessageID:  "m-midturn",
+				Content:    "handoff prompt",
+				ReplyCtx:   "rc-midturn",
+			}, fresh, a, e.sessions, qxRoute, "", qxRoute)
+		}()
+
+		<-bs.sendEntered
+		e.cancel()
+		close(bs.sendRelease)
+		<-done
+
+		if f := fresh.FirstInput(); f == nil || f.State != "uncertain" {
+			t.Fatalf("FirstInput immediately after return = %+v, want uncertain", f)
+		}
+		st.mu.Lock()
+		queuedLeft := len(st.pendingMessages)
+		st.mu.Unlock()
+		if queuedLeft != 1 {
+			t.Fatalf("pendingMessages len = %d, want 1 preserved", queuedLeft)
+		}
+		for _, sent := range p.getSent() {
+			if strings.Contains(sent, "transport closed") {
+				t.Fatalf("mid-turn shutdown cancel unexpectedly sent error: %q", sent)
 			}
 		}
 	})
@@ -1483,6 +1592,9 @@ func TestFirstInputOutboxPostSendInterruptAndPreSendAbort(t *testing.T) {
 		e.interactiveStates[qxRoute] = st
 		e.interactiveMu.Unlock()
 
+		if !fresh.TryLock() {
+			t.Fatal("fresh.TryLock failed")
+		}
 		// Hold goalControlMu so the send goroutine pauses AFTER SetFirstInputState("in_flight")
 		// and BEFORE any backend Send call.
 		st.goalControlMu.Lock()
@@ -1508,15 +1620,26 @@ func TestFirstInputOutboxPostSendInterruptAndPreSendAbort(t *testing.T) {
 		st.goalControlMu.Unlock()
 		<-done
 
-		// Wait for the concurrent send goroutine to persist the rolled-back receipt
-		// before t.TempDir cleanup tears down the sessions directory.
-		qxUntil(t, func() bool {
-			f := fresh.FirstInput()
-			return f != nil && f.State == "pending"
-		})
+		// Receipt rollback must be visible immediately once the turn returns and unlocks.
+		if fresh.Busy() {
+			t.Fatal("session remained locked after pre-send detach")
+		}
+		if f := fresh.FirstInput(); f == nil || f.State != "pending" {
+			t.Fatalf("FirstInput immediately after return = %+v, want pending", f)
+		}
 		if bs.sendCount.Load() != 0 {
 			t.Fatalf("as.Send should not be called after pre-send detach, got %d", bs.sendCount.Load())
 		}
+		// Remove the stopped state as /stop cleanup does, then confirm an immediate
+		// follow-up queue reservation sees "pending" (202), never stale "in_flight" (409).
+		e.interactiveMu.Lock()
+		delete(e.interactiveStates, qxRoute)
+		e.interactiveMu.Unlock()
+		_, code, err := e.reserveQueueSession(queueTurnRequest{SessionKey: qxRoute, NewSession: true}, e.sessions, fresh, p, "rc-next", qxRoute, "", queueBindingSnapshot{})
+		if err != nil || code != http.StatusAccepted {
+			t.Fatalf("immediate reserveQueueSession after pre-send detach = (%d, %v), want 202", code, err)
+		}
+		fresh.UnlockWithoutUpdate()
 	})
 }
 

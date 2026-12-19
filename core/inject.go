@@ -143,6 +143,9 @@ func (e *Engine) sendForegroundMessage(state *interactiveState, as AgentSession,
 	}
 	err := as.Send(prompt, messageID, images, files)
 	state.midTurnReady = err == nil
+	if err != nil && (e.drainCanceled() || state.stopped || state.agentSession != as) {
+		return errSendInterrupted
+	}
 	return err
 }
 

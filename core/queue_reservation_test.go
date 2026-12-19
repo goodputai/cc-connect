@@ -66,8 +66,10 @@ func TestQueueExecutorNewSessionDrainsTimersResidual(t *testing.T) {
 			}
 			var idle, reader context.Context
 			var permission *pendingPermission
+			var deadClosed chan struct{}
 			if kind == "dead_backend" {
-				old.agentSession = &tfSession{closed: true}
+				deadClosed = make(chan struct{})
+				old.agentSession = &qxDeadCloseTrackSession{tfSession: &tfSession{closed: true}, onClose: func() { close(deadClosed) }}
 				idle, old.agentSessionIdleCancel = context.WithCancel(t.Context())
 				reader, old.unsolicitedCancel = context.WithCancel(t.Context())
 				old.agentSessionIdleToken = 99
@@ -104,6 +106,13 @@ func TestQueueExecutorNewSessionDrainsTimersResidual(t *testing.T) {
 					case <-permission.Resolved:
 					default:
 						t.Fatal("unresolved permission")
+					}
+				}
+				if deadClosed != nil {
+					select {
+					case <-deadClosed:
+					case <-time.After(3 * time.Second):
+						t.Fatal("dead backend Close() was not invoked asynchronously")
 					}
 				}
 			}
@@ -602,4 +611,17 @@ func TestDrainOrphanedQueueHumanAfterRelease(t *testing.T) {
 			}
 		})
 	}
+}
+
+type qxDeadCloseTrackSession struct {
+	*tfSession
+	onClose func()
+	once    sync.Once
+}
+
+func (s *qxDeadCloseTrackSession) Close() error {
+	if s.onClose != nil {
+		s.once.Do(s.onClose)
+	}
+	return s.tfSession.Close()
 }

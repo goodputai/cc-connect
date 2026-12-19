@@ -3565,6 +3565,17 @@ func (e *Engine) idleAfterDrain(route string) {
 // to the drain loop in processInteractiveMessageWith but as a standalone
 // goroutine.
 func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, interactiveKey string, agent Agent, workspaceDir string) {
+	e.drainOrphanedQueueMode(session, sessions, interactiveKey, agent, workspaceDir, false)
+}
+
+// releaseOrDrainOrphanedQueue releases empty or detached reservations
+// synchronously so fast-fail callers see the session unlocked immediately,
+// while handing off queued turns asynchronously so reporting is never blocked.
+func (e *Engine) releaseOrDrainOrphanedQueue(session *Session, sessions *SessionManager, interactiveKey string, agent Agent, workspaceDir string) {
+	e.drainOrphanedQueueMode(session, sessions, interactiveKey, agent, workspaceDir, true)
+}
+
+func (e *Engine) drainOrphanedQueueMode(session *Session, sessions *SessionManager, interactiveKey string, agent Agent, workspaceDir string, asyncWork bool) {
 	if e.drainCanceled() {
 		session.Unlock()
 		return
@@ -3621,10 +3632,15 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 		msg := q.foregroundMessage(route)
 		msg.queuePlaceholder = state
 		delegated = true
-		e.processInteractiveMessageWith(q.platform, msg, session, agent, sessions, interactiveKey, workspaceDir, msg.SessionKey)
+		if asyncWork {
+			go e.processInteractiveMessageWith(q.platform, msg, session, agent, sessions, interactiveKey, workspaceDir, msg.SessionKey)
+		} else {
+			e.processInteractiveMessageWith(q.platform, msg, session, agent, sessions, interactiveKey, workspaceDir, msg.SessionKey)
+		}
 		return
 	}
-	recovering := state.rotationRecovery && len(state.pendingMessages) > 0
+	hasQueued := len(state.pendingMessages) > 0
+	recovering := state.rotationRecovery && hasQueued
 	rearm := state.patrolReserved && state.agentSessionIdleToken != 0
 	state.patrolReserved = false
 	if rearm {
@@ -3632,39 +3648,51 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 	}
 	state.mu.Unlock()
 	e.interactiveMu.Unlock()
-	if rearm {
-		e.scheduleAgentSessionIdleClose(interactiveKey, state)
+
+	finishHotDrain := func() {
+		if rearm {
+			e.scheduleAgentSessionIdleClose(interactiveKey, state)
+		}
+		unlocked := false
+		defer func() {
+			if !unlocked {
+				e.rotationMu.Lock()
+				if op, ok := sessions.PendingRotation(route, session.ID); ok {
+					if err := sessions.FinishRotation(op.RequestID, "FAILED", "turn ended before final reply confirmation"); err != nil {
+						slog.Error("rotation early-return receipt", "error", err)
+					}
+				}
+				session.Unlock()
+				e.rotationMu.Unlock()
+			}
+		}()
+
+		// A dead process whose queue was retained for --resume is recovered by
+		// drainPendingMessages; only drop when there is nothing to recover.
+		if !recovering && (backend == nil || !backend.Alive()) {
+			e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent session ended"))
+			return
+		}
+
+		// The unsolicited reader is (re)started here, while the session lock is
+		// held, and never after drainPendingMessages returns: by then the lock may
+		// be released and a new foreground turn may already own Events().
+		// drainPendingMessages stops the reader before each queued turn and
+		// restarts it (still locked) after each one.
+		e.restartUnsolicitedReaderIfClean(state, session, sessions, interactiveKey)
+
+		unlocked = e.drainPendingMessages(state, session, sessions, interactiveKey)
 	}
 
-	unlocked := false
-	defer func() {
-		if !unlocked {
-			e.rotationMu.Lock()
-			if op, ok := sessions.PendingRotation(route, session.ID); ok {
-				if err := sessions.FinishRotation(op.RequestID, "FAILED", "turn ended before final reply confirmation"); err != nil {
-					slog.Error("rotation early-return receipt", "error", err)
-				}
-			}
-			session.Unlock()
-			e.rotationMu.Unlock()
-		}
-	}()
-
-	// A dead process whose queue was retained for --resume is recovered by
-	// drainPendingMessages; only drop when there is nothing to recover.
-	if !recovering && (backend == nil || !backend.Alive()) {
-		e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent session ended"))
+	if asyncWork && hasQueued {
+		delegated = true
+		go func() {
+			defer e.idleAfterDrain(route)
+			finishHotDrain()
+		}()
 		return
 	}
-
-	// The unsolicited reader is (re)started here, while the session lock is
-	// held, and never after drainPendingMessages returns: by then the lock may
-	// be released and a new foreground turn may already own Events().
-	// drainPendingMessages stops the reader before each queued turn and
-	// restarts it (still locked) after each one.
-	e.restartUnsolicitedReaderIfClean(state, session, sessions, interactiveKey)
-
-	unlocked = e.drainPendingMessages(state, session, sessions, interactiveKey)
+	finishHotDrain()
 }
 
 // ──────────────────────────────────────────────────────────────
@@ -4321,6 +4349,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	promptContent := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
 	sendStart := time.Now()
 
+	outboxInFlight := false
 	if first := session.FirstInput(); first != nil && first.State == "pending" {
 		if err := sessions.SetFirstInputState(session, "in_flight"); err != nil {
 			if msg.queuePlaceholder != nil {
@@ -4329,13 +4358,22 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
 			return
 		}
+		outboxInFlight = true
 	}
 
 	// Run Send concurrently with processInteractiveEvents. Some agents block inside
 	// Send until the prompt turn finishes (e.g. ACP session/prompt); they may emit
 	// EventPermissionRequest while blocked — the event loop must run in parallel.
 	sendDone := make(chan error, 1)
+	outboxDone := make(chan struct{})
 	go func() {
+		defer func() {
+			select {
+			case <-outboxDone:
+			default:
+				close(outboxDone)
+			}
+		}()
 		var err error
 		if msg.queuePlaceholder != nil && e.drainCanceled() {
 			err = errDrainCanceled
@@ -4381,12 +4419,27 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 				}
 			}
 		}
+		close(outboxDone)
 		sendDone <- err
 	}()
 
 	marker := restartMarker
 	restartMarker = ""
 	turnErr = e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, interactiveTurnTracking{queueTurn: msg.queueTurn, restartMarker: marker, recoveryInput: newHistoryRecoveryInput(msg.goalObjective, promptContent, msg.Images, msg.Files)})
+	if outboxInFlight {
+		select {
+		case <-outboxDone:
+		default:
+			timer := time.NewTimer(5 * time.Second)
+			select {
+			case <-outboxDone:
+				timer.Stop()
+			case <-timer.C:
+				slog.Warn("timed out waiting for rotation outbox receipt before releasing session",
+					"session", session.ID, "session_key", interactiveKey)
+			}
+		}
+	}
 	if restore != nil {
 		err := restore()
 		restore = nil

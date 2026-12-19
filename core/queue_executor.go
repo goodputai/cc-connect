@@ -331,6 +331,12 @@ func (e *Engine) queueBindingMatchesLocked(route, expected string, snap queueBin
 // that sees Busy must find a queue even if the patrol hasn't started yet.
 // accept holds x.mu; lifecycle commands take rotationMu before interactiveMu.
 func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManager, active *Session, p Platform, replyCtx any, key, expectedWorkspace string, binding queueBindingSnapshot) (*interactiveState, int, error) {
+	var deadBackend AgentSession
+	defer func() {
+		if deadBackend != nil {
+			go e.closeAgentSessionWithTimeout(key, deadBackend)
+		}
+	}()
 	e.rotationMu.Lock()
 	defer e.rotationMu.Unlock()
 	e.interactiveMu.Lock()
@@ -375,6 +381,7 @@ func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManag
 	case state.agentSession == nil && (state.placeholder || state.rotationRecovery):
 		state.patrolReserved = false
 	default:
+		deadBackend = state.agentSession
 		e.interactiveStates[key] = state.replaceForPatrolLocked(p, replyCtx, req.SessionKey, expectedWorkspace)
 	}
 	return e.interactiveStates[key], http.StatusAccepted, nil
@@ -466,7 +473,7 @@ func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager
 				if req.NewSession {
 					session.Unlock()
 				} else {
-					go engine.drainOrphanedQueue(active, manager, key, agent, workspace)
+					engine.releaseOrDrainOrphanedQueue(active, manager, key, agent, workspace)
 				}
 				observation.finish(queueReportFailed, queueReasonBotNotInChat, err.Error())
 				return
