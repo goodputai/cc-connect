@@ -1894,3 +1894,160 @@ func (s *deferredQueueTestSession) ClearMidTurnMessages() int {
 	s.pending = 0
 	return n
 }
+
+func TestDirectPreemptClearedOnCronProbeFallbackLaneSwitch(t *testing.T) {
+	e := offlineCron(t)
+	ctx := context.Background()
+	e.c.stallAfter = time.Minute
+	started := e.clock.Add(-10 * time.Second)
+	e.mu.Lock()
+	e.nodes["n239"].rows["vps-haiku\x00feishu:oc_bugscan:ou_main"] = queueSession{
+		Instance: "n239", Project: "vps-haiku", SessionKey: "feishu:oc_bugscan:ou_main",
+		State: "busy", TurnSource: "timer", TurnStartedAt: &started, LastEventAt: &started,
+	}
+	e.mu.Unlock()
+	var preemptCalls atomic.Int32
+	e.c.stopSession = func(_ context.Context, _ string, req queueSessionStopRequest) error {
+		if req.Preempt {
+			preemptCalls.Add(1)
+		}
+		return nil
+	}
+	req := cronFallbackReq(retryKey)
+	req.Preempt = true
+	res, code, err := e.c.enqueue(req)
+	if err != nil || code != http.StatusCreated || res.Error != "" {
+		t.Fatalf("enqueue cron fallback preempt = HTTP %d err=%v res=%+v", code, err, res)
+	}
+	id := res.ID
+	// Simulate a direct preempt already targeted on the item's old lane.
+	e.c.mu.Lock()
+	stale := e.c.items[id].clone()
+	if !stale.waitingForProbe() || !stale.Preempt {
+		e.c.mu.Unlock()
+		t.Fatalf("expected waiting-for-probe preempt item, got %+v", stale)
+	}
+	stale.PreemptTurnStartedAt = &started
+	stale.PreemptAttempts = 1
+	if err := e.c.commitLocked("simulate stale preempt target", stale); err != nil {
+		e.c.mu.Unlock()
+		t.Fatal(err)
+	}
+	e.c.mu.Unlock()
+	e.c.probeCron = func(context.Context, []queueSource) map[string]queueView {
+		e.setReachable("n239", true)
+		return e.c.views()
+	}
+	e.advance(3 * time.Second)
+	e.c.step(ctx)
+	got := e.c.lookup(id)
+	if got == nil || got.Instance != "n239" || got.Status != queueStatusQueued {
+		t.Fatalf("cron probe did not switch item to backup lane: %+v", got)
+	}
+	if got.Preempt || got.PreemptTurnStartedAt != nil || got.PreemptAttempts != 0 || got.PreemptAttemptedAt != nil {
+		t.Fatalf("lane switch kept stale direct preempt state: %+v", got)
+	}
+	if preemptCalls.Load() != 0 {
+		t.Fatalf("lane switch preempted backup timer: calls=%d", preemptCalls.Load())
+	}
+	e.c.step(ctx)
+	if preemptCalls.Load() != 0 {
+		t.Fatalf("backup timer direct turn was preempted: calls=%d", preemptCalls.Load())
+	}
+	if sent := e.sentInstances(); len(sent) != 0 {
+		t.Fatalf("queued item dispatched while backup timer busy: %v", sent)
+	}
+}
+
+func TestDirectPreemptBlockedWhileCancelStopPending(t *testing.T) {
+	t.Run("pending cancelled item blocks direct preempt until stop converges", func(t *testing.T) {
+		e := newQCEnv(t, t.TempDir())
+		ctx := context.Background()
+		e.c.stallAfter, e.c.stopAfter = time.Minute, 2*time.Minute
+		started := e.clock.Add(-10 * time.Second)
+		e.mu.Lock()
+		e.rows[qcProject+"\x00"+qcKey] = queueSession{
+			Project: qcProject, SessionKey: qcKey, State: "busy",
+			TurnSource: "timer", TurnStartedAt: &started, LastEventAt: &started,
+		}
+		e.mu.Unlock()
+		var preemptCalls atomic.Int32
+		e.c.stopSession = func(_ context.Context, _ string, req queueSessionStopRequest) error {
+			if req.Preempt {
+				preemptCalls.Add(1)
+			}
+			return nil
+		}
+		recheck := e.c.now().Add(5 * time.Second)
+		pending := &queueItem{
+			ID: "q_cancel_pending", IdempotencyKey: "cancel-pending", Kind: queueKindOrder,
+			Status: queueStatusCancelled, Instance: qcLocal, Project: qcProject, SessionKey: qcKey,
+			Attempt: "att-cancel", CancelStopPending: true, StopRecheckAfter: &recheck,
+			Executor: &queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcKey},
+		}
+		e.c.mu.Lock()
+		e.c.items[pending.ID] = pending
+		e.c.mu.Unlock()
+		preemptID := e.mustEnqueue("queued-after-cancel", func(req *queueEnqueueRequest) {
+			req.Preempt = true
+		})
+		e.c.step(ctx)
+		if preemptCalls.Load() != 0 || len(e.sentIDs()) != 0 {
+			t.Fatalf("direct preempt or dispatch ran while CancelStopPending: preempt=%d sent=%v",
+				preemptCalls.Load(), e.sentIDs())
+		}
+		if got := e.c.lookup(preemptID); got.Status != queueStatusQueued || !got.Preempt {
+			t.Fatalf("queued preempt item mutated while blocked: %+v", got)
+		}
+		// Positive control: once the cancelled stop converges, direct preempt proceeds.
+		e.advance(10 * time.Second)
+		e.c.step(ctx)
+		if preemptCalls.Load() != 1 {
+			t.Fatalf("direct preempt did not resume after cancel converged: calls=%d", preemptCalls.Load())
+		}
+		if got := e.c.lookup(pending.ID); got.CancelStopPending || got.StopRecheckAfter != nil {
+			t.Fatalf("cancelled stop did not converge: %+v", got)
+		}
+	})
+
+	t.Run("cancel queued preempt item clears Preempt and ends cancelled", func(t *testing.T) {
+		e := newQCEnv(t, t.TempDir())
+		ctx := context.Background()
+		e.c.stallAfter, e.c.stopAfter = time.Minute, 2*time.Minute
+		started := e.clock.Add(-10 * time.Second)
+		e.mu.Lock()
+		e.rows[qcProject+"\x00"+qcKey] = queueSession{
+			Project: qcProject, SessionKey: qcKey, State: "busy",
+			TurnSource: "timer", TurnStartedAt: &started, LastEventAt: &started,
+		}
+		e.mu.Unlock()
+		var preemptCalls atomic.Int32
+		e.c.stopSession = func(_ context.Context, _ string, req queueSessionStopRequest) error {
+			if req.Preempt {
+				preemptCalls.Add(1)
+			}
+			return nil
+		}
+		id := e.mustEnqueue("cancel-queued-preempt", func(req *queueEnqueueRequest) {
+			req.Preempt = true
+		})
+		if queued := e.c.lookup(id); !queued.Preempt || queued.PreemptTurnStartedAt == nil {
+			t.Fatalf("expected targeted preempt before cancel: %+v", queued)
+		}
+		cancelled, code, err := e.c.cancel(id, "no longer needed")
+		if code != http.StatusOK || err != nil {
+			t.Fatalf("cancel preempt item = HTTP %d %v", code, err)
+		}
+		if cancelled.Status != queueStatusCancelled || cancelled.Preempt || cancelled.PreemptTurnStartedAt != nil ||
+			cancelled.PreemptAttempts != 0 || cancelled.CancelStopPending {
+			t.Fatalf("cancel did not clear pending preempt state: %+v", cancelled)
+		}
+		e.c.step(ctx)
+		if preemptCalls.Load() != 0 || len(e.sentIDs()) != 0 {
+			t.Fatalf("cancelled preempt item triggered work: preempt=%d sent=%v", preemptCalls.Load(), e.sentIDs())
+		}
+		if got := e.c.lookup(id); got.Status != queueStatusCancelled || got.Preempt {
+			t.Fatalf("cancelled preempt item changed: %+v", got)
+		}
+	})
+}
