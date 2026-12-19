@@ -3405,16 +3405,24 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 		}
 	}()
 
+	if e.ctx != nil && e.ctx.Err() != nil {
+		return
+	}
+
 	e.interactiveMu.Lock()
 	state, hasState := e.interactiveStates[interactiveKey]
 	e.interactiveMu.Unlock()
+	if routeKey := sessions.KeyForSession(session.ID); routeKey != "" && sessions.LookupActive(routeKey) != session {
+		return
+	}
 
-	wrongSession, stopped, recovering := false, false, false
+	skipState, stopped, recovering := false, false, false
 	var backend AgentSession
 	if hasState && state != nil {
 		state.mu.Lock()
-		if state.logicalSessionID != "" && state.logicalSessionID != session.ID {
-			wrongSession = true
+		if (state.logicalSessionID != "" && state.logicalSessionID != session.ID) ||
+			(state.logicalSessionID == "" && state.agentSession == nil && !state.stopped) {
+			skipState = true
 		} else {
 			backend = state.agentSession
 			stopped = state.stopped
@@ -3422,7 +3430,7 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 		}
 		state.mu.Unlock()
 	}
-	if wrongSession {
+	if skipState {
 		return
 	}
 	// A dead process whose queue was retained for --resume is recovered by

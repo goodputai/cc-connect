@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -122,68 +124,175 @@ func TestQueueMinNewSessionDrainsTimer(t *testing.T) {
 	}
 }
 
-// A new user turn and a new accept racing against the side-turn handoff must
-// not overtake the already-queued timer or run concurrently with it.
-// Negative control: release the primary lock before starting the drain and
-// the new turn cuts ahead of the timer.
+// qminAgent wraps tfAgent so a test can pause (or probe) the side turn at the
+// exact moment cleanupInteractiveState closes the side agent session, right
+// before the primary-session lock is handed to drainOrphanedQueue.
+type qminAgent struct {
+	*tfAgent
+	hookMu  sync.Mutex
+	onClose func(*tfSession)
+}
+
+func (a *qminAgent) StartSession(ctx context.Context, id string) (AgentSession, error) {
+	as, err := a.tfAgent.StartSession(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return &qminGatedSession{tfSession: as.(*tfSession), agent: a}, nil
+}
+
+func (a *qminAgent) setOnClose(fn func(*tfSession)) {
+	a.hookMu.Lock()
+	a.onClose = fn
+	a.hookMu.Unlock()
+}
+
+type qminGatedSession struct {
+	*tfSession
+	agent *qminAgent
+}
+
+func (s *qminGatedSession) Close() error {
+	s.agent.hookMu.Lock()
+	fn := s.agent.onClose
+	s.agent.hookMu.Unlock()
+	if fn != nil {
+		fn(s.tfSession)
+	}
+	return s.tfSession.Close()
+}
+
+func qminHookedEnv(t *testing.T) (*Engine, *tqPlatform, *qminAgent) {
+	t.Helper()
+	p := &tqPlatform{&tfPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, limit: 4}}
+	a := &qminAgent{tfAgent: &tfAgent{started: make(chan tfStart, 32)}}
+	e := NewEngine("test", a, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+	e.dataDir = t.TempDir()
+	t.Cleanup(func() { _ = e.Stop() })
+	return e, p, a
+}
+
+// A new user turn racing against the side-turn handoff must not overtake the
+// already-queued timer or run concurrently with it, and the primary lock must
+// be handed over with no free window.
+// Negative controls: release the primary lock before re-acquiring it for the
+// drain and the TryLock probe or the new turn wins the gap; rely on the
+// x.items scan instead of the handed-off session lock and the post-report
+// accept returns 202 instead of 409.
 func TestQueueMinNewSessionNoCutInLine(t *testing.T) {
-	e, p, a := qxEnv(t)
+	e, p, a := qminHookedEnv(t)
 	const key = "test:chat:commander"
-	_, main := qminMain(t, e, p, a, key)
+	active, main := qminMain(t, e, p, a.tfAgent, key)
 	x, finished := qminExecutor(t, e)
+	gateEntered := make(chan struct{})
+	gateRelease := make(chan struct{})
+	var gateOnce sync.Once
+	a.setOnClose(func(*tfSession) {
+		gateOnce.Do(func() {
+			close(gateEntered)
+			<-gateRelease
+		})
+	})
 	req := queueTurnRequest{ItemID: "q_min_order", Attempt: "a1", Project: "test",
 		SessionKey: key, Prompt: "PATROL", NewSession: true}
 	if _, code, err := x.accept(req); code != http.StatusAccepted || err != nil {
 		t.Fatalf("accept side turn = HTTP %d %v", code, err)
 	}
-	side := tfNext(t, a, "PATROL")
+	entry := qminEntry(t, x, req.ItemID)
+	side := tfNext(t, a.tfAgent, "PATROL")
 	if err := e.ExecuteTimerJob(&TimerJob{ID: "t_first", SessionKey: key, Prompt: "QUEUED-TIMER"}); !errors.Is(err, ErrQueuedForBusySession) {
 		t.Fatalf("timer during side turn = %v, want ErrQueuedForBusySession", err)
 	}
+	side.s.finish("PATROL-DONE")
+	select {
+	case <-gateEntered:
+	case <-time.After(4 * time.Second):
+		t.Fatal("side session close never started")
+	}
+
+	// Probe the primary lock across the handoff: it is held by the side turn,
+	// then by the drain goroutine; it must never be free.
+	probeStop := make(chan struct{})
+	probeHit := make(chan struct{}, 1)
+	var probeWG sync.WaitGroup
+	probeWG.Add(1)
+	go func() {
+		defer probeWG.Done()
+		for {
+			select {
+			case <-probeStop:
+				return
+			default:
+			}
+			if active.TryLock() {
+				select {
+				case probeHit <- struct{}{}:
+				default:
+				}
+				active.Unlock()
+				return
+			}
+			runtime.Gosched()
+		}
+	}()
 
 	userDone := make(chan struct{})
-	acceptCode := make(chan int, 1)
 	go func() {
 		e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: key, MessageID: "NEW-TURN", Content: "NEW-TURN",
 			UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"}})
 		close(userDone)
 	}()
-	go func() {
-		_, code, _ := x.accept(queueTurnRequest{ItemID: "q_min_second", Attempt: "a2", Project: "test",
-			SessionKey: key, Prompt: "SECOND"})
-		acceptCode <- code
-	}()
-	side.s.finish("PATROL-DONE")
+	// Hold the primary session's own mutex while the side turn exits: a
+	// handoff that unlocks the primary session blocks here and never closes
+	// runDone, while a direct ownership transfer closes runDone promptly and
+	// leaves the drain goroutine owning the lock.
+	active.mu.Lock()
+	close(gateRelease)
+	select {
+	case <-entry.runDone:
+	case <-time.After(2 * time.Second):
+		active.mu.Unlock()
+		close(probeStop)
+		probeWG.Wait()
+		t.Fatal("side turn exit blocked: primary lock was released instead of handed off")
+	}
+	active.mu.Unlock()
+
+	timer := tfNext(t, a.tfAgent, "QUEUED-TIMER")
+	close(probeStop)
+	probeWG.Wait()
+	select {
+	case <-probeHit:
+		t.Fatal("primary session lock was free during the handoff window")
+	default:
+	}
+	if timer.s != main.s {
+		t.Fatal("queued timer did not stay on the primary agent session")
+	}
 	select {
 	case <-userDone:
 	case <-time.After(4 * time.Second):
 		t.Fatal("concurrent user message blocked")
 	}
-	select {
-	case code := <-acceptCode:
-		if code != http.StatusConflict {
-			t.Fatalf("concurrent accept = HTTP %d, want 409", code)
-		}
-	case <-time.After(4 * time.Second):
-		t.Fatal("concurrent accept blocked")
-	}
 
-	timer := tfNext(t, a, "QUEUED-TIMER")
-	if timer.s != main.s {
-		t.Fatal("queued timer did not stay on the primary agent session")
-	}
-	select {
-	case got := <-a.started:
-		t.Fatalf("new turn cut ahead of queued timer: %q", got.prompt)
-	default:
-	}
 	report := qminFinished(t, finished)
 	if report.Status != queueReportDone {
 		t.Fatalf("side report = %+v", report)
 	}
+	// The entry is gone once reportTurn returns; a second accept must still be
+	// refused by the handed-off primary session lock while the timer runs.
+	tfWait(t, func() bool {
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		return x.items["q_min_order"] == nil
+	})
+	if _, code, _ := x.accept(queueTurnRequest{ItemID: "q_min_second", Attempt: "a2", Project: "test",
+		SessionKey: key, Prompt: "SECOND"}); code != http.StatusConflict {
+		t.Fatalf("accept during handed-off timer = HTTP %d, want 409", code)
+	}
 
 	timer.s.finish("TIMER-DONE")
-	next := tfNext(t, a, "NEW-TURN")
+	next := tfNext(t, a.tfAgent, "NEW-TURN")
 	if next.s != timer.s {
 		t.Fatal("queued user turn started a second agent session")
 	}
@@ -505,4 +614,150 @@ func TestQueueMinMuteIsolation(t *testing.T) {
 		t.Fatalf("muted side output leaked to primary platform: %q", p.getSent())
 	}
 	qxIdle(t, e, key)
+}
+
+// A late drain for a non-active session must not touch the new active
+// session's unbound placeholder state (created by /new or a cold start) or
+// drop its queued messages.
+func TestQueueMinDrainPlaceholderOtherSession(t *testing.T) {
+	e, p, _ := qxEnv(t)
+	const key = "test:chat:commander"
+	old := e.sessions.NewSession(key, "old")
+	fresh := e.sessions.NewSession(key, "fresh")
+	if e.sessions.LookupActive(key) != fresh || fresh == old {
+		t.Fatal("active session did not switch")
+	}
+	if !old.TryLock() {
+		t.Fatal("old session lock failed")
+	}
+	placeholder := &interactiveState{
+		platform: p,
+		replyCtx: tfContext{"chat", "", "root"},
+		pendingMessages: []queuedMessage{{
+			content: "M2", platform: p, replyCtx: tfContext{"chat", "", "root"},
+		}},
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = placeholder
+	e.interactiveMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		e.drainOrphanedQueue(old, e.sessions, key, e.agent, "")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(4 * time.Second):
+		t.Fatal("late drain for old session did not return promptly")
+	}
+	if old.Busy() {
+		t.Fatal("old session lock not released")
+	}
+	placeholder.mu.Lock()
+	queued, stopped := len(placeholder.pendingMessages), placeholder.stopped
+	placeholder.mu.Unlock()
+	if queued != 1 || stopped {
+		t.Fatalf("new session placeholder changed: queued=%d stopped=%v", queued, stopped)
+	}
+	if tfSaw(p.tfPlatform, "agent session ended") {
+		t.Fatalf("late drain dropped the new session queue: %q", p.getSent())
+	}
+}
+
+// The same fence applies to a cold, still-unbound placeholder on the active
+// session: the drain must leave the queue for the normal start path to adopt.
+func TestQueueMinDrainPlaceholderSameSession(t *testing.T) {
+	e, p, _ := qxEnv(t)
+	const key = "test:chat:commander"
+	active := e.sessions.NewSession(key, "active")
+	if !active.TryLock() {
+		t.Fatal("active session lock failed")
+	}
+	placeholder := &interactiveState{
+		platform: p,
+		replyCtx: tfContext{"chat", "", "root"},
+		pendingMessages: []queuedMessage{{
+			content: "M1", platform: p, replyCtx: tfContext{"chat", "", "root"},
+		}},
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = placeholder
+	e.interactiveMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		e.drainOrphanedQueue(active, e.sessions, key, e.agent, "")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(4 * time.Second):
+		t.Fatal("drain for cold placeholder did not return promptly")
+	}
+	if active.Busy() {
+		t.Fatal("active session lock not released")
+	}
+	placeholder.mu.Lock()
+	queued, stopped := len(placeholder.pendingMessages), placeholder.stopped
+	placeholder.mu.Unlock()
+	if queued != 1 || stopped {
+		t.Fatalf("cold placeholder changed: queued=%d stopped=%v", queued, stopped)
+	}
+	if tfSaw(p.tfPlatform, "agent session ended") {
+		t.Fatalf("drain dropped the cold placeholder queue: %q", p.getSent())
+	}
+}
+
+// Canceling only the executor context (engine still alive) must also release
+// the primary lock without starting a drain.
+func TestQueueMinNewSessionExecutorShutdown(t *testing.T) {
+	e, p, a := qxEnv(t)
+	const key = "test:chat:commander"
+	active, _ := qminMain(t, e, p, a, key)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finished := make(chan queueTurnReport, 1)
+	x := newQueueExecutor(&APIServer{engines: map[string]*Engine{"test": e}}, ctx,
+		func(_ context.Context, _, event string, report queueTurnReport) error {
+			if event == "finished" {
+				finished <- report
+			}
+			return nil
+		})
+	x.halt = func(string) (bool, error) { return false, nil }
+	req := queueTurnRequest{ItemID: "q_min_xctx", Attempt: "a_xctx", Project: "test",
+		SessionKey: key, Prompt: "PATROL", NewSession: true}
+	if _, code, err := x.accept(req); code != http.StatusAccepted || err != nil {
+		t.Fatalf("accept side turn = HTTP %d %v", code, err)
+	}
+	entry := qminEntry(t, x, req.ItemID)
+	side := tfNext(t, a, "PATROL")
+	if err := e.ExecuteTimerJob(&TimerJob{ID: "t_xctx", SessionKey: key, Prompt: "ORPHAN-TIMER"}); !errors.Is(err, ErrQueuedForBusySession) {
+		t.Fatalf("timer during side turn = %v, want ErrQueuedForBusySession", err)
+	}
+	cancel()
+	side.s.finish("PATROL-DONE")
+	qminWaitRunDone(t, entry)
+	if !active.TryLock() {
+		t.Fatal("primary session lock not released after executor shutdown")
+	}
+	active.Unlock()
+	e.interactiveMu.Lock()
+	state := e.interactiveStates[key]
+	e.interactiveMu.Unlock()
+	if state == nil {
+		t.Fatal("primary interactive state missing")
+	}
+	state.mu.Lock()
+	queued := len(state.pendingMessages)
+	state.mu.Unlock()
+	if queued != 1 {
+		t.Fatalf("queued timer count = %d, want 1 untouched", queued)
+	}
+	select {
+	case got := <-a.started:
+		t.Fatalf("timer drained despite canceled executor: %q", got.prompt)
+	default:
+	}
 }
