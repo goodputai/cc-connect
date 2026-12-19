@@ -209,6 +209,17 @@ func (e *Engine) dispatchReservedRotation(old *Session, sm *SessionManager, key,
 	if state == nil {
 		state = &interactiveState{platform: target.platform, replyCtx: target.replyCtx, agent: agent, rotationRouteKey: route, logicalSessionID: old.ID, logicalSession: old}
 		e.interactiveStates[key] = state
+	} else {
+		state.mu.Lock()
+		if state.hasActiveTakeoverLocked(old) {
+			state.mu.Unlock()
+			e.interactiveMu.Unlock()
+			return op, ErrRotationStale
+		}
+		if state.logicalSessionID == "" || (state.logicalSession == nil && state.logicalSessionID == old.ID) {
+			state.setLogicalSessionLocked(old)
+		}
+		state.mu.Unlock()
 	}
 	e.interactiveMu.Unlock()
 	_, err := e.runLatestRotation(state, old, sm, key, route, op)

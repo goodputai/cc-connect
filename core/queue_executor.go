@@ -332,7 +332,15 @@ func (e *Engine) queueBindingMatchesLocked(route, expected string, snap queueBin
 // accept holds x.mu; lifecycle commands take rotationMu before interactiveMu.
 func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManager, active *Session, p Platform, replyCtx any, key, expectedWorkspace string, binding queueBindingSnapshot) (*interactiveState, int, error) {
 	var deadBackend AgentSession
+	var staleState *interactiveState
+	var idleCancel context.CancelFunc
 	defer func() {
+		if idleCancel != nil {
+			idleCancel()
+		}
+		if staleState != nil {
+			e.stopUnsolicitedReader(staleState)
+		}
 		if deadBackend != nil {
 			go e.closeAgentSessionWithTimeout(key, deadBackend)
 		}
@@ -370,27 +378,49 @@ func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManag
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	if state.hasActiveTakeoverLocked(active) {
+		active.UnlockWithoutUpdate()
+		return nil, http.StatusConflict, errors.New("primary session is changing")
+	}
 	crossSession := state.logicalSessionID != "" && state.logicalSessionID != active.ID
 	if crossSession {
-		// An idle cross-session shell with no live backend (toolLimitStopped or
-		// card state) is replaced so the new session starts clean; anything with
-		// a backend, busy owner or queued work still returns 409 and never
-		// Close()s a live process under the locks.
-		if state.stopped || state.rotationFinalizing || state.modelSwitch != nil ||
-			(state.deleteMode != nil && state.deleteMode.phase == "deleting") ||
-			state.agentSession != nil || state.logicalSession == nil || state.logicalSession.Busy() ||
-			len(state.pendingMessages) > 0 || (state.takeoverSession != nil && state.takeoverSession.Busy()) {
+		if state.stopped || state.hasInFlightLifecycleOpLocked() ||
+			state.logicalSession == nil || state.logicalSession.Busy() ||
+			len(state.pendingMessages) > 0 ||
+			(state.agentSession != nil && state.agentSession.Alive() && agentTurnRunning(state.agentSession)) {
 			active.UnlockWithoutUpdate()
 			return nil, http.StatusConflict, errors.New("primary session is changing")
 		}
+		if state.agentSession != nil && state.agentSession.Alive() && !req.NewSession {
+			// An idle warm backend is handed over through the same takeover
+			// protocol as plain input: startInteractiveStateWith recycles the
+			// old process synchronously (issue #327 protection).
+			state.takeoverSession = active
+			idleCancel = state.agentSessionIdleCancel
+			state.agentSessionIdleCancel = nil
+			state.agentSessionIdleToken = 0
+			return state, http.StatusAccepted, nil
+		}
+		// No usable warm backend for the replacement session (cold shell, dead
+		// backend, or a new_per_run patrol): fence the old state, detach its
+		// dead resources for out-of-lock cleanup, and start the new session on
+		// a clean placeholder.
 		e.fenceInteractiveStateLocked(state)
+		if state.agentSession != nil {
+			staleState = state
+			deadBackend = state.agentSession
+			state.agentSession = nil
+		}
+		if pp := state.pending; pp != nil {
+			state.pending = nil
+			pp.resolve()
+		}
 		fresh := &interactiveState{placeholder: true, platform: p, replyCtx: replyCtx, eventsNeedResync: true}
 		fresh.setLogicalSessionLocked(active)
 		e.interactiveStates[key] = fresh
 		return fresh, http.StatusAccepted, nil
 	}
-	if state.stopped || state.rotationFinalizing || state.modelSwitch != nil || (req.NewSession && state.toolLimitStopped) ||
-		(state.deleteMode != nil && state.deleteMode.phase == "deleting") {
+	if state.stopped || state.hasInFlightLifecycleOpLocked() || (req.NewSession && state.toolLimitStopped) {
 		active.UnlockWithoutUpdate()
 		return nil, http.StatusConflict, errors.New("primary session is changing")
 	}
@@ -408,7 +438,7 @@ func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManag
 	default:
 		deadBackend = state.agentSession
 		replacement := state.replaceForPatrolLocked(p, replyCtx, req.SessionKey, expectedWorkspace)
-		if replacement.logicalSessionID == "" {
+		if replacement.logicalSessionID == "" || (replacement.logicalSession == nil && replacement.logicalSessionID == active.ID) {
 			replacement.setLogicalSessionLocked(active)
 		}
 		e.interactiveStates[key] = replacement

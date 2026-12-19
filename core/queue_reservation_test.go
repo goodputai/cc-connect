@@ -1518,3 +1518,723 @@ func TestIdleToolLimitAndCardShellSwitchAllowsS2AndQueueAccept(t *testing.T) {
 		}
 	})
 }
+
+// A replacement session that has reserved an idle warm s1 state but has not
+// yet entered recycle (OnAccepted blocked) owns a takeover window. While that
+// window is open, switching the route back to s1 must neither accept nor queue
+// s1 input, and queue accepts must stay 409; after release s2 must recycle and
+// run its own message without s1 crossover. When the replacement session goes
+// inactive mid-window (switch to s3), its stale takeover claim must be cleared
+// and the s1 backend must still be alive.
+func TestTakeoverWindowBlocksS1ReentryAndQueueAccept(t *testing.T) {
+	t.Run("reentry_and_queue_accept_rejected", func(t *testing.T) {
+		e, p, a := qxEnv(t)
+		s1 := e.sessions.GetOrCreateActive(qxRoute)
+		tfSend(e, p.tfPlatform, "", "S1-TURN")
+		tfNext(t, a, "S1-TURN").s.finish("S1-DONE")
+		qxUntil(t, func() bool { return !s1.Busy() })
+		warm := qxPrimary(e)
+		if warm == nil {
+			t.Fatal("no warm primary state after s1 idle turn")
+		}
+		warm.mu.Lock()
+		hasWarm := warm.agentSession != nil && warm.agentSession.Alive() && warm.logicalSessionID == s1.ID && warm.logicalSession == s1
+		warm.mu.Unlock()
+		if !hasWarm {
+			t.Fatal("expected an idle warm live backend owned by s1")
+		}
+		s2 := e.sessions.NewSession(qxRoute, "switched")
+		if _, err := e.sessions.SwitchSession(qxRoute, s2.ID); err != nil {
+			t.Fatalf("SwitchSession s2: %v", err)
+		}
+		accepted := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(releaseFn)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			e.ReceiveMessage(p.tfPlatform, &Message{
+				Platform: "test", SessionKey: qxRoute, MessageID: "S2-WARM", Content: "S2-WARM",
+				UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"},
+				OnAccepted: func() { close(accepted); <-release },
+			})
+		}()
+		qxSignal(t, accepted)
+		warm.mu.Lock()
+		took := warm.takeoverSession == s2
+		warm.mu.Unlock()
+		if !took {
+			t.Fatal("s2 did not reserve the takeover window before recycle")
+		}
+
+		if _, err := e.sessions.SwitchSession(qxRoute, s1.ID); err != nil {
+			t.Fatalf("SwitchSession back to s1: %v", err)
+		}
+		p.clearSent()
+		var s1Accepted atomic.Int32
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			e.ReceiveMessage(p.tfPlatform, &Message{
+				Platform: "test", SessionKey: qxRoute, MessageID: "S1-REENTER", Content: "S1-REENTER",
+				UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"},
+				OnAccepted: func() { s1Accepted.Add(1) },
+			})
+		}()
+		select {
+		case <-done1:
+		case <-time.After(4 * time.Second):
+			t.Fatal("s1 re-entry blocked during s2 takeover window")
+		}
+		if s1Accepted.Load() != 0 {
+			t.Fatal("s1 re-entry accepted during s2 takeover window")
+		}
+		if !tfSaw(p.tfPlatform, e.i18n.T(MsgPreviousProcessing)) {
+			t.Fatalf("s1 re-entry replies=%q, want previous-processing", p.getSent())
+		}
+		if s1.Busy() {
+			t.Fatal("rejected s1 re-entry left s1 locked")
+		}
+		warm.mu.Lock()
+		s1Pending := len(warm.pendingMessages)
+		warm.mu.Unlock()
+		if s1Pending != 0 {
+			t.Fatalf("s1 re-entry queued into the takeover state: %d", s1Pending)
+		}
+		x := newQueueExecutor(&APIServer{engines: map[string]*Engine{"test": e}}, t.Context(), func(context.Context, string, string, queueTurnReport) error { return nil })
+		if _, code, err := x.accept(queueTurnRequest{ItemID: "q_s1", Project: "test", SessionKey: qxRoute, Prompt: "S1-QUEUE"}); code != http.StatusConflict || err == nil {
+			t.Fatalf("queue accept s1 during takeover window = code %d err %v; want 409", code, err)
+		}
+		if s1.Busy() {
+			t.Fatal("rejected queue accept left s1 locked")
+		}
+		if len(a.started) != 0 {
+			t.Fatal("s1 re-entry started a backend during the s2 takeover window")
+		}
+
+		if _, err := e.sessions.SwitchSession(qxRoute, s2.ID); err != nil {
+			t.Fatalf("SwitchSession back to s2: %v", err)
+		}
+		releaseFn()
+		select {
+		case <-done:
+		case <-time.After(4 * time.Second):
+			t.Fatal("s2 message did not return after takeover release")
+		}
+		turn := tfNext(t, a, "S2-WARM")
+		turn.s.finish("S2-DONE")
+		qxUntil(t, func() bool { return !s2.Busy() && !s1.Busy() })
+		warm.mu.Lock()
+		stale := warm.takeoverSession
+		warm.mu.Unlock()
+		if stale != nil {
+			t.Fatalf("takeoverSession not cleared after s2 recycle: %v", stale)
+		}
+		if len(s2.GetHistory(0)) == 0 {
+			t.Fatal("s2 turn did not record history")
+		}
+		for _, h := range s2.GetHistory(0) {
+			if strings.Contains(h.Content, "S1-TURN") || strings.Contains(h.Content, "S1-REENTER") || strings.Contains(h.Content, "S1-QUEUE") {
+				t.Fatalf("s1 input leaked into s2 history: %+v", h)
+			}
+		}
+	})
+
+	t.Run("busy_s1_rejected_instead_of_queueing", func(t *testing.T) {
+		e, p, a := qxEnv(t)
+		s1 := e.sessions.GetOrCreateActive(qxRoute)
+		tfSend(e, p.tfPlatform, "", "S1-TURN")
+		tfNext(t, a, "S1-TURN").s.finish("S1-DONE")
+		qxUntil(t, func() bool { return !s1.Busy() })
+		warm := qxPrimary(e)
+		if warm == nil {
+			t.Fatal("no warm primary state after s1 idle turn")
+		}
+		warm.mu.Lock()
+		hasWarm := warm.agentSession != nil && warm.agentSession.Alive() && warm.logicalSessionID == s1.ID
+		warm.mu.Unlock()
+		if !hasWarm {
+			t.Fatal("expected an idle warm live backend owned by s1")
+		}
+		s2 := e.sessions.NewSession(qxRoute, "switched")
+		if _, err := e.sessions.SwitchSession(qxRoute, s2.ID); err != nil {
+			t.Fatalf("SwitchSession s2: %v", err)
+		}
+		accepted := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(releaseFn)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			e.ReceiveMessage(p.tfPlatform, &Message{
+				Platform: "test", SessionKey: qxRoute, MessageID: "S2-WARM", Content: "S2-WARM",
+				UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"},
+				OnAccepted: func() { close(accepted); <-release },
+			})
+		}()
+		qxSignal(t, accepted)
+		if _, err := e.sessions.SwitchSession(qxRoute, s1.ID); err != nil {
+			t.Fatalf("SwitchSession back to s1: %v", err)
+		}
+		if !s1.TryLock() {
+			t.Fatal("failed to simulate an in-flight s1 owner")
+		}
+		p.clearSent()
+		var s1Accepted atomic.Int32
+		e.ReceiveMessage(p.tfPlatform, &Message{
+			Platform: "test", SessionKey: qxRoute, MessageID: "S1-BUSY", Content: "S1-BUSY",
+			UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"},
+			OnAccepted: func() { s1Accepted.Add(1) },
+		})
+		sawPrev := tfSaw(p.tfPlatform, e.i18n.T(MsgPreviousProcessing))
+		warm.mu.Lock()
+		pending := len(warm.pendingMessages)
+		warm.mu.Unlock()
+		s1.UnlockWithoutUpdate()
+		if _, err := e.sessions.SwitchSession(qxRoute, s2.ID); err != nil {
+			t.Fatalf("SwitchSession back to s2: %v", err)
+		}
+		releaseFn()
+		select {
+		case <-done:
+		case <-time.After(4 * time.Second):
+			t.Fatal("s2 message did not return after takeover release")
+		}
+		if s1Accepted.Load() != 0 {
+			t.Fatal("busy s1 message accepted during the s2 takeover window")
+		}
+		if !sawPrev {
+			t.Fatalf("busy s1 replies=%q, want previous-processing", p.getSent())
+		}
+		if pending != 0 {
+			t.Fatalf("busy s1 message queued into the takeover state: %d", pending)
+		}
+		turn := tfNext(t, a, "S2-WARM")
+		turn.s.finish("S2-DONE")
+		qxUntil(t, func() bool { return !s2.Busy() })
+		for _, h := range s2.GetHistory(0) {
+			if strings.Contains(h.Content, "S1-BUSY") {
+				t.Fatalf("rejected s1 message leaked into s2 turn: %+v", h)
+			}
+		}
+	})
+
+	t.Run("inactive_replacement_clears_claim_and_keeps_s1", func(t *testing.T) {
+		e, p, a := qxEnv(t)
+		s1 := e.sessions.GetOrCreateActive(qxRoute)
+		tfSend(e, p.tfPlatform, "", "S1-TURN")
+		tfNext(t, a, "S1-TURN").s.finish("S1-DONE")
+		qxUntil(t, func() bool { return !s1.Busy() })
+		warm := qxPrimary(e)
+		if warm == nil {
+			t.Fatal("no warm primary state after s1 idle turn")
+		}
+		warm.mu.Lock()
+		orig := warm.agentSession
+		hasWarm := orig != nil && orig.Alive() && warm.logicalSessionID == s1.ID
+		warm.mu.Unlock()
+		if !hasWarm {
+			t.Fatal("expected an idle warm live backend owned by s1")
+		}
+		s2 := e.sessions.NewSession(qxRoute, "switched")
+		if _, err := e.sessions.SwitchSession(qxRoute, s2.ID); err != nil {
+			t.Fatalf("SwitchSession s2: %v", err)
+		}
+		accepted := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(releaseFn)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			e.ReceiveMessage(p.tfPlatform, &Message{
+				Platform: "test", SessionKey: qxRoute, MessageID: "S2-WARM", Content: "S2-WARM",
+				UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"},
+				OnAccepted: func() { close(accepted); <-release },
+			})
+		}()
+		qxSignal(t, accepted)
+		s3 := e.sessions.NewSession(qxRoute, "third")
+		if _, err := e.sessions.SwitchSession(qxRoute, s3.ID); err != nil {
+			t.Fatalf("SwitchSession s3: %v", err)
+		}
+		releaseFn()
+		select {
+		case <-done:
+		case <-time.After(4 * time.Second):
+			t.Fatal("inactive s2 message did not return")
+		}
+		qxUntil(t, func() bool {
+			warm.mu.Lock()
+			defer warm.mu.Unlock()
+			return !s2.Busy() && warm.takeoverSession == nil
+		})
+		if qxPrimary(e) != warm {
+			t.Fatal("inactive s2 replacement removed the s1 warm state")
+		}
+		warm.mu.Lock()
+		alive := !warm.stopped && warm.agentSession == orig && orig.Alive()
+		warm.mu.Unlock()
+		if !alive {
+			t.Fatal("inactive s2 replacement stopped or killed the s1 warm backend")
+		}
+		if len(a.started) != 0 {
+			t.Fatal("inactive s2 replacement started a backend")
+		}
+		if _, err := e.sessions.SwitchSession(qxRoute, s1.ID); err != nil {
+			t.Fatalf("SwitchSession back to s1: %v", err)
+		}
+		tfSend(e, p.tfPlatform, "", "S1-AFTER")
+		tfNext(t, a, "S1-AFTER").s.finish("S1-DONE")
+		qxUntil(t, func() bool { return !s1.Busy() })
+		sawAfter := false
+		for _, h := range s1.GetHistory(0) {
+			if strings.Contains(h.Content, "S1-AFTER") {
+				sawAfter = true
+			}
+		}
+		if !sawAfter {
+			t.Fatal("s1 did not run after the inactive takeover claim was cleared")
+		}
+	})
+}
+
+// A late orphan detach for s1 during the s2 takeover window (direct call or
+// via drainOrphanedQueue on a stale s1 reservation) must not fence/kill the
+// shared warm state; s2's message must still complete after release.
+func TestTakeoverWindowBlocksLateS1OrphanDetach(t *testing.T) {
+	setup := func(t *testing.T) (*Engine, *tqPlatform, *tfAgent, *Session, *Session, *interactiveState, func(), chan struct{}) {
+		t.Helper()
+		e, p, a := qxEnv(t)
+		s1 := e.sessions.GetOrCreateActive(qxRoute)
+		tfSend(e, p.tfPlatform, "", "S1-TURN")
+		tfNext(t, a, "S1-TURN").s.finish("S1-DONE")
+		qxUntil(t, func() bool { return !s1.Busy() })
+		warm := qxPrimary(e)
+		if warm == nil {
+			t.Fatal("no warm primary state after s1 idle turn")
+		}
+		warm.mu.Lock()
+		hasWarm := warm.agentSession != nil && warm.agentSession.Alive() && warm.logicalSessionID == s1.ID
+		warm.mu.Unlock()
+		if !hasWarm {
+			t.Fatal("expected an idle warm live backend owned by s1")
+		}
+		s2 := e.sessions.NewSession(qxRoute, "switched")
+		if _, err := e.sessions.SwitchSession(qxRoute, s2.ID); err != nil {
+			t.Fatalf("SwitchSession s2: %v", err)
+		}
+		accepted := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(releaseFn)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			e.ReceiveMessage(p.tfPlatform, &Message{
+				Platform: "test", SessionKey: qxRoute, MessageID: "S2-WARM", Content: "S2-WARM",
+				UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"},
+				OnAccepted: func() { close(accepted); <-release },
+			})
+		}()
+		qxSignal(t, accepted)
+		warm.mu.Lock()
+		took := warm.takeoverSession == s2
+		warm.mu.Unlock()
+		if !took {
+			t.Fatal("s2 did not reserve the takeover window before recycle")
+		}
+		return e, p, a, s1, s2, warm, releaseFn, done
+	}
+	assertS2Runs := func(t *testing.T, e *Engine, a *tfAgent, s1, s2 *Session, warm *interactiveState, releaseFn func(), done chan struct{}) {
+		t.Helper()
+		releaseFn()
+		select {
+		case <-done:
+		case <-time.After(4 * time.Second):
+			t.Fatal("s2 message did not return after takeover release")
+		}
+		turn := tfNext(t, a, "S2-WARM")
+		turn.s.finish("S2-DONE")
+		qxUntil(t, func() bool { return !s2.Busy() })
+		saw := false
+		for _, h := range s2.GetHistory(0) {
+			if strings.Contains(h.Content, "S1-TURN") {
+				t.Fatalf("s1 input leaked into s2 history: %+v", h)
+			}
+			if strings.Contains(h.Content, "S2-WARM") {
+				saw = true
+			}
+		}
+		if !saw {
+			t.Fatal("s2 takeover message was lost")
+		}
+		_ = e
+		_ = s1
+		_ = warm
+	}
+
+	t.Run("direct_detach_ignored", func(t *testing.T) {
+		e, _, a, s1, s2, warm, releaseFn, done := setup(t)
+		e.interactiveMu.Lock()
+		orphan := e.detachOrphanedReservationLocked(qxRoute, s1.ID, nil)
+		e.interactiveMu.Unlock()
+		if orphan != nil {
+			t.Fatalf("late s1 orphan detach fenced the takeover state: %v", orphan)
+		}
+		if qxPrimary(e) != warm {
+			t.Fatal("late s1 orphan detach removed the takeover state")
+		}
+		warm.mu.Lock()
+		intact := !warm.stopped && warm.agentSession != nil && warm.agentSession.Alive() && warm.takeoverSession == s2
+		warm.mu.Unlock()
+		if !intact {
+			t.Fatal("late s1 orphan detach stopped or killed the warm s2 takeover")
+		}
+		assertS2Runs(t, e, a, s1, s2, warm, releaseFn, done)
+	})
+
+	t.Run("drain_orphan_ignored", func(t *testing.T) {
+		e, _, a, s1, s2, warm, releaseFn, done := setup(t)
+		if !s1.TryLock() {
+			t.Fatal("failed to simulate a stale locked s1 reservation")
+		}
+		go e.drainOrphanedQueue(s1, e.sessions, qxRoute, e.agent, "")
+		qxUntil(t, func() bool { return !s1.Busy() })
+		if qxPrimary(e) != warm {
+			t.Fatal("late s1 drain detached the takeover state")
+		}
+		warm.mu.Lock()
+		intact := !warm.stopped && warm.agentSession != nil && warm.agentSession.Alive() && warm.takeoverSession == s2
+		warm.mu.Unlock()
+		if !intact {
+			t.Fatal("late s1 drain stopped or killed the warm s2 takeover")
+		}
+		assertS2Runs(t, e, a, s1, s2, warm, releaseFn, done)
+	})
+}
+
+// In-flight lifecycle operations and an unbound rotation shell must survive a
+// cross-session message: a deleting card shell owned by s1 must reject s2
+// without being swept, and dispatchReservedRotation must bind an unbound cold
+// card shell to s1 so a later s2 message cannot steal the bind.
+func TestDeletingCardAndUnboundRotationNotClobberedCrossSession(t *testing.T) {
+	t.Run("deleting_card_shell_not_clobbered", func(t *testing.T) {
+		e, p, a := qxEnv(t)
+		s1 := e.sessions.GetOrCreateActive(qxRoute)
+		e.getOrCreateDeleteModeState(qxRoute, p, tfContext{"chat", "", "root"})
+		x, side, _, _ := qxPatrol(t, e, a, qxRoute)
+		qxEndPatrol(t, x, side, s1, a)
+		if s1.Busy() {
+			t.Fatal("s1 still busy after card shell patrol")
+		}
+		st := qxPrimary(e)
+		if st == nil {
+			t.Fatal("card shell state missing")
+		}
+		st.mu.Lock()
+		if st.deleteMode == nil || st.agentSession != nil || st.logicalSessionID != s1.ID {
+			st.mu.Unlock()
+			t.Fatal("expected an idle card shell owned by s1")
+		}
+		st.deleteMode.phase = "deleting"
+		dm := st.deleteMode
+		st.mu.Unlock()
+		s2 := e.sessions.NewSession(qxRoute, "switched")
+		if _, err := e.sessions.SwitchSession(qxRoute, s2.ID); err != nil {
+			t.Fatalf("SwitchSession s2: %v", err)
+		}
+		p.clearSent()
+		var accepted atomic.Int32
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			e.ReceiveMessage(p.tfPlatform, &Message{
+				Platform: "test", SessionKey: qxRoute, MessageID: "S2-DEL", Content: "S2-DEL",
+				UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"},
+				OnAccepted: func() { accepted.Add(1) },
+			})
+		}()
+		select {
+		case <-done:
+		case <-time.After(4 * time.Second):
+			t.Fatal("s2 message blocked during card delete")
+		}
+		if accepted.Load() != 0 {
+			t.Fatal("s2 message accepted while s1 card delete is in flight")
+		}
+		if !tfSaw(p.tfPlatform, e.i18n.T(MsgPreviousProcessing)) {
+			t.Fatalf("s2 replies=%q, want previous-processing", p.getSent())
+		}
+		if s2.Busy() {
+			t.Fatal("rejected s2 message left s2 locked")
+		}
+		cur := qxPrimary(e)
+		if cur != st {
+			t.Fatal("cross-session message replaced the deleting card shell")
+		}
+		st.mu.Lock()
+		kept := !st.stopped && st.deleteMode == dm && st.deleteMode != nil && st.deleteMode.phase == "deleting" && st.logicalSessionID == s1.ID
+		st.mu.Unlock()
+		if !kept {
+			t.Fatal("cross-session message clobbered the deleting card state")
+		}
+		if len(a.started) != 0 {
+			t.Fatal("s2 started a backend during the deleting card")
+		}
+	})
+
+	t.Run("unbound_rotation_shell_bound_before_s2", func(t *testing.T) {
+		e, p, _ := qxEnv(t)
+		s1 := e.sessions.GetOrCreateActive(qxRoute)
+		e.getOrCreateDeleteModeState(qxRoute, p, tfContext{"chat", "", "root"})
+		st := qxPrimary(e)
+		if st == nil {
+			t.Fatal("unbound cold card shell missing")
+		}
+		st.mu.Lock()
+		unbound := st.logicalSessionID == "" && st.logicalSession == nil && st.deleteMode != nil
+		st.mu.Unlock()
+		if !unbound {
+			t.Fatal("expected an unbound cold card shell")
+		}
+		op, err := e.sessions.PrepareRotation(qxRoute, s1.ID, "req-r19", "", "HANDOFF")
+		if err != nil {
+			t.Fatalf("PrepareRotation: %v", err)
+		}
+		if !s1.TryLock() {
+			t.Fatal("failed to lock s1 for the rotation reservation")
+		}
+		e.sessionSpawnMu.Lock()
+		spawnHeld := true
+		defer func() {
+			if spawnHeld {
+				e.sessionSpawnMu.Unlock()
+			}
+		}()
+		errCh := make(chan error, 1)
+		go func() {
+			_, derr := e.dispatchReservedRotation(s1, e.sessions, qxRoute, qxRoute, op, sendTarget{platform: p, replyCtx: tfContext{"chat", "", "root"}})
+			errCh <- derr
+		}()
+		qxUntil(t, func() bool {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			return st.rotationFinalizing && st.logicalSessionID == s1.ID && st.logicalSession == s1
+		})
+		s2 := e.sessions.NewSession(qxRoute, "switched")
+		if _, err := e.sessions.SwitchSession(qxRoute, s2.ID); err != nil {
+			t.Fatalf("SwitchSession s2: %v", err)
+		}
+		p.clearSent()
+		var accepted atomic.Int32
+		e.ReceiveMessage(p.tfPlatform, &Message{
+			Platform: "test", SessionKey: qxRoute, MessageID: "S2-ROT", Content: "S2-ROT",
+			UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"},
+			OnAccepted: func() { accepted.Add(1) },
+		})
+		sawPrev := tfSaw(p.tfPlatform, e.i18n.T(MsgPreviousProcessing))
+		st.mu.Lock()
+		bound := st.logicalSessionID == s1.ID && st.logicalSession == s1 && st.deleteMode != nil
+		boundID := st.logicalSessionID
+		st.mu.Unlock()
+		s2Busy := s2.Busy()
+
+		e.sessionSpawnMu.Unlock()
+		spawnHeld = false
+		select {
+		case derr := <-errCh:
+			if derr != nil && !errors.Is(derr, ErrRotationStale) {
+				t.Fatalf("dispatchReservedRotation: %v", derr)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("dispatchReservedRotation did not finish after release")
+		}
+		qxUntil(t, func() bool { return !s1.Busy() })
+		if accepted.Load() != 0 {
+			t.Fatal("s2 message accepted while the unbound rotation shell was finalizing")
+		}
+		if !sawPrev {
+			t.Fatalf("s2 replies=%q, want previous-processing", p.getSent())
+		}
+		if s2Busy {
+			t.Fatal("rejected s2 message left s2 locked")
+		}
+		if !bound {
+			t.Fatalf("s2 stole the unbound rotation bind: logicalSessionID=%q", boundID)
+		}
+	})
+}
+
+// After a completed turn leaves s1 idle with either a live warm backend or a
+// dead backend, a center queue accept on the replacement session s2 (via
+// SwitchSession or DeleteByID, with NewSession false or true) must return 202
+// and execute cleanly, closing the old backend with no s1 history crossover.
+// A still-busy s1 owner and a synthetic foreign primary must still return 409.
+func TestIdleHotAndDeadBackendCrossSessionQueueAccept(t *testing.T) {
+	cases := []struct {
+		name       string
+		dead       bool
+		deleteByID bool
+		newSession bool
+	}{
+		{"live_switch_primary", false, false, false},
+		{"live_delete_new_session", false, true, true},
+		{"dead_switch_primary", true, false, false},
+		{"dead_delete_new_session", true, true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e, p, a := qxEnv(t)
+			s1 := e.sessions.GetOrCreateActive(qxRoute)
+			tfSend(e, p.tfPlatform, "", "S1-WARM")
+			turn := tfNext(t, a, "S1-WARM")
+			turn.s.finish("S1-DONE")
+			qxUntil(t, func() bool { return !s1.Busy() })
+			st := qxPrimary(e)
+			if st == nil {
+				t.Fatal("no primary state after s1 idle turn")
+			}
+			st.mu.Lock()
+			old := st.agentSession
+			hasBackend := old != nil && old.Alive() && st.logicalSessionID == s1.ID && st.logicalSession == s1
+			st.mu.Unlock()
+			if !hasBackend {
+				t.Fatal("expected an idle warm backend owned by s1")
+			}
+			if tc.dead {
+				if err := old.Close(); err != nil {
+					t.Fatalf("close old backend: %v", err)
+				}
+				qxUntil(t, func() bool { return !old.Alive() })
+			}
+			var s2 *Session
+			if tc.deleteByID {
+				if !e.sessions.DeleteByID(s1.ID) {
+					t.Fatal("DeleteByID failed")
+				}
+				s2 = e.sessions.GetOrCreateActive(qxRoute)
+			} else {
+				s2 = e.sessions.NewSession(qxRoute, "switched")
+				if _, err := e.sessions.SwitchSession(qxRoute, s2.ID); err != nil {
+					t.Fatalf("SwitchSession s2: %v", err)
+				}
+			}
+			if s2.ID == s1.ID {
+				t.Fatalf("replacement session reused id %q", s1.ID)
+			}
+			x := newQueueExecutor(&APIServer{engines: map[string]*Engine{"test": e}}, t.Context(), func(context.Context, string, string, queueTurnReport) error { return nil })
+			req := queueTurnRequest{ItemID: "q_s2", Project: "test", SessionKey: qxRoute, Prompt: "S2-QUEUE"}
+			if tc.newSession {
+				req.NewSession = true
+			}
+			if _, code, err := x.accept(req); err != nil || code != http.StatusAccepted {
+				t.Fatalf("accept cross-session idle/dead backend: code=%d err=%v (409 regression)", code, err)
+			}
+			turn2 := tfNext(t, a, "S2-QUEUE")
+			turn2.s.finish("S2-DONE")
+			qxUntil(t, func() bool { return !s2.Busy() })
+			qxWaitReported(t, x)
+			qxUntil(t, func() bool { return !old.Alive() })
+			if !tc.newSession {
+				hist := s2.GetHistory(0)
+				if len(hist) == 0 {
+					t.Fatal("s2 turn did not record history")
+				}
+				sawQueue := false
+				for _, h := range hist {
+					if strings.Contains(h.Content, "S1-") {
+						t.Fatalf("s1 history crossed into s2: %+v", h)
+					}
+					if strings.Contains(h.Content, "S2-QUEUE") {
+						sawQueue = true
+					}
+				}
+				if !sawQueue {
+					t.Fatalf("s2 history missing queued prompt: %+v", hist)
+				}
+			}
+			e.sessions.mu.RLock()
+			histories := make(map[string][]HistoryEntry)
+			for id, s := range e.sessions.sessions {
+				histories[id] = s.GetHistory(0)
+			}
+			e.sessions.mu.RUnlock()
+			for _, h := range histories[s2.ID] {
+				if strings.Contains(h.Content, "S1-") {
+					t.Fatalf("s1 history crossed into s2: %+v", h)
+				}
+			}
+			for id, hist := range histories {
+				if id == s1.ID {
+					continue
+				}
+				for _, h := range hist {
+					if strings.Contains(h.Content, "S1-WARM") || strings.Contains(h.Content, "S1-DONE") {
+						t.Fatalf("s1 history crossed into %s: %+v", id, h)
+					}
+				}
+			}
+			if oldHist, ok := histories[s1.ID]; ok {
+				for _, h := range oldHist {
+					if strings.Contains(h.Content, "S2-QUEUE") || strings.Contains(h.Content, "S2-DONE") {
+						t.Fatalf("s2 history crossed into s1: %+v", h)
+					}
+				}
+			}
+		})
+	}
+
+	t.Run("still_busy_s1_409", func(t *testing.T) {
+		e, p, a := qxEnv(t)
+		s1 := e.sessions.GetOrCreateActive(qxRoute)
+		tfSend(e, p.tfPlatform, "", "S1-HOT")
+		turn := tfNext(t, a, "S1-HOT")
+		qxUntil(t, func() bool { return s1.Busy() })
+		s2 := e.sessions.NewSession(qxRoute, "switched")
+		if _, err := e.sessions.SwitchSession(qxRoute, s2.ID); err != nil {
+			t.Fatalf("SwitchSession s2: %v", err)
+		}
+		x := newQueueExecutor(&APIServer{engines: map[string]*Engine{"test": e}}, t.Context(), func(context.Context, string, string, queueTurnReport) error { return nil })
+		if _, code, err := x.accept(queueTurnRequest{ItemID: "q_busy", Project: "test", SessionKey: qxRoute, Prompt: "S2-Q"}); code != http.StatusConflict || err == nil {
+			t.Fatalf("accept with still-busy s1 = code %d err %v; want 409", code, err)
+		}
+		if s2.Busy() {
+			t.Fatal("rejected accept left s2 locked")
+		}
+		if len(a.started) != 0 {
+			t.Fatal("still-busy s1 accept started a backend")
+		}
+		turn.s.finish("S1-DONE")
+		qxUntil(t, func() bool { return !s1.Busy() })
+	})
+
+	t.Run("synthetic_foreign_409", func(t *testing.T) {
+		e, p, a := qxEnv(t)
+		_ = e.sessions.GetOrCreateActive(qxRoute)
+		s2 := e.sessions.NewSession(qxRoute, "switched")
+		if _, err := e.sessions.SwitchSession(qxRoute, s2.ID); err != nil {
+			t.Fatalf("SwitchSession s2: %v", err)
+		}
+		st := &interactiveState{platform: p, replyCtx: tfContext{"chat", "", "root"}, logicalSessionID: "foreign"}
+		e.interactiveMu.Lock()
+		e.interactiveStates[qxRoute] = st
+		e.interactiveMu.Unlock()
+		x := newQueueExecutor(&APIServer{engines: map[string]*Engine{"test": e}}, t.Context(), func(context.Context, string, string, queueTurnReport) error { return nil })
+		if _, code, err := x.accept(queueTurnRequest{ItemID: "q_foreign", Project: "test", SessionKey: qxRoute, Prompt: "S2-Q"}); code != http.StatusConflict || err == nil {
+			t.Fatalf("accept with synthetic foreign primary = code %d err %v; want 409", code, err)
+		}
+		if s2.Busy() {
+			t.Fatal("rejected accept left s2 locked")
+		}
+		if qxPrimary(e) != st || len(a.started) != 0 {
+			t.Fatal("rejected synthetic foreign accept mutated primary")
+		}
+	})
+}

@@ -3370,7 +3370,7 @@ func (e *Engine) queueMessageForBusySessionResult(p Platform, msg *Message, inte
 	// queue and replace the placeholder just before we write to it.
 	state.mu.Lock()
 	e.interactiveMu.Unlock()
-	if session != nil && state.logicalSessionID != "" && state.logicalSessionID != session.ID {
+	if session != nil && ((state.logicalSessionID != "" && state.logicalSessionID != session.ID) || state.hasActiveTakeoverLocked(session)) {
 		state.mu.Unlock()
 		return busyQueueRejected
 	}
@@ -3466,17 +3466,19 @@ func (e *Engine) tryLockSessionForQueueing(session *Session, sessions *SessionMa
 	canLock := current == nil
 	if current != nil {
 		current.mu.Lock()
-		canLock = !current.stopped
-		if canLock && current.takeoverSession != nil && current.takeoverSession != session && current.takeoverSession.Busy() {
+		canLock = !current.stopped && !current.rotationFinalizing
+		if canLock && current.hasActiveTakeoverLocked(session) {
 			canLock = false
 		}
 		if canLock && current.logicalSessionID != "" && current.logicalSessionID != session.ID {
 			if current.logicalSession != nil {
-				// Ground truth: reject iff the owning logical session still holds its lock or has queued messages.
-				canLock = !current.logicalSession.Busy() && len(current.pendingMessages) == 0
+				// Ground truth: reject iff the owning logical session still holds its lock, has queued messages,
+				// or a card/rotation operation is still in flight on this state.
+				canLock = !current.hasInFlightLifecycleOpLocked() && !current.logicalSession.Busy() && len(current.pendingMessages) == 0
 			} else {
 				// Fallback only for synthetic states without a *Session pointer.
-				canLock = !(current.patrolReserved || current.placeholder || current.rotationRecovery || len(current.pendingMessages) > 0)
+				canLock = !current.hasInFlightLifecycleOpLocked() &&
+					!(current.patrolReserved || current.placeholder || current.rotationRecovery || len(current.pendingMessages) > 0)
 			}
 		}
 		current.mu.Unlock()
@@ -3503,7 +3505,7 @@ func (e *Engine) reserveInputLocked(key string, p Platform, msg *Message, active
 			// A cross-session shell with no backend, no queued work and an idle
 			// owner (toolLimitStopped / card state) must not be inherited by the
 			// replacement session: fence and rebuild a clean placeholder for it.
-			if !state.stopped && state.agentSession == nil &&
+			if !state.stopped && state.agentSession == nil && !state.hasInFlightLifecycleOpLocked() &&
 				(state.logicalSession == nil || !state.logicalSession.Busy()) && len(state.pendingMessages) == 0 {
 				e.fenceInteractiveStateLocked(state)
 				delete(e.interactiveStates, key)
@@ -3576,6 +3578,7 @@ func (e *Engine) retryReleasedQueue(session *Session, sm *SessionManager, key st
 		e.interactiveMu.Unlock()
 		e.rotationMu.Unlock()
 		if (state.logicalSessionID != "" && state.logicalSessionID != session.ID) ||
+			state.hasActiveTakeoverLocked(session) ||
 			(state.agentSession == nil && !state.placeholder && !state.rotationRecovery) {
 			state.mu.Unlock()
 			return releasedQueueUnavailable
@@ -3819,6 +3822,22 @@ func (s *interactiveState) setLogicalSessionLocked(session *Session) {
 	s.logicalSession = session
 }
 
+// hasActiveTakeoverLocked reports whether another still-locked session is in
+// the middle of taking over this idle warm state. Caller holds state.mu.
+func (s *interactiveState) hasActiveTakeoverLocked(session *Session) bool {
+	return s.takeoverSession != nil && s.takeoverSession != session && s.takeoverSession.Busy()
+}
+
+func (s *interactiveState) hasActiveTakeoverByIDLocked(sessionID string) bool {
+	return s.takeoverSession != nil && s.takeoverSession.ID != sessionID && s.takeoverSession.Busy()
+}
+
+// hasInFlightLifecycleOpLocked reports a running card/rotation operation that
+// owns this state and must not be replaced by a cross-session shell sweep.
+func (s *interactiveState) hasInFlightLifecycleOpLocked() bool {
+	return s.rotationFinalizing || s.modelSwitch != nil || (s.deleteMode != nil && s.deleteMode.phase == "deleting")
+}
+
 // fenceInteractiveStateLocked publishes the stop fence on a dead state before
 // the queue locks are released, so a replacement session cannot adopt it while
 // out-of-lock cleanup is still running. Caller holds e.interactiveMu and state.mu.
@@ -3863,7 +3882,10 @@ func (e *Engine) detachOrphanedReservationLocked(key, sessionID string, expected
 		if state.logicalSessionID != "" && state.logicalSessionID != sessionID {
 			return nil
 		}
-	} else if state.logicalSessionID != sessionID {
+	} else if state.logicalSessionID != sessionID || state.hasActiveTakeoverByIDLocked(sessionID) {
+		// A live replacement session is taking over this idle warm state; it
+		// owns the recycle, so a late orphan detach of the old session must not
+		// fence the state out from under it.
 		return nil
 	}
 	e.fenceInteractiveStateLocked(state)
@@ -4923,9 +4945,24 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 			// before releasing interactiveMu, then close its backend outside
 			// all locks (no sessionSpawnMu is held on this early path).
 			orphan := e.detachOrphanedReservationLocked(sessionKey, session.ID, expected)
+			rescheduleIdle := false
+			if orphan == nil && e.interactiveStates[sessionKey] == expected {
+				// The state survived (a live replacement is taking it over):
+				// drop our takeover claim and re-arm the idle close we cancelled.
+				expected.mu.Lock()
+				if expected.takeoverSession == session {
+					expected.takeoverSession = nil
+				}
+				rescheduleIdle = !expected.stopped && expected.agentSession != nil && expected.agentSession.Alive() &&
+					(expected.logicalSession == nil || !expected.logicalSession.Busy()) && len(expected.pendingMessages) == 0
+				expected.mu.Unlock()
+			}
 			e.interactiveMu.Unlock()
 			if orphan != nil {
 				e.cleanupInteractiveState(sessionKey, orphan)
+			}
+			if rescheduleIdle {
+				e.scheduleAgentSessionIdleClose(sessionKey, expected)
 			}
 			return nil, nil
 		}
@@ -4959,6 +4996,15 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 		needRecycle := currentID != "" && (wantID == "" || wantID != currentID)
 		state.mu.Lock()
 		otherLogical := state.logicalSessionID != "" && state.logicalSessionID != session.ID
+		if state.takeoverSession == session {
+			state.takeoverSession = nil
+		}
+		if otherLogical && ((state.logicalSession != nil && state.logicalSession.Busy()) || state.patrolReserved || len(state.pendingMessages) > 0) {
+			// Never force-close a live backend or drop queued work of a session
+			// that is still active; refuse instead.
+			state.mu.Unlock()
+			return nil, errors.New("previous session is still active")
+		}
 		candidate := state.rotationCandidate && state.logicalSessionID == session.ID
 		state.rotationCandidate = false
 		state.mu.Unlock()
