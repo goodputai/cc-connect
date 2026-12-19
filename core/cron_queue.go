@@ -203,7 +203,7 @@ func (c *queueCenter) reuseCronLocked(it *queueItem, lane []*queueItem, prefix s
 	}
 	for _, pending := range candidates {
 		if pending.Kind != queueKindOrder || pending.StartedAt != nil || pending.ExecutionStartedAt != nil ||
-			cronQueuePrefix(pending.IdempotencyKey) != prefix || !c.queueItemDispatchableLocked(pending) {
+			cronQueuePrefix(pending.IdempotencyKey) != prefix || !c.queueItemPendingLocked(pending) {
 			continue
 		}
 		if key > pending.IdempotencyKey && key > pending.CronCoveredThrough {

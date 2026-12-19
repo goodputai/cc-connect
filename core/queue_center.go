@@ -72,6 +72,7 @@ type queueItem struct {
 	FallbackExecutors  []queueSource        `json:"fallback_executors,omitempty"`
 	FallbackIndex      int                  `json:"fallback_index,omitempty"`
 	FallbackHistory    []queueFallbackEvent `json:"fallback_history,omitempty"`
+	CronRetry          *cronRetryState      `json:"cron_retry,omitempty"`
 	FallbackAlert      string               `json:"fallback_alert,omitempty"`
 	Priority           string               `json:"priority"`
 	Prompt             string               `json:"prompt"`
@@ -243,6 +244,7 @@ func (r queueEnqueueResponse) MarshalJSON() ([]byte, error) {
 // FetchedAt is when the request that produced Sessions was sent.
 type queueView struct {
 	Known, Reachable bool
+	probeRejected    bool
 	ProcessStartedAt time.Time
 	FetchedAt        *time.Time
 	Sessions         []queueSession
@@ -274,6 +276,11 @@ type queueCenter struct {
 	dispatchTimeout                                   time.Duration
 	tick                                              time.Duration
 	views                                             func() map[string]queueView
+	cronRetry                                         cronRetryPolicy
+	probeCron                                         func(context.Context, []queueSource) map[string]queueView
+	cronProbes                                        map[string]context.CancelFunc
+	cronWG                                            sync.WaitGroup
+	cronRecoveredAt                                   time.Time
 	probeInboundTarget                                func(*queueSource) (bool, error)
 	startTurn                                         queueStartTurn
 	stopTurn                                          func(context.Context, string, queueStopRequest) error
@@ -309,6 +316,8 @@ type queueCenter struct {
 func newQueueCenter(dir string) (*queueCenter, error) {
 	c := &queueCenter{
 		dir:             dir,
+		cronRetry:       defaultCronRetry(),
+		cronProbes:      make(map[string]context.CancelFunc),
 		now:             func() time.Time { return time.Now().In(queueZone) },
 		turnTimeout:     queueTurnTimeout,
 		stallAfter:      queueDefaultStallAfter,
@@ -582,12 +591,17 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		if it.hasFallback() {
 			var code int
 			var err error
-			fallbackSelectedIdx, fallbackEvents, fallbackAllUnavailable, code, err = c.selectEnqueueFallbackTarget(it, views)
+			fallbackSelectedIdx, fallbackEvents, fallbackAllUnavailable, code, err = c.selectFallbackTarget(it, views, true)
 			if err != nil {
 				return queueEnqueueResponse{}, code, err
 			}
 		} else if code, err := c.checkEnqueueTarget(it); err != nil {
 			return queueEnqueueResponse{}, code, err
+		}
+		if fallbackAllUnavailable && c.deferOfflineCron(it, views) {
+			// Keep the assignment. Normal admission, minute coverage and the
+			// second idempotency check still run before anything is published.
+			fallbackAllUnavailable = false
 		}
 		if c.views != nil {
 			views = c.views()
@@ -645,6 +659,9 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		}
 	}
 	c.prepareLocked(it)
+	if it.waitingForProbe() {
+		it.note(it.CreatedAt, it.Status, "cron: executors unreachable, awaiting fresh probe")
+	}
 	if it.hasFallback() && fallbackSelectedIdx > 0 {
 		orig := *it.PrimaryExecutor
 		firstEv := it.FallbackHistory[0]
@@ -1127,20 +1144,32 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 // advance once its executor slot is idle. Lane reachability and stop markers
 // are checked separately by callers.
 func (c *queueCenter) queueItemDispatchableLocked(it *queueItem) bool {
+	return !it.waitingForProbe() && c.queueItemPendingLocked(it)
+}
+
+func (c *queueCenter) queueItemPendingLocked(it *queueItem) bool {
 	return it.Status == queueStatusQueued && it.Executor != nil && !it.RetryHeld && c.dependenciesDoneLocked(it.WaitsOn)
 }
 
 // step runs timeouts and lost-finish checks before dispatching the first
 // eligible item in each lane.
 func (c *queueCenter) step(ctx context.Context) {
+	snapshotStart := time.Now()
 	views := c.views()
 	var launch, stops []*queueItem
+	var probes []func()
 	type claimedStop struct {
 		instance string
 		request  queueStopRequest
 	}
 	var takeovers []claimedStop
 	c.mu.Lock()
+	// A recovery committed after snapshotStart has already signalled a
+	// fresh step. This one might still see the pre-probe offline snapshot.
+	if ctx.Err() != nil || c.cronRecoveredAt.After(snapshotStart) {
+		c.mu.Unlock()
+		return
+	}
 	now := c.now()
 	items := make([]*queueItem, 0, len(c.items))
 	for _, it := range c.items {
@@ -1151,6 +1180,11 @@ func (c *queueCenter) step(ctx context.Context) {
 	busy := make(map[string]bool)
 	busyCronPrefix := make(map[string]bool)
 	for _, it := range items {
+		if it.waitingForProbe() && c.queueItemPendingLocked(it) {
+			if probe := c.claimCronProbeLocked(ctx, it, now); probe != nil {
+				probes = append(probes, probe)
+			}
+		}
 		if active := c.takeoverStopFromViewLocked(it, views[it.Instance]); active != nil {
 			if req, ok := c.claimTakeoverStopLocked(active); ok {
 				takeovers = append(takeovers, claimedStop{active.Instance, req})
@@ -1268,6 +1302,9 @@ func (c *queueCenter) step(ctx context.Context) {
 		c.inflight[it.ID] = true
 	}
 	c.mu.Unlock()
+	for _, probe := range probes {
+		c.spawn(probe)
+	}
 	for _, it := range launch {
 		c.spawn(func() { c.dispatch(ctx, it) })
 	}
@@ -1471,7 +1508,8 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 func (c *queueCenter) run(ctx context.Context) {
 	ticker := time.NewTicker(c.tick)
 	defer ticker.Stop()
-	for {
+	defer c.cronWG.Wait()
+	for ctx.Err() == nil {
 		c.step(ctx)
 		select {
 		case <-ctx.Done():

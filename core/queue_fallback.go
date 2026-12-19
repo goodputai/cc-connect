@@ -24,11 +24,12 @@ const (
 )
 
 type queueFallbackEvent struct {
-	At     time.Time    `json:"at"`
-	From   queueSource  `json:"from"`
-	To     *queueSource `json:"to,omitempty"`
-	Reason string       `json:"reason"`
-	Detail string       `json:"detail,omitempty"`
+	At                    time.Time    `json:"at"`
+	From                  queueSource  `json:"from"`
+	To                    *queueSource `json:"to,omitempty"`
+	Reason                string       `json:"reason"`
+	Detail                string       `json:"detail,omitempty"`
+	OfflineBeforeDispatch bool         `json:"offline_before_dispatch,omitempty"`
 }
 
 type queueNoticeRequest struct {
@@ -485,7 +486,10 @@ func (c *queueCenter) checkFallbackCandidate(it *queueItem, views map[string]que
 	if !view.Reachable {
 		return http.StatusServiceUnavailable, queueReasonExecutorUnavail, errors.New("executor unreachable")
 	}
-	if _, ok := view.session(src.Project, src.SessionKey); ok {
+	if row, ok := view.session(src.Project, src.SessionKey); ok {
+		if row.Halted {
+			return http.StatusLocked, "group_halted", errors.New("group is stopped")
+		}
 		return http.StatusOK, "", nil
 	}
 	if allowProbe && c.probeInboundTarget != nil &&
@@ -501,18 +505,18 @@ func (c *queueCenter) checkFallbackCandidate(it *queueItem, views map[string]que
 	return http.StatusNotFound, "session_not_found", errQueueSessionNotFound
 }
 
-// selectEnqueueFallbackTarget picks the first healthy candidate in
-// [primary, fallback_executors...] during enqueue.
+// selectFallbackTarget picks the first healthy candidate in
+// [primary, fallback_executors...]. A fresh view never needs an inbound lookup.
 // Returns (selectedIdx, history, allUnavailable, httpCode, err).
 // When allUnavailable is true, err is nil and history contains the failure
 // reason for every candidate so enqueue can persist a visible failed item.
-func (c *queueCenter) selectEnqueueFallbackTarget(it *queueItem, views map[string]queueView) (int, []queueFallbackEvent, bool, int, error) {
+func (c *queueCenter) selectFallbackTarget(it *queueItem, views map[string]queueView, allowProbe bool) (int, []queueFallbackEvent, bool, int, error) {
 	candidates := it.fallbackCandidates()
 	now := c.now()
 	var events []queueFallbackEvent
 	for idx := range candidates {
 		cand := candidates[idx]
-		code, reason, err := c.checkFallbackCandidate(it, views, &cand, true)
+		code, reason, err := c.checkFallbackCandidate(it, views, &cand, allowProbe)
 		if code == http.StatusLocked || reason == "halt_check_failed" || reason == "fleet_warming" {
 			return -1, nil, false, code, err
 		}
@@ -528,10 +532,11 @@ func (c *queueCenter) selectEnqueueFallbackTarget(it *queueItem, views map[strin
 			return idx, events, false, http.StatusOK, nil
 		}
 		events = append(events, queueFallbackEvent{
-			At:     now,
-			From:   cand,
-			Reason: reason,
-			Detail: err.Error(),
+			At:                    now,
+			From:                  cand,
+			Reason:                reason,
+			Detail:                err.Error(),
+			OfflineBeforeDispatch: views[cand.Instance].offlineForCron(),
 		})
 	}
 	return -1, events, true, http.StatusServiceUnavailable, nil
@@ -564,10 +569,11 @@ func (c *queueCenter) failOrFallbackLocked(it *queueItem, views map[string]queue
 
 	var skipped []queueFallbackEvent
 	skipped = append(skipped, queueFallbackEvent{
-		At:     now,
-		From:   from,
-		Reason: canonical,
-		Detail: truncateQueueTail(firstNonEmpty(detail, triggerReason), 240),
+		At:                    now,
+		From:                  from,
+		Reason:                canonical,
+		Detail:                truncateQueueTail(firstNonEmpty(detail, triggerReason), 240),
+		OfflineBeforeDispatch: it.Status == queueStatusQueued && views[from.Instance].offlineForCron(),
 	})
 
 	// Never bypass group halt (or fail-open on halt-check error) via fallback.
@@ -612,10 +618,11 @@ func (c *queueCenter) failOrFallbackLocked(it *queueItem, views map[string]queue
 		}
 		if checkErr != nil && skipReason != "fleet_warming" {
 			skipped = append(skipped, queueFallbackEvent{
-				At:     now,
-				From:   cand,
-				Reason: skipReason,
-				Detail: checkErr.Error(),
+				At:                    now,
+				From:                  cand,
+				Reason:                skipReason,
+				Detail:                checkErr.Error(),
+				OfflineBeforeDispatch: views[cand.Instance].offlineForCron(),
 			})
 			continue
 		}
@@ -647,6 +654,13 @@ func (c *queueCenter) failOrFallbackLocked(it *queueItem, views map[string]queue
 		mute := next.Visible != nil && next.Visible.Mute
 		c.emitFallbackAlertLocked(next, alert, []queueSource{to}, mute)
 		return true, nil
+	}
+
+	// Only a queued, pre-dispatch loss of connectivity may retry the
+	// primary. Never replay a started or ambiguously accepted turn.
+	if it.Status == queueStatusQueued && triggerReason == queueReasonExecutorUnavail && c.deferOfflineCron(next, views) {
+		next.note(now, next.Status, "cron: executors unreachable, awaiting fresh probe")
+		return true, c.commitLocked("cron awaiting fresh probe", next)
 	}
 
 	// Exhausted all fallback executors.
@@ -687,7 +701,7 @@ func (c *queueCenter) reachableAlertTargetsLocked(it *queueItem, views map[strin
 			continue
 		}
 		if view, ok := views[cand.Instance]; ok && view.Reachable {
-			if _, hasSession := view.session(cand.Project, cand.SessionKey); hasSession {
+			if row, hasSession := view.session(cand.Project, cand.SessionKey); hasSession && !row.Halted {
 				out = append(out, cand)
 			}
 		}

@@ -154,6 +154,8 @@ type QueueCenterConfig struct {
 	Address              string            `toml:"address,omitempty"`
 	Instance             string            `toml:"instance,omitempty"`
 	Peers                []QueuePeerConfig `toml:"peers,omitempty"`
+	CronRetryBackoff     string            `toml:"cron_retry_backoff,omitempty"`
+	CronRetryWindow      string            `toml:"cron_retry_window,omitempty"`
 	StallAfter           string            `toml:"stall_after,omitempty"`
 	StopAfter            string            `toml:"stop_after,omitempty"`
 	StallNotifySession   string            `toml:"stall_notify_session,omitempty"`

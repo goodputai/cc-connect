@@ -140,7 +140,7 @@ func (c *queueCenter) prepareOrderDispatchLocked(it *queueItem, lane []*queueIte
 	var bodies strings.Builder
 	included := 0
 	for _, pending := range lane {
-		if pending.ID == it.ID || pending.Kind != queueKindOrder || coalescedIDs[pending.ID] {
+		if pending.ID == it.ID || pending.Kind != queueKindOrder || pending.waitingForProbe() || coalescedIDs[pending.ID] {
 			continue
 		}
 		source := pending.SourceRef
@@ -383,7 +383,7 @@ func (c *queueCenter) applyQueueReceiptLocked(active, next *queueItem, receipt q
 		}
 		item := c.items[id]
 		if revision, ok := offered[id]; !ok || item == nil || item.Revision != revision ||
-			item.Status != queueStatusQueued || item.RetryHeld || item.lane() != active.lane() {
+			item.Status != queueStatusQueued || item.RetryHeld || item.waitingForProbe() || item.lane() != active.lane() {
 			return nil
 		}
 		return item
