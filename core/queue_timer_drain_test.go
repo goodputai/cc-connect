@@ -1,0 +1,508 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// qminMain primes the primary session with one completed turn so later timers
+// can queue against a live interactiveState.
+func qminMain(t *testing.T, e *Engine, p *tqPlatform, a *tfAgent, key string) (*Session, tfStart) {
+	t.Helper()
+	e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: key, MessageID: "MAIN", Content: "MAIN",
+		UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"}})
+	main := tfNext(t, a, "MAIN")
+	main.s.finish("MAIN-DONE")
+	qxIdle(t, e, key)
+	active := e.sessions.LookupActive(key)
+	if active == nil {
+		t.Fatal("no active session")
+	}
+	return active, main
+}
+
+func qminExecutor(t *testing.T, e *Engine) (*queueExecutor, chan queueTurnReport) {
+	t.Helper()
+	finished := make(chan queueTurnReport, 1)
+	x := newQueueExecutor(&APIServer{engines: map[string]*Engine{"test": e}}, t.Context(),
+		func(_ context.Context, _, event string, report queueTurnReport) error {
+			if event == "finished" {
+				finished <- report
+			}
+			return nil
+		})
+	x.halt = func(string) (bool, error) { return false, nil }
+	return x, finished
+}
+
+func qminEntry(t *testing.T, x *queueExecutor, itemID string) *queueExecution {
+	t.Helper()
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	entry := x.items[itemID]
+	if entry == nil {
+		t.Fatalf("no queue entry for %s", itemID)
+	}
+	return entry
+}
+
+func qminWaitRunDone(t *testing.T, entry *queueExecution) {
+	t.Helper()
+	select {
+	case <-entry.runDone:
+	case <-time.After(4 * time.Second):
+		t.Fatal("side turn did not exit")
+	}
+}
+
+func qminFinished(t *testing.T, ch <-chan queueTurnReport) queueTurnReport {
+	t.Helper()
+	select {
+	case report := <-ch:
+		return report
+	case <-time.After(4 * time.Second):
+		t.Fatal("no finished report")
+		return queueTurnReport{}
+	}
+}
+
+// A new_per_run queue turn reserves the primary session but runs on a side
+// session. A timer queued on the primary session while the side turn runs must
+// be drained as soon as the side turn exits, with no extra message.
+// Negative control: pass the side key to drainOrphanedQueue instead of the
+// primary key and the timer never starts.
+func TestQueueMinNewSessionDrainsTimer(t *testing.T) {
+	e, p, a := qxEnv(t)
+	const key = "test:chat:commander"
+	active, main := qminMain(t, e, p, a, key)
+	if active == nil {
+		t.Fatal("missing primary session")
+	}
+	x, finished := qminExecutor(t, e)
+	req := queueTurnRequest{ItemID: "q_min_drain", Attempt: "a1", Project: "test",
+		SessionKey: key, Prompt: "PATROL", NewSession: true}
+	if _, code, err := x.accept(req); code != http.StatusAccepted || err != nil {
+		t.Fatalf("accept side turn = HTTP %d %v", code, err)
+	}
+	side := tfNext(t, a, "PATROL")
+	if side.s == main.s {
+		t.Fatal("new_per_run turn did not use a side session")
+	}
+
+	if err := e.ExecuteTimerJob(&TimerJob{ID: "t_min", SessionKey: key, Prompt: "QUEUED-TIMER"}); !errors.Is(err, ErrQueuedForBusySession) {
+		t.Fatalf("timer during side turn = %v, want ErrQueuedForBusySession", err)
+	}
+	select {
+	case got := <-a.started:
+		t.Fatalf("timer started before side turn exited: %q", got.prompt)
+	default:
+	}
+
+	side.s.finish("PATROL-DONE")
+	timer := tfNext(t, a, "QUEUED-TIMER")
+	if timer.s != main.s {
+		t.Fatal("queued timer did not resume the primary agent session")
+	}
+	report := qminFinished(t, finished)
+	if report.Status != queueReportDone || !strings.Contains(report.Tail, "PATROL-DONE") {
+		t.Fatalf("side report = %+v", report)
+	}
+	timer.s.finish("TIMER-DONE")
+	tfWait(t, func() bool { return tfSaw(p.tfPlatform, "TIMER-DONE") })
+	qxIdle(t, e, key)
+	select {
+	case got := <-a.started:
+		t.Fatalf("duplicate start: %q", got.prompt)
+	default:
+	}
+}
+
+// A new user turn and a new accept racing against the side-turn handoff must
+// not overtake the already-queued timer or run concurrently with it.
+// Negative control: release the primary lock before starting the drain and
+// the new turn cuts ahead of the timer.
+func TestQueueMinNewSessionNoCutInLine(t *testing.T) {
+	e, p, a := qxEnv(t)
+	const key = "test:chat:commander"
+	_, main := qminMain(t, e, p, a, key)
+	x, finished := qminExecutor(t, e)
+	req := queueTurnRequest{ItemID: "q_min_order", Attempt: "a1", Project: "test",
+		SessionKey: key, Prompt: "PATROL", NewSession: true}
+	if _, code, err := x.accept(req); code != http.StatusAccepted || err != nil {
+		t.Fatalf("accept side turn = HTTP %d %v", code, err)
+	}
+	side := tfNext(t, a, "PATROL")
+	if err := e.ExecuteTimerJob(&TimerJob{ID: "t_first", SessionKey: key, Prompt: "QUEUED-TIMER"}); !errors.Is(err, ErrQueuedForBusySession) {
+		t.Fatalf("timer during side turn = %v, want ErrQueuedForBusySession", err)
+	}
+
+	userDone := make(chan struct{})
+	acceptCode := make(chan int, 1)
+	go func() {
+		e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: key, MessageID: "NEW-TURN", Content: "NEW-TURN",
+			UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"}})
+		close(userDone)
+	}()
+	go func() {
+		_, code, _ := x.accept(queueTurnRequest{ItemID: "q_min_second", Attempt: "a2", Project: "test",
+			SessionKey: key, Prompt: "SECOND"})
+		acceptCode <- code
+	}()
+	side.s.finish("PATROL-DONE")
+	select {
+	case <-userDone:
+	case <-time.After(4 * time.Second):
+		t.Fatal("concurrent user message blocked")
+	}
+	select {
+	case code := <-acceptCode:
+		if code != http.StatusConflict {
+			t.Fatalf("concurrent accept = HTTP %d, want 409", code)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("concurrent accept blocked")
+	}
+
+	timer := tfNext(t, a, "QUEUED-TIMER")
+	if timer.s != main.s {
+		t.Fatal("queued timer did not stay on the primary agent session")
+	}
+	select {
+	case got := <-a.started:
+		t.Fatalf("new turn cut ahead of queued timer: %q", got.prompt)
+	default:
+	}
+	report := qminFinished(t, finished)
+	if report.Status != queueReportDone {
+		t.Fatalf("side report = %+v", report)
+	}
+
+	timer.s.finish("TIMER-DONE")
+	next := tfNext(t, a, "NEW-TURN")
+	if next.s != timer.s {
+		t.Fatal("queued user turn started a second agent session")
+	}
+	next.s.finish("NEW-TURN-DONE")
+	tfWait(t, func() bool { return tfSaw(p.tfPlatform, "NEW-TURN-DONE") })
+	qxIdle(t, e, key)
+	select {
+	case got := <-a.started:
+		t.Fatalf("concurrent double run: %q", got.prompt)
+	default:
+	}
+}
+
+// Stopping the side turn must close runDone and send the finished receipt
+// promptly even while the handed-off primary timer is still running.
+func TestQueueMinNewSessionStop(t *testing.T) {
+	e, p, a := qxEnv(t)
+	const key = "test:chat:commander"
+	_, main := qminMain(t, e, p, a, key)
+	x, finished := qminExecutor(t, e)
+	req := queueTurnRequest{ItemID: "q_min_stop", Attempt: "a_stop", Project: "test",
+		SessionKey: key, Prompt: "PATROL", NewSession: true}
+	start, code, err := x.accept(req)
+	if code != http.StatusAccepted || err != nil {
+		t.Fatalf("accept side turn = HTTP %d %v", code, err)
+	}
+	_ = tfNext(t, a, "PATROL")
+	if err := e.ExecuteTimerJob(&TimerJob{ID: "t_stop", SessionKey: key, Prompt: "SLOW-TIMER"}); !errors.Is(err, ErrQueuedForBusySession) {
+		t.Fatalf("timer during side turn = %v, want ErrQueuedForBusySession", err)
+	}
+	stop := queueStopRequest{ItemID: req.ItemID, Attempt: req.Attempt, TurnID: start.TurnID, LastEventAt: time.Now()}
+	if code, err := x.stop(t.Context(), stop); code != http.StatusAccepted || err != nil {
+		t.Fatalf("stop = HTTP %d %v", code, err)
+	}
+	timer := tfNext(t, a, "SLOW-TIMER")
+	if timer.s != main.s {
+		t.Fatal("stopped side turn did not hand off to the primary timer")
+	}
+	report := qminFinished(t, finished)
+	if report.Status != queueReportFailed {
+		t.Fatalf("stopped side report = %+v, want failed", report)
+	}
+	timer.s.finish("SLOW-TIMER-DONE")
+	tfWait(t, func() bool { return tfSaw(p.tfPlatform, "SLOW-TIMER-DONE") })
+	qxIdle(t, e, key)
+}
+
+// A canceled engine must release the primary lock without starting any drain.
+func TestQueueMinNewSessionEngineShutdown(t *testing.T) {
+	e, p, a := qxEnv(t)
+	const key = "test:chat:commander"
+	active, _ := qminMain(t, e, p, a, key)
+	x, finished := qminExecutor(t, e)
+	req := queueTurnRequest{ItemID: "q_min_ctx", Attempt: "a_ctx", Project: "test",
+		SessionKey: key, Prompt: "PATROL", NewSession: true}
+	if _, code, err := x.accept(req); code != http.StatusAccepted || err != nil {
+		t.Fatalf("accept side turn = HTTP %d %v", code, err)
+	}
+	entry := qminEntry(t, x, req.ItemID)
+	side := tfNext(t, a, "PATROL")
+	if err := e.ExecuteTimerJob(&TimerJob{ID: "t_ctx", SessionKey: key, Prompt: "ORPHAN-TIMER"}); !errors.Is(err, ErrQueuedForBusySession) {
+		t.Fatalf("timer during side turn = %v, want ErrQueuedForBusySession", err)
+	}
+	e.cancel()
+	side.s.finish("PATROL-DONE")
+	qminWaitRunDone(t, entry)
+	_ = qminFinished(t, finished)
+	if !active.TryLock() {
+		t.Fatal("primary session lock not released after engine shutdown")
+	}
+	active.Unlock()
+	e.interactiveMu.Lock()
+	state := e.interactiveStates[key]
+	e.interactiveMu.Unlock()
+	if state == nil {
+		t.Fatal("primary interactive state missing")
+	}
+	state.mu.Lock()
+	queued := len(state.pendingMessages)
+	state.mu.Unlock()
+	if queued != 1 {
+		t.Fatalf("queued timer count = %d, want 1 untouched", queued)
+	}
+	select {
+	case got := <-a.started:
+		t.Fatalf("timer drained despite canceled engine: %q", got.prompt)
+	default:
+	}
+}
+
+// If the primary route switched to a new session while the side turn ran, the
+// side exit must only unlock the old session and leave the new session's queue
+// and lock alone.
+func TestQueueMinNewSessionRouteSwitch(t *testing.T) {
+	e, p, a := qxEnv(t)
+	const key = "test:chat:commander"
+	active, _ := qminMain(t, e, p, a, key)
+	x, finished := qminExecutor(t, e)
+	req := queueTurnRequest{ItemID: "q_min_switch", Attempt: "a_switch", Project: "test",
+		SessionKey: key, Prompt: "PATROL", NewSession: true}
+	if _, code, err := x.accept(req); code != http.StatusAccepted || err != nil {
+		t.Fatalf("accept side turn = HTTP %d %v", code, err)
+	}
+	entry := qminEntry(t, x, req.ItemID)
+	side := tfNext(t, a, "PATROL")
+
+	switched := e.sessions.NewSession(key, "switched")
+	if e.sessions.LookupActive(key) != switched || switched == active {
+		t.Fatal("active session did not switch")
+	}
+	e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: key, MessageID: "B-FIRST", Content: "B-FIRST",
+		UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"}})
+	first := tfNext(t, a, "B-FIRST")
+	if first.s == side.s {
+		t.Fatal("new active session reused the side agent session")
+	}
+	e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: key, MessageID: "B-SECOND", Content: "B-SECOND",
+		UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"}})
+
+	e.interactiveMu.Lock()
+	state := e.interactiveStates[key]
+	e.interactiveMu.Unlock()
+	if state == nil {
+		t.Fatal("new active interactive state missing")
+	}
+	state.mu.Lock()
+	logical := state.logicalSessionID
+	queued := len(state.pendingMessages)
+	state.mu.Unlock()
+	if logical != switched.ID || queued != 1 {
+		t.Fatalf("new session state = logical %q queued %d, want %q and 1", logical, queued, switched.ID)
+	}
+
+	side.s.finish("PATROL-DONE")
+	qminWaitRunDone(t, entry)
+	_ = qminFinished(t, finished)
+	if active.Busy() {
+		t.Fatal("old active session remained locked after side exit")
+	}
+	if !switched.Busy() {
+		t.Fatal("side exit released the new active session lock")
+	}
+	state.mu.Lock()
+	queued = len(state.pendingMessages)
+	state.mu.Unlock()
+	if queued != 1 {
+		t.Fatalf("side exit changed new session queue: %d", queued)
+	}
+	select {
+	case got := <-a.started:
+		t.Fatalf("side exit consumed new session message: %q", got.prompt)
+	default:
+	}
+
+	first.s.finish("B-FIRST-DONE")
+	second := tfNext(t, a, "B-SECOND")
+	if second.s != first.s {
+		t.Fatal("new session queued turn changed backend")
+	}
+	second.s.finish("B-SECOND-DONE")
+	tfWait(t, func() bool { return tfSaw(p.tfPlatform, "B-SECOND-DONE") })
+	qxIdle(t, e, key)
+}
+
+// drainOrphanedQueue must refuse a state that belongs to a different logical
+// session and still release the passed session lock.
+// Negative control: without the logicalSessionID fence the other session's
+// queued message is sent on the caller's lock.
+func TestQueueMinDrainWrongSession(t *testing.T) {
+	e, p, a := qxEnv(t)
+	const key = "test:chat:commander"
+	owner := e.sessions.NewSession(key, "owner")
+	caller := e.sessions.NewSideSession(key, "caller")
+	if !caller.TryLock() {
+		t.Fatal("caller lock failed")
+	}
+	backend := &tfSession{id: "owner-backend", events: make(chan Event, 4), a: a}
+	state := &interactiveState{
+		logicalSessionID: owner.ID,
+		agentSession:     backend,
+		platform:         p,
+		replyCtx:         tfContext{"chat", "", "root"},
+		pendingMessages: []queuedMessage{{
+			content: "OTHER-QUEUED", platform: p, replyCtx: tfContext{"chat", "", "root"},
+		}},
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	drained := make(chan struct{})
+	go func() {
+		e.drainOrphanedQueue(caller, e.sessions, key, a, "")
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-time.After(4 * time.Second):
+		t.Fatal("wrong-session drain did not return promptly")
+	}
+	if caller.Busy() {
+		t.Fatal("wrong-session drain did not release the caller lock")
+	}
+	state.mu.Lock()
+	queued, stopped := len(state.pendingMessages), state.stopped
+	state.mu.Unlock()
+	if queued != 1 || stopped {
+		t.Fatalf("other session state changed: queued=%d stopped=%v", queued, stopped)
+	}
+	if !backend.Alive() {
+		t.Fatal("other session backend was closed")
+	}
+	select {
+	case got := <-a.started:
+		t.Fatalf("wrong-session drain sent %q", got.prompt)
+	default:
+	}
+}
+
+type qminSlowAliveSession struct {
+	stubAgentSession
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *qminSlowAliveSession) Alive() bool {
+	s.once.Do(func() { close(s.entered) })
+	<-s.release
+	return true
+}
+
+// cleanupInteractiveState may race with drainOrphanedQueue on the same key;
+// under -race the locked backend snapshot must stay race-free and the session
+// lock must be released exactly once.
+func TestQueueMinCleanupRace(t *testing.T) {
+	e, p, a := qxEnv(t)
+	const key = "test:chat:commander"
+	session := e.sessions.NewSession(key, "active")
+	if !session.TryLock() {
+		t.Fatal("active lock failed")
+	}
+	backend := &qminSlowAliveSession{entered: make(chan struct{}), release: make(chan struct{})}
+	state := &interactiveState{
+		logicalSessionID: session.ID,
+		agentSession:     backend,
+		platform:         p,
+		replyCtx:         tfContext{"chat", "", "root"},
+		pendingMessages: []queuedMessage{{
+			content: "RACE-QUEUED", platform: p, replyCtx: tfContext{"chat", "", "root"},
+		}},
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	drained := make(chan struct{})
+	go func() {
+		e.drainOrphanedQueue(session, e.sessions, key, a, "")
+		close(drained)
+	}()
+	select {
+	case <-backend.entered:
+	case <-time.After(4 * time.Second):
+		close(backend.release)
+		t.Fatal("drain never reached the backend liveness check")
+	}
+	cleaned := make(chan struct{})
+	go func() {
+		e.cleanupInteractiveState(key)
+		close(cleaned)
+	}()
+	select {
+	case <-cleaned:
+	case <-time.After(4 * time.Second):
+		close(backend.release)
+		t.Fatal("cleanup blocked behind drain")
+	}
+	close(backend.release)
+	select {
+	case <-drained:
+	case <-time.After(4 * time.Second):
+		t.Fatal("drain did not finish after cleanup released the backend")
+	}
+	if session.Busy() {
+		t.Fatal("session lock was not released after concurrent cleanup")
+	}
+}
+
+// Muting the side turn only wraps its local platform; a timer queued on the
+// primary session still drains through the original non-muted platform.
+func TestQueueMinMuteIsolation(t *testing.T) {
+	e, p, a := qxEnv(t)
+	const key = "test:chat:commander"
+	_, main := qminMain(t, e, p, a, key)
+	p.clearSent()
+	x, finished := qminExecutor(t, e)
+	req := queueTurnRequest{ItemID: "q_min_mute", Attempt: "a_mute", Project: "test",
+		SessionKey: key, Prompt: "MUTED-SIDE", Mute: true, Visible: true, NewSession: true}
+	if _, code, err := x.accept(req); code != http.StatusAccepted || err != nil {
+		t.Fatalf("accept muted side turn = HTTP %d %v", code, err)
+	}
+	side := tfNext(t, a, "MUTED-SIDE")
+	if err := e.ExecuteTimerJob(&TimerJob{ID: "t_mute", SessionKey: key, Prompt: "MAIN-TIMER"}); !errors.Is(err, ErrQueuedForBusySession) {
+		t.Fatalf("timer during muted side turn = %v, want ErrQueuedForBusySession", err)
+	}
+	side.s.finish("MUTED-SIDE-REPLY")
+	timer := tfNext(t, a, "MAIN-TIMER")
+	if timer.s != main.s {
+		t.Fatal("muted side exit did not resume the primary agent session")
+	}
+	report := qminFinished(t, finished)
+	if report.Status != queueReportDone || !strings.Contains(report.Tail, "MUTED-SIDE-REPLY") {
+		t.Fatalf("muted side report = %+v", report)
+	}
+	timer.s.finish("MAIN-TIMER-DONE")
+	tfWait(t, func() bool { return tfSaw(p.tfPlatform, "MAIN-TIMER-DONE") })
+	if tfSaw(p.tfPlatform, "MUTED-SIDE") {
+		t.Fatalf("muted side output leaked to primary platform: %q", p.getSent())
+	}
+	qxIdle(t, e, key)
+}

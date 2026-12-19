@@ -271,28 +271,32 @@ func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager
 	go x.reportTurn(entry)
 	defer close(entry.runDone)
 	defer observation.finish("failed", "error_or_interrupted", "")
-	key := engine.interactiveKeyForSessionKey(req.SessionKey)
-	workspace := strings.TrimSuffix(key, ":"+req.SessionKey)
-	if workspace == key {
+	primaryKey := engine.interactiveKeyForSessionKey(req.SessionKey)
+	workspace := strings.TrimSuffix(primaryKey, ":"+req.SessionKey)
+	if workspace == primaryKey {
 		workspace = ""
 	}
 
 	session := active
+	turnKey := primaryKey
 	if req.NewSession {
 		session = manager.NewSideSession(req.SessionKey, "queue-"+req.ItemID)
 		session.TryLock()
-		sideKey := key + "#queue:" + session.ID
+		turnKey = primaryKey + "#queue:" + session.ID
 		defer func() {
-			engine.cleanupInteractiveState(sideKey)
-			active.Unlock()
-			if active.TryLock() {
-				engine.drainOrphanedQueue(active, manager, key, agent, workspace)
+			engine.cleanupInteractiveState(turnKey)
+			if x.ctx.Err() != nil || engine.ctx.Err() != nil || manager.LookupActive(req.SessionKey) != active {
+				active.Unlock()
+				return
 			}
+			// Hand the held primary-session lock directly to the drain
+			// goroutine so a new turn cannot overtake queued timers and
+			// closing runDone does not wait for them.
+			go engine.drainOrphanedQueue(active, manager, primaryKey, agent, workspace)
 		}()
-		key = sideKey
 	}
 	observation.mu.Lock()
-	entry.key = key
+	entry.key = turnKey
 	observation.mu.Unlock()
 	if req.Mute {
 		platform = &mutePlatform{platform}
@@ -321,7 +325,7 @@ func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager
 		SessionKey: req.SessionKey, Platform: platform.Name(), UserID: "center_queue",
 		Content: prompt, ReplyCtx: replyCtx, queueItemID: req.ItemID, queueTurn: observation,
 	}
-	engine.processInteractiveMessageWith(platform, msg, session, agent, manager, key, workspace, req.SessionKey)
+	engine.processInteractiveMessageWith(platform, msg, session, agent, manager, turnKey, workspace, req.SessionKey)
 }
 
 func (x *queueExecutor) reportTurn(entry *queueExecution) {
