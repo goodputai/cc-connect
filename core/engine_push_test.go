@@ -1565,3 +1565,209 @@ func TestPushUnavailableDuringHistoryRecoveryRetrySend(t *testing.T) {
 	tfNext(t, &a.tfAgent, "B").s.finish("ok-b")
 	qxIdle(t, e, pushKey)
 }
+
+func TestPushAndBatchInboxDirectPreemptCompatibility(t *testing.T) {
+	t.Run("batch_inbox_direct_preempt_retains_batch", func(t *testing.T) {
+		e, p, a := qxEnv(t)
+		c, _, stops := directPreemptTestCenter(t, e)
+		c.spawn = func(f func()) { f() }
+		if err := e.SetBatchInbox(BatchInboxConfig{
+			ChannelPrefix: "test:chat:", SessionKey: directPreemptTestKey,
+			Debounce: time.Nanosecond, MaxWait: time.Nanosecond, Prompt: "BATCH HOLD",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		e.markPlatformReady(p)
+		e.ReceiveMessage(p, &Message{
+			SessionKey: "test:chat:sender", Platform: "test", MessageID: "batch-record",
+			UserID: "sender", Content: "durable record", ReplyCtx: tfContext{"chat", "", "root"},
+		})
+		done := make(chan struct{})
+		go func() { defer close(done); e.runBatchInbox() }()
+		old := tfNext(t, a, "BATCH HOLD").s
+		id := postDirectPreemptTestOrder(t, c)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		c.step(ctx)
+		if stops.Load() != 1 || old.Alive() {
+			t.Fatalf("batch turn was not stopped: alive=%v stop calls=%d", old.Alive(), stops.Load())
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatal("preempted batch did not exit")
+		}
+		got := e.batchInbox.status()
+		if got["running"] != false || got["in_flight"] != 0 || got["paused"] != true || got["pending"] != 1 {
+			t.Fatalf("preempted batch should retain records and pause: %+v", got)
+		}
+		c.step(ctx)
+		tfNext(t, a, "NEW ORDER").s.finish("NEW-DONE")
+		tfWait(t, func() bool { return c.lookup(id).Status == queueStatusDone })
+		qxIdle(t, e, directPreemptTestKey)
+	})
+
+	t.Run("push_drain_blocks_direct_preempt", func(t *testing.T) {
+		e, _, a, send, release := pushEnv(t, "")
+		release()
+		send("A")
+		tfNext(t, &a.tfAgent, "A")
+		session := e.sessions.LookupActive(pushKey)
+		if session == nil {
+			t.Fatal("no active session")
+		}
+		msg := &Message{
+			Platform: "test", SessionKey: pushKey, MessageID: "timer-queued",
+			UserID: "timer", UserName: "timer", Content: "TIMER QUEUED", ReplyCtx: "timer-ctx",
+		}
+		if err := e.queueScheduledForBusySession(&pushPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}, msg, session, e.sessions, pushKey, e.agent, ""); !errors.Is(err, ErrQueuedForBusySession) {
+			t.Fatalf("queue scheduled prompt = %v, want ErrQueuedForBusySession", err)
+		}
+		send("/push")
+		timerTurn := tfNext(t, &a.tfAgent, "TIMER QUEUED")
+		pushFlags := func() (bool, bool) {
+			e.interactiveMu.Lock()
+			st := e.interactiveStates[pushKey]
+			e.interactiveMu.Unlock()
+			if st == nil {
+				return false, false
+			}
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			return st.pushDrain, st.directPreempted
+		}
+		tfWait(t, func() bool {
+			drain, _ := pushFlags()
+			return drain
+		})
+		session.mu.Lock()
+		started, source := session.queueTurnStart, session.queueTurnSource
+		session.mu.Unlock()
+		if source != "timer" {
+			t.Fatalf("drained push turn source = %q, want timer", source)
+		}
+		api := &APIServer{engines: map[string]*Engine{"push": e}}
+		exec := newQueueExecutor(api, context.Background(), nil)
+		exec.halt = func(string) (bool, error) { return false, nil }
+		code, err := exec.stopSession(context.Background(), queueSessionStopRequest{
+			Project: "push", SessionKey: pushKey, TurnStartedAt: started, Preempt: true,
+		})
+		if code != http.StatusConflict || !errors.Is(err, errQueueTurnChanged) {
+			t.Fatalf("direct preempt during push drain = HTTP %d, %v; want 409 errQueueTurnChanged", code, err)
+		}
+		if drain, preempted := pushFlags(); !drain || preempted {
+			t.Fatalf("push drain state changed by direct preempt: drain=%v preempted=%v", drain, preempted)
+		}
+		if !session.Busy() {
+			t.Fatal("direct preempt ended the push drain session")
+		}
+		timerTurn.s.finish("timer-done")
+		qxIdle(t, e, pushKey)
+	})
+}
+
+func TestPushAndManualStopSealsPushState(t *testing.T) {
+	sealedState := func(t *testing.T, e *Engine, old *interactiveState) *interactiveState {
+		t.Helper()
+		e.interactiveMu.Lock()
+		st := e.interactiveStates[pushKey]
+		e.interactiveMu.Unlock()
+		if st == nil || st == old || !st.isPushSealedTombstone() {
+			t.Fatalf("manual stop did not replace push state with sealed tombstone: %+v", st)
+		}
+		st.mu.Lock()
+		sealed, stopped, backend, pending := st.pushSealed, st.stopped, st.agentSession, len(st.pendingMessages)
+		st.mu.Unlock()
+		if !sealed || !stopped || backend != nil || pending != 0 {
+			t.Fatalf("tombstone fields invalid: sealed=%v stopped=%v backend=%v pending=%d", sealed, stopped, backend, pending)
+		}
+		old.mu.Lock()
+		oldStopped, oldPending := old.stopped, len(old.pendingMessages)
+		old.mu.Unlock()
+		if !oldStopped || oldPending != 0 {
+			t.Fatalf("old push state leaked: stopped=%v pending=%d", oldStopped, oldPending)
+		}
+		return st
+	}
+
+	t.Run("push_drain", func(t *testing.T) {
+		e, p, a, send, release := pushEnv(t, "")
+		release()
+		send("A")
+		tfNext(t, &a.tfAgent, "A")
+		send("B")
+		send("C")
+		send("/push")
+		tfNext(t, &a.tfAgent, "B")
+		e.interactiveMu.Lock()
+		old := e.interactiveStates[pushKey]
+		e.interactiveMu.Unlock()
+		if old == nil {
+			t.Fatal("missing push drain state")
+		}
+		tfWait(t, func() bool {
+			old.mu.Lock()
+			defer old.mu.Unlock()
+			return old.pushDrain
+		})
+		p.clearSent()
+		send("/stop")
+		st := sealedState(t, e, old)
+		_ = st
+		got := strings.Join(p.getSent(), " ")
+		if !strings.Contains(got, e.i18n.T(MsgExecutionStopped)) {
+			t.Fatalf("/stop during push drain did not acknowledge stop: %s", got)
+		}
+		if len(a.started) != 0 {
+			t.Fatal("manual stop resumed a queued push drain turn")
+		}
+		p.clearSent()
+		send("/stop")
+		got = strings.Join(p.getSent(), " ")
+		if !strings.Contains(got, e.i18n.T(MsgNoExecution)) || strings.Contains(got, e.i18n.T(MsgExecutionStopped)) {
+			t.Fatalf("idle /stop after sealed push = %q, want MsgNoExecution", got)
+		}
+		qxIdle(t, e, pushKey)
+	})
+
+	t.Run("push_recovery", func(t *testing.T) {
+		e, p, a, send, release := pushEnv(t, "")
+		send("A")
+		tfNext(t, &a.tfAgent, "A")
+		send("B")
+		send("C")
+		send("/push")
+		pushAwait(t, a.closing)
+		e.interactiveMu.Lock()
+		old := e.interactiveStates[pushKey]
+		e.interactiveMu.Unlock()
+		if old == nil {
+			t.Fatal("missing push recovery state")
+		}
+		old.mu.Lock()
+		recovering := old.pushRecovery
+		old.mu.Unlock()
+		if !recovering {
+			t.Fatal("expected push state to be in recovery before close acknowledges")
+		}
+		if !e.stopManualInteractiveSession(pushKey, e.interactiveKeyForSessionKey(pushKey)) {
+			t.Fatal("stopManualInteractiveSession returned false during push recovery")
+		}
+		sealedState(t, e, old)
+		p.clearSent()
+		send("/stop")
+		got := strings.Join(p.getSent(), " ")
+		if !strings.Contains(got, e.i18n.T(MsgNoExecution)) || strings.Contains(got, e.i18n.T(MsgExecutionStopped)) {
+			t.Fatalf("second /stop after sealed push = %q, want MsgNoExecution", got)
+		}
+		session := e.sessions.LookupActive(pushKey)
+		if session == nil {
+			t.Fatal("missing active session during push recovery")
+		}
+		release()
+		tfWait(t, func() bool { return !session.Busy() })
+		if len(a.started) != 0 {
+			t.Fatal("manual stop resumed a queued turn")
+		}
+	})
+}

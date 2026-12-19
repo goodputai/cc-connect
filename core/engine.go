@@ -7539,7 +7539,6 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			e.send(queued.platform, queued.replyCtx, e.i18n.T(MsgExecutionStopped))
 			continue
 		}
-		session.setQueueTurn(started, queued.userID, "", e.queueStallThreshold())
 		drainPushes := make(chan pushRequest, 1)
 		state.push = drainPushes
 		state.pushSending = true
@@ -11729,6 +11728,9 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 
 func (e *Engine) stopManualInteractiveSession(sessionKey, interactiveKey string) bool {
 	match := func(state *interactiveState) bool {
+		if state.pushSealed && state.stopped && state.agentSession == nil {
+			return false // sealed /push tombstone holds no live execution
+		}
 		if state.queueTurn != nil {
 			state.queueTurn.markManualStop()
 		}
