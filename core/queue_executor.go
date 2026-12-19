@@ -365,7 +365,9 @@ func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManag
 	state := e.interactiveStates[key]
 	if state == nil {
 		e.ensureInteractiveStateForQueueingLocked(key, p, replyCtx)
-		return e.interactiveStates[key], http.StatusAccepted, nil
+		state = e.interactiveStates[key]
+		state.logicalSessionID = active.ID
+		return state, http.StatusAccepted, nil
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
@@ -378,11 +380,21 @@ func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManag
 	switch {
 	case state.agentSession != nil && state.agentSession.Alive():
 		state.patrolReserved = true
+		if state.logicalSessionID == "" {
+			state.logicalSessionID = active.ID
+		}
 	case state.agentSession == nil && (state.placeholder || state.rotationRecovery):
 		state.patrolReserved = false
+		if state.logicalSessionID == "" {
+			state.logicalSessionID = active.ID
+		}
 	default:
 		deadBackend = state.agentSession
-		e.interactiveStates[key] = state.replaceForPatrolLocked(p, replyCtx, req.SessionKey, expectedWorkspace)
+		replacement := state.replaceForPatrolLocked(p, replyCtx, req.SessionKey, expectedWorkspace)
+		if replacement.logicalSessionID == "" {
+			replacement.logicalSessionID = active.ID
+		}
+		e.interactiveStates[key] = replacement
 	}
 	return e.interactiveStates[key], http.StatusAccepted, nil
 }

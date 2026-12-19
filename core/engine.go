@@ -3595,8 +3595,17 @@ func (e *Engine) drainOrphanedQueueMode(session *Session, sessions *SessionManag
 		}
 	}()
 	if route == "" || sessions.LookupActive(route) != session {
+		orphan := e.detachOrphanedReservationLocked(interactiveKey, session.ID)
 		e.interactiveMu.Unlock()
+		if orphan != nil && !asyncWork {
+			e.cleanupInteractiveState(interactiveKey, orphan)
+			session.Unlock()
+			return
+		}
 		session.Unlock()
+		if orphan != nil {
+			go e.cleanupInteractiveState(interactiveKey, orphan)
+		}
 		return
 	}
 	if state != nil {
@@ -3639,8 +3648,6 @@ func (e *Engine) drainOrphanedQueueMode(session *Session, sessions *SessionManag
 		}
 		return
 	}
-	hasQueued := len(state.pendingMessages) > 0
-	recovering := state.rotationRecovery && hasQueued
 	rearm := state.patrolReserved && state.agentSessionIdleToken != 0
 	state.patrolReserved = false
 	if rearm {
@@ -3649,17 +3656,20 @@ func (e *Engine) drainOrphanedQueueMode(session *Session, sessions *SessionManag
 	state.mu.Unlock()
 	e.interactiveMu.Unlock()
 
+	if rearm {
+		e.scheduleAgentSessionIdleClose(interactiveKey, state)
+	}
+
 	finishHotDrain := func() {
-		if rearm {
-			e.scheduleAgentSessionIdleClose(interactiveKey, state)
-		}
 		unlocked := false
 		defer func() {
 			if !unlocked {
 				e.rotationMu.Lock()
-				if op, ok := sessions.PendingRotation(route, session.ID); ok {
-					if err := sessions.FinishRotation(op.RequestID, "FAILED", "turn ended before final reply confirmation"); err != nil {
-						slog.Error("rotation early-return receipt", "error", err)
+				if !e.drainCanceled() {
+					if op, ok := sessions.PendingRotation(sessions.KeyForSession(session.ID), session.ID); ok {
+						if err := sessions.FinishRotation(op.RequestID, "FAILED", "turn ended before final reply confirmation"); err != nil {
+							slog.Error("rotation early-return receipt", "error", err)
+						}
 					}
 				}
 				session.Unlock()
@@ -3667,9 +3677,18 @@ func (e *Engine) drainOrphanedQueueMode(session *Session, sessions *SessionManag
 			}
 		}()
 
+		state.mu.Lock()
+		if e.drainCanceled() || state.stopped {
+			state.mu.Unlock()
+			return
+		}
+		currentBackend := state.agentSession
+		currentRecovering := state.rotationRecovery && len(state.pendingMessages) > 0
+		state.mu.Unlock()
+
 		// A dead process whose queue was retained for --resume is recovered by
 		// drainPendingMessages; only drop when there is nothing to recover.
-		if !recovering && (backend == nil || !backend.Alive()) {
+		if !currentRecovering && (currentBackend == nil || !currentBackend.Alive()) {
 			e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent session ended"))
 			return
 		}
@@ -3684,7 +3703,51 @@ func (e *Engine) drainOrphanedQueueMode(session *Session, sessions *SessionManag
 		unlocked = e.drainPendingMessages(state, session, sessions, interactiveKey)
 	}
 
-	if asyncWork && hasQueued {
+	if asyncWork {
+		// Non-blocking: starts the reader only when alive and not already running.
+		e.restartUnsolicitedReaderIfClean(state, session, sessions, interactiveKey)
+
+		e.rotationMu.Lock()
+		currentRoute := sessions.KeyForSession(session.ID)
+		if currentRoute == "" || sessions.LookupActive(currentRoute) != session {
+			e.interactiveMu.Lock()
+			orphan := e.detachOrphanedReservationLocked(interactiveKey, session.ID)
+			e.interactiveMu.Unlock()
+			session.Unlock()
+			e.rotationMu.Unlock()
+			if orphan != nil {
+				go e.cleanupInteractiveState(interactiveKey, orphan)
+			}
+			return
+		}
+		_, pending := sessions.PendingRotation(currentRoute, session.ID)
+		state.mu.Lock()
+		if e.drainCanceled() {
+			state.mu.Unlock()
+			session.Unlock()
+			e.rotationMu.Unlock()
+			return
+		}
+		if state.stopped {
+			state.mu.Unlock()
+			if op, ok := sessions.PendingRotation(currentRoute, session.ID); ok {
+				if err := sessions.FinishRotation(op.RequestID, "FAILED", "turn ended before final reply confirmation"); err != nil {
+					slog.Error("rotation early-return receipt", "error", err)
+				}
+			}
+			session.Unlock()
+			e.rotationMu.Unlock()
+			return
+		}
+		if !pending && !state.rotationRecovery && len(state.pendingMessages) == 0 {
+			session.Unlock()
+			state.mu.Unlock()
+			e.rotationMu.Unlock()
+			return
+		}
+		state.mu.Unlock()
+		e.rotationMu.Unlock()
+
 		delegated = true
 		go func() {
 			defer e.idleAfterDrain(route)
@@ -3693,6 +3756,38 @@ func (e *Engine) drainOrphanedQueueMode(session *Session, sessions *SessionManag
 		return
 	}
 	finishHotDrain()
+}
+
+// detachOrphanedReservationLocked clears patrolReserved on an inactive
+// session's interactiveState and either deletes an empty cold placeholder
+// immediately or returns the state for out-of-lock cleanup.
+// Caller holds e.interactiveMu (and optionally e.rotationMu).
+func (e *Engine) detachOrphanedReservationLocked(key, sessionID string) *interactiveState {
+	if e.drainCanceled() {
+		return nil
+	}
+	state := e.interactiveStates[key]
+	if state == nil {
+		return nil
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.stopped || state.logicalSessionID != sessionID {
+		return nil
+	}
+	state.patrolReserved = false
+	if state.agentSession == nil && len(state.pendingMessages) == 0 &&
+		state.unsolicitedDone == nil && state.pending == nil {
+		state.markStoppedLocked()
+		if state.agentSessionIdleCancel != nil {
+			state.agentSessionIdleCancel()
+			state.agentSessionIdleCancel = nil
+		}
+		state.agentSessionIdleToken = 0
+		delete(e.interactiveStates, key)
+		return nil
+	}
+	return state
 }
 
 // ──────────────────────────────────────────────────────────────

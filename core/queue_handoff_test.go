@@ -1729,3 +1729,168 @@ func TestDeleteByIDBlocksCommitIDAndEventResult(t *testing.T) {
 		t.Fatalf("DeleteByID orphan interactiveState not cleaned up: %+v", left)
 	}
 }
+
+
+type qxGated230002Platform struct {
+	*tqPlatform
+	mu        sync.Mutex
+	gateOn    bool
+	entered   chan struct{}
+	release   chan struct{}
+	enterOnce sync.Once
+	sendErr   error
+}
+
+func (p *qxGated230002Platform) Send(ctx context.Context, replyCtx any, content string) error {
+	p.mu.Lock()
+	gated := p.gateOn && strings.Contains(content, "run hot visible")
+	err := p.sendErr
+	p.mu.Unlock()
+	if gated {
+		p.enterOnce.Do(func() { close(p.entered) })
+		<-p.release
+		return err
+	}
+	return p.tqPlatform.Send(ctx, replyCtx, content)
+}
+
+func TestQueueExecutorFastFail230002HotDoesNotBlockReporting(t *testing.T) {
+	feishuErr := errors.New("feishu send failed: code=230002 msg=Bot/User can NOT be out of the chat")
+
+	for _, kind := range []string{"pending_rotation", "queued_turn"} {
+		t.Run(kind, func(t *testing.T) {
+			base := &tqPlatform{&tfPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, limit: 4}}
+			gp := &qxGated230002Platform{
+				tqPlatform: base,
+				entered:  make(chan struct{}),
+				release:  make(chan struct{}),
+				sendErr:  feishuErr,
+			}
+
+			blockStart := make(chan struct{})
+			startGateActive := false
+			var startMu sync.Mutex
+			tfA := &tfAgent{started: make(chan tfStart, 16)}
+			a := &controllableAgent{
+				startSessionFn: func(ctx context.Context, sessionID string) (AgentSession, error) {
+					startMu.Lock()
+					gated := startGateActive
+					startMu.Unlock()
+					if gated {
+						select {
+						case <-blockStart:
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					}
+					return tfA.StartSession(ctx, sessionID)
+				},
+			}
+
+			e := NewEngine("test", a, []Platform{gp}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+			e.dataDir = t.TempDir()
+			t.Cleanup(func() {
+				startMu.Lock()
+				if startGateActive {
+					startGateActive = false
+					close(blockStart)
+				}
+				startMu.Unlock()
+				_ = e.Stop()
+			})
+
+			// Warm up a hot live backend on qxRoute.
+			e.ReceiveMessage(gp, &Message{Platform: "test", SessionKey: qxRoute, MessageID: "WARM", Content: "WARM", UserID: "u", ReplyCtx: tfContext{"chat", "", "root"}})
+			tfNext(t, tfA, "WARM").s.finish("WARM-OK")
+			qxIdle(t, e, qxRoute)
+			active := e.sessions.GetOrCreateActive(qxRoute)
+
+			gp.mu.Lock()
+			gp.gateOn = true
+			gp.mu.Unlock()
+
+			api := &APIServer{engines: map[string]*Engine{"test": e}}
+			reports := make(chan queueTurnReport, 4)
+			x := newQueueExecutor(api, context.Background(), func(_ context.Context, _, event string, body queueTurnReport) error {
+				if event == "finished" {
+					reports <- body
+				}
+				return nil
+			})
+			x.halt = func(string) (bool, error) { return false, nil }
+
+			_, code, err := x.accept(queueTurnRequest{
+				ItemID: "q_230002_hot_" + kind, Attempt: "a1", Project: "test",
+				SessionKey: qxRoute, Prompt: "run hot visible", Visible: true,
+			})
+			if err != nil || code != http.StatusAccepted {
+				t.Fatalf("accept: HTTP %d err=%v", code, err)
+			}
+
+			select {
+			case <-gp.entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("visible prompt send not entered")
+			}
+
+			if kind == "pending_rotation" {
+				startMu.Lock()
+				startGateActive = true
+				startMu.Unlock()
+				op, rotErr := e.ScheduleRotation(RotateRequest{
+					Project:           "test",
+					SessionKey:        qxRoute,
+					ExpectedSessionID: active.ID,
+					RequestID:         "rot-hot-230002",
+					Handoff:           "handoff while 230002 in flight",
+				})
+				if rotErr != nil || op.Status != "SCHEDULED" {
+					t.Fatalf("ScheduleRotation: state=%q err=%v", op.Status, rotErr)
+				}
+			} else {
+				qxFireTimer(t, e, qxRoute)
+				qxUntil(t, func() bool {
+					st := qxPrimary(e)
+					if st == nil {
+						return false
+					}
+					st.mu.Lock()
+					defer st.mu.Unlock()
+					return len(st.pendingMessages) == 1
+				})
+			}
+
+			// Release platform.Send so it returns 230002 while rotation/queued work is blocked.
+			close(gp.release)
+
+			select {
+			case rep := <-reports:
+				if rep.Status != queueReportFailed || rep.Reason != queueReasonBotNotInChat {
+					t.Fatalf("unexpected report: %+v", rep)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("230002 fast-fail report blocked by hot %s", kind)
+			}
+
+			gp.mu.Lock()
+			gp.gateOn = false
+			gp.mu.Unlock()
+
+			if kind == "pending_rotation" {
+				startMu.Lock()
+				startGateActive = false
+				close(blockStart)
+				startMu.Unlock()
+				tfNext(t, tfA, "handoff while 230002 in flight").s.finish("ROT-OK")
+				qxUntil(t, func() bool {
+					cur := e.sessions.LookupActive(qxRoute)
+					return cur != nil && cur.ID != active.ID && !cur.Busy() && !active.Busy()
+				})
+			} else {
+				// Queued timer now runs asynchronously on the hot backend; unblock and verify clean release.
+				tfNext(t, tfA, "FIRST").s.finish("TIMER-OK")
+				qxUntil(t, func() bool { return !active.Busy() })
+			}
+		})
+	}
+}

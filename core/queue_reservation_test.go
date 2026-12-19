@@ -89,7 +89,7 @@ func TestQueueExecutorNewSessionDrainsTimersResidual(t *testing.T) {
 			} else if reserved != old {
 				reserved.mu.Lock()
 				valid := reserved.placeholder && reserved.goalSeq == 7 && reserved.lastCompletedUserMessageTimeMs == 123 &&
-					reserved.rotationRouteKey == qxRoute && reserved.logicalSessionID == old.logicalSessionID && reserved.agent == old.agent && reserved.eventsNeedResync
+					reserved.rotationRouteKey == qxRoute && reserved.logicalSessionID == active.ID && reserved.agent == old.agent && reserved.eventsNeedResync
 				reserved.mu.Unlock()
 				old.mu.Lock()
 				detached := old.stopped && old.pendingMessages == nil && old.agentSession == nil && old.pending == nil &&
@@ -624,4 +624,102 @@ func (s *qxDeadCloseTrackSession) Close() error {
 		s.once.Do(s.onClose)
 	}
 	return s.tfSession.Close()
+}
+
+
+func TestQueueExecutorDeleteOrSwitchCleansOrphanReservation(t *testing.T) {
+	for _, kind := range []string{"hot_delete_by_id", "hot_switch_session", "cold_placeholder_delete_by_id", "release_rotation_reservation_delete_by_id"} {
+		t.Run(kind, func(t *testing.T) {
+			e, p, a := qxEnv(t)
+			s1 := e.sessions.GetOrCreateActive(qxRoute)
+
+			var closedCh chan struct{}
+			if kind != "cold_placeholder_delete_by_id" {
+				closedCh = make(chan struct{})
+				live := &qxDeadCloseTrackSession{
+					tfSession: &tfSession{id: "hot-s1", a: a, events: make(chan Event, 4)},
+					onClose:   func() { close(closedCh) },
+				}
+				e.interactiveMu.Lock()
+				e.interactiveStates[qxRoute] = &interactiveState{
+					agentSession:     live,
+					agent:            a,
+					platform:         p,
+					replyCtx:         tfContext{"chat", "", "root"},
+					logicalSessionID: s1.ID,
+				}
+				e.interactiveMu.Unlock()
+			}
+
+			if kind == "release_rotation_reservation_delete_by_id" {
+				if !s1.TryLock() {
+					t.Fatal("lock s1")
+				}
+				e.interactiveMu.Lock()
+				e.interactiveStates[qxRoute].patrolReserved = true
+				e.interactiveMu.Unlock()
+				if !e.sessions.DeleteByID(s1.ID) {
+					t.Fatal("DeleteByID failed")
+				}
+				s2 := e.sessions.GetOrCreateActive(qxRoute)
+				e.releaseRotationReservation(s1, e.sessions, qxRoute)
+				if s1.Busy() {
+					t.Fatal("deleted session still locked")
+				}
+				select {
+				case <-closedCh:
+				case <-time.After(3 * time.Second):
+					t.Fatal("orphan hot backend was not closed")
+				}
+				qxUntil(t, func() bool {
+					e.interactiveMu.Lock()
+					defer e.interactiveMu.Unlock()
+					return e.interactiveStates[qxRoute] == nil
+				})
+				binding := e.snapshotQueueBinding(qxRoute)
+				st, code, err := e.reserveQueueSession(queueTurnRequest{SessionKey: qxRoute, NewSession: true}, e.sessions, s2, p, tfContext{"chat", "", "root"}, qxRoute, "", binding)
+				if err != nil || code != http.StatusAccepted || st == nil {
+					t.Fatalf("reserve on s2 after orphan cleanup: code=%d err=%v", code, err)
+				}
+				s2.Unlock()
+				return
+			}
+
+			x, side, _, _ := qxPatrol(t, e, a, qxRoute)
+			var s2 *Session
+			if kind == "hot_switch_session" {
+				s2 = e.sessions.NewSession(qxRoute, "switched")
+				if _, err := e.sessions.SwitchSession(qxRoute, s2.ID); err != nil {
+					t.Fatalf("SwitchSession: %v", err)
+				}
+			} else {
+				if !e.sessions.DeleteByID(s1.ID) {
+					t.Fatal("DeleteByID failed")
+				}
+				s2 = e.sessions.GetOrCreateActive(qxRoute)
+			}
+			side.s.finish("PATROL-DONE")
+			qxWaitReported(t, x)
+
+			qxUntil(t, func() bool { return !s1.Busy() })
+			if closedCh != nil {
+				select {
+				case <-closedCh:
+				case <-time.After(3 * time.Second):
+					t.Fatal("orphan hot backend was not closed after patrol")
+				}
+			}
+			qxUntil(t, func() bool {
+				e.interactiveMu.Lock()
+				defer e.interactiveMu.Unlock()
+				return e.interactiveStates[qxRoute] == nil
+			})
+			binding := e.snapshotQueueBinding(qxRoute)
+			st, code, err := e.reserveQueueSession(queueTurnRequest{SessionKey: qxRoute, NewSession: true}, e.sessions, s2, p, tfContext{"chat", "", "root"}, qxRoute, "", binding)
+			if err != nil || code != http.StatusAccepted || st == nil {
+				t.Fatalf("reserve on replacement session s2: code=%d err=%v (permanent 409 regression)", code, err)
+			}
+			s2.Unlock()
+		})
+	}
 }

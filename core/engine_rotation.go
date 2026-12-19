@@ -531,8 +531,17 @@ func (e *Engine) releaseRotationReservation(session *Session, sm *SessionManager
 	e.rotationMu.Lock()
 	route := sm.KeyForSession(session.ID)
 	if e.drainCanceled() || route == "" || sm.LookupActive(route) != session {
+		var orphan *interactiveState
+		if !e.drainCanceled() {
+			e.interactiveMu.Lock()
+			orphan = e.detachOrphanedReservationLocked(key, session.ID)
+			e.interactiveMu.Unlock()
+		}
 		session.Unlock()
 		e.rotationMu.Unlock()
+		if orphan != nil {
+			go e.cleanupInteractiveState(key, orphan)
+		}
 		e.idleAfterDrain(route)
 		return
 	}
