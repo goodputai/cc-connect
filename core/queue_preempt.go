@@ -42,6 +42,9 @@ func matchesTakeoverStop(it *queueItem, req queueStopRequest) bool {
 	if !takeoverStopNeeded(it) {
 		return false
 	}
+	if it.CancelStopPending {
+		return it.Attempt == req.Attempt && (it.TurnID == "" || it.TurnID == req.TurnID)
+	}
 	if it.Kind == queueKindCompletion {
 		return it.PreemptStopAttempt == req.Attempt && it.PreemptStopTurnID == req.TurnID
 	}
@@ -78,11 +81,21 @@ func (c *queueCenter) takeoverStopFromViewLocked(it *queueItem, view queueView) 
 	if !view.Reachable || (!takeoverStopNeeded(it) && it.PreemptStopAttempt == "") {
 		return nil
 	}
+	if it.CancelStopPending {
+		if it.TurnID != "" && it.TakeoverStopFailures == 0 {
+			// The first request can use the start acknowledgement even
+			// when the cached session view still predates dispatch.
+			return it
+		}
+		if !cancelledStopRecheckReady(it, view, c.now()) {
+			return nil
+		}
+	}
 	row, ok := view.session(it.Project, it.SessionKey)
 	if !ok || row.ItemID != it.ID || row.TurnID == "" {
 		return nil
 	}
-	if it.Kind == queueKindCompletion {
+	if it.Kind == queueKindCompletion && !it.CancelStopPending {
 		if it.PreemptStopTurnID == "" && c.preemptLaneRunningLocked(it) {
 			return nil
 		}

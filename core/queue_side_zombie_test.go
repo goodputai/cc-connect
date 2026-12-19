@@ -512,15 +512,16 @@ func TestQueueZombieTurnRunningRootCauseAndRecovery(t *testing.T) {
 		}
 		e.advance(2 * time.Minute)
 
-		// Negative control: genuinely live turn MUST still reject HTTP PATCH with 409 code=turn_running.
-		for _, st := range []string{queueStatusDone, queueStatusCancelled, queueStatusQueued} {
+		// Negative control: genuinely live turn MUST still reject HTTP PATCH to Done/Queued with 409 code=turn_running.
+		// (Operator cancellation via PATCH state=取消 is handled terminally by CancelStopPending.)
+		for _, st := range []string{queueStatusDone, queueStatusQueued} {
 			code, body := patchHTTP(id, map[string]any{"state": st, "reason": "should reject"})
 			if code != http.StatusConflict || body["code"] != queueCodeTurnRunning {
 				t.Fatalf("live turn HTTP PATCH to %s = HTTP %d %v, want 409 %s", st, code, body, queueCodeTurnRunning)
 			}
 		}
 
-		// Negative control: if auto-stop is already pending, PATCH must still return 409 even if fleet looks idle.
+		// Negative control: if auto-stop is already pending, PATCH to Done/Queued must still return 409 even if fleet looks idle.
 		e.c.mu.Lock()
 		stopping := e.c.items[id].clone()
 		stopAt := e.c.now()
@@ -534,8 +535,10 @@ func TestQueueZombieTurnRunningRootCauseAndRecovery(t *testing.T) {
 		e.c.mu.Unlock()
 		e.rows[qcProject+"\x00"+qcKey] = queueSession{Project: qcProject, SessionKey: qcKey, State: "idle"}
 		e.advance(5 * time.Second)
-		if code, body := patchHTTP(id, map[string]any{"state": queueStatusCancelled, "reason": "during stop"}); code != http.StatusConflict || body["code"] != queueCodeTurnRunning {
-			t.Fatalf("pending-stop HTTP PATCH = HTTP %d %v, want 409 %s", code, body, queueCodeTurnRunning)
+		for _, st := range []string{queueStatusDone, queueStatusQueued} {
+			if code, body := patchHTTP(id, map[string]any{"state": st, "reason": "during stop"}); code != http.StatusConflict || body["code"] != queueCodeTurnRunning {
+				t.Fatalf("pending-stop HTTP PATCH to %s = HTTP %d %v, want 409 %s", st, code, body, queueCodeTurnRunning)
+			}
 		}
 
 		// Clear pending stop: now fleet is reachable, fresh (FetchedAt > StartedAt), and idle -> stale turn!
@@ -639,7 +642,7 @@ func TestQueueZombieTurnRunningRootCauseAndRecovery(t *testing.T) {
 		eNil.c.step(context.Background())
 		eNil.c.views = nil
 		eNil.advance(queueExecutorGrace + time.Minute)
-		if _, code, _ := eNil.c.patch(idNil, queuePatchRequest{State: queueStatusCancelled, Reason: "no fleet"}); code != http.StatusConflict {
+		if _, code, _ := eNil.c.patch(idNil, queuePatchRequest{State: queueStatusDone, Reason: "no fleet"}); code != http.StatusConflict {
 			t.Fatalf("patch with c.views==nil after grace = HTTP %d, want 409", code)
 		}
 
@@ -650,12 +653,12 @@ func TestQueueZombieTurnRunningRootCauseAndRecovery(t *testing.T) {
 		e.c.views = func() map[string]queueView { return map[string]queueView{} }
 
 		e.advance(queueExecutorGrace - time.Second)
-		if _, code, _ := e.c.patch(id, queuePatchRequest{State: queueStatusCancelled, Reason: "too early"}); code != http.StatusConflict {
+		if _, code, _ := e.c.patch(id, queuePatchRequest{State: queueStatusDone, Reason: "too early"}); code != http.StatusConflict {
 			t.Fatalf("unknown executor before grace = HTTP %d, want 409", code)
 		}
 		e.advance(2 * time.Second)
-		got, code, err := e.c.patch(id, queuePatchRequest{State: queueStatusCancelled, Reason: "instance retired"})
-		if code != http.StatusOK || err != nil || got.Status != queueStatusCancelled {
+		got, code, err := e.c.patch(id, queuePatchRequest{State: queueStatusDone, Reason: "instance retired"})
+		if code != http.StatusOK || err != nil || got.Status != queueStatusDone {
 			t.Fatalf("unknown executor after grace = HTTP %d %v status=%s", code, err, got.Status)
 		}
 
@@ -669,10 +672,14 @@ func TestQueueZombieTurnRunningRootCauseAndRecovery(t *testing.T) {
 				qcLocal: {Known: true, Reachable: false, UnreachableSince: &unreachSince},
 			}
 		}
-		eUnreach.advance(queueExecutorGrace + time.Second)
-		gotUnreach, code, err := eUnreach.c.patch(idUnreach, queuePatchRequest{State: queueStatusCancelled, Reason: "host dead"})
-		if code != http.StatusOK || err != nil || gotUnreach.Status != queueStatusCancelled {
-			t.Fatalf("unreachable executor after grace = HTTP %d %v status=%s", code, err, gotUnreach.Status)
+		eUnreach.advance(queueExecutorGrace - time.Second)
+		if _, code, _ := eUnreach.c.patch(idUnreach, queuePatchRequest{State: queueStatusDone, Reason: "too early"}); code != http.StatusConflict {
+			t.Fatalf("unreachable executor before grace = HTTP %d, want 409", code)
+		}
+		eUnreach.advance(2 * time.Second)
+		gotUnreach, code, err := eUnreach.c.patch(idUnreach, queuePatchRequest{State: queueStatusDone, Reason: "host dead"})
+		if code != http.StatusOK || err != nil || gotUnreach.Status != queueStatusDone || gotUnreach.DispatchedAt != nil {
+			t.Fatalf("unreachable executor after grace = HTTP %d %v status=%s dispatched=%v", code, err, gotUnreach.Status, gotUnreach.DispatchedAt)
 		}
 
 		// 4. dispatch_failed (StartedAt == nil past dispatchTimeout, not inflight) converges via PATCH.
@@ -687,10 +694,14 @@ func TestQueueZombieTurnRunningRootCauseAndRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		eDisp.c.mu.Unlock()
-		eDisp.advance(eDisp.c.dispatchTimeout + time.Second)
-		gotDisp, code, err := eDisp.c.patch(idDisp, queuePatchRequest{State: queueStatusCancelled, Reason: "dispatch timed out"})
-		if code != http.StatusOK || err != nil || gotDisp.Status != queueStatusCancelled {
-			t.Fatalf("dispatch_failed PATCH = HTTP %d %v status=%s", code, err, gotDisp.Status)
+		eDisp.advance(eDisp.c.dispatchTimeout - time.Second)
+		if _, code, _ := eDisp.c.patch(idDisp, queuePatchRequest{State: queueStatusDone, Reason: "too early"}); code != http.StatusConflict {
+			t.Fatalf("dispatch_failed before timeout = HTTP %d, want 409", code)
+		}
+		eDisp.advance(2 * time.Second)
+		gotDisp, code, err := eDisp.c.patch(idDisp, queuePatchRequest{State: queueStatusDone, Reason: "dispatch timed out"})
+		if code != http.StatusOK || err != nil || gotDisp.Status != queueStatusDone || gotDisp.DispatchedAt != nil {
+			t.Fatalf("dispatch_failed PATCH = HTTP %d %v status=%s dispatched=%v", code, err, gotDisp.Status, gotDisp.DispatchedAt)
 		}
 
 		// 5. TurnID mismatch detection on reachable executor.
