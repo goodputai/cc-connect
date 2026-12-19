@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -236,30 +237,57 @@ func isEmptyResponseText(text string) bool {
 
 func isModelUnavailableText(text string) bool {
 	lower := strings.ToLower(strings.TrimSpace(text))
-	return strings.Contains(lower, "invalid model selection") ||
-		strings.Contains(lower, "is not recognized as a known model or custom model in settings") ||
-		(strings.Contains(lower, "unknown model key model_placeholder_") && strings.Contains(lower, "model not found")) ||
-		strings.Contains(lower, "timeout waiting for cascade to start running")
+	return strings.Contains(lower, "invalid model selection") || strings.Contains(lower, "is not recognized as a known model or custom model in settings") ||
+		(strings.Contains(lower, "unknown model key model_placeholder_") && strings.Contains(lower, "model not found")) || strings.Contains(lower, "timeout waiting for cascade to start running")
 }
-
 func compactModelUnavailableDetail(text string) string {
 	s := strings.TrimSpace(text)
-	if idx := strings.Index(strings.ToLower(s), "\navailable models:"); idx >= 0 {
-		s = strings.TrimSpace(s[:idx])
+	lines := strings.Split(s, "\n")
+	for i := 1; i < len(lines); i++ {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(lines[i])), "available models:") {
+			lines, s = lines[:i], strings.TrimSpace(strings.Join(lines[:i], "\n"))
+			break
+		}
 	}
 	if len([]rune(s)) <= finalReplyTailRunes || isModelUnavailableText(finalReplyTail(s)) {
 		return s
 	}
-	for _, line := range strings.Split(s, "\n") {
-		if line = strings.TrimSpace(line); isModelUnavailableText(line) {
-			s = line
+	var matched, placeholderLine, notFoundLine string
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if isModelUnavailableText(line) {
+			matched = line
+			break
+		}
+		if placeholderLine == "" && strings.Contains(strings.ToLower(line), "unknown model key model_placeholder_") {
+			placeholderLine = line
+		}
+		if notFoundLine == "" && strings.Contains(strings.ToLower(line), "model not found") {
+			notFoundLine = line
+		}
+	}
+	if matched != "" {
+		s = matched
+	} else if placeholderLine != "" && notFoundLine != "" {
+		s = placeholderLine + "; " + notFoundLine
+	}
+	r := []rune(s)
+	if len(r) <= finalReplyTailRunes {
+		return s
+	}
+	start := 0
+	for _, needle := range []string{"invalid model selection", "is not recognized as a known model or custom model in settings", "unknown model key model_placeholder_", "timeout waiting for cascade to start running"} {
+		if bidx := strings.Index(strings.ToLower(s), needle); bidx >= 0 {
+			if runePos := utf8.RuneCountInString(strings.ToLower(s)[:bidx]); runePos <= len(r) {
+				start = runePos
+			}
 			break
 		}
 	}
-	if r := []rune(s); len(r) > finalReplyTailRunes {
-		return string(r[:finalReplyTailRunes])
+	if start+finalReplyTailRunes > len(r) {
+		start = len(r) - finalReplyTailRunes
 	}
-	return s
+	return string(r[start : start+finalReplyTailRunes])
 }
 
 // cronFallbackReason classifies a failure reason/detail into a canonical fallback
@@ -269,7 +297,7 @@ func cronFallbackReason(reason, detail string) (string, bool) {
 	rLower := strings.ToLower(r)
 	switch {
 	case rLower == "agent_process_exited":
-		if strings.TrimSpace(detail) == "" {
+		if d := strings.TrimSpace(detail); d == "" || strings.EqualFold(d, r) {
 			return queueReasonEmptyResponse, true
 		}
 		return "", false

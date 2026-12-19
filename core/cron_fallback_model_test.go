@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 const cronFallbackModelOnlineErr = `antigravity: invalid model selection (--model "gemini-4-neon-high" --effort ""): model gemini-4-neon-high is not recognized as a known model or custom model in settings`
@@ -430,11 +431,113 @@ func TestCronFallbackModelCompactDetail(t *testing.T) {
 			t.Fatalf("short error changed: %q", got)
 		}
 	})
+
+	t.Run("unicode_expansion_does_not_panic_or_corrupt", func(t *testing.T) {
+		raw := strings.Repeat("Ⱥ", 20) + " invalid model selection\nAvailable models:\n  m1"
+		compact := compactModelUnavailableDetail(raw)
+		if !utf8.ValidString(compact) {
+			t.Fatalf("compact output is not valid UTF-8: %q", compact)
+		}
+		if strings.Contains(compact, "Available models") || !strings.Contains(compact, "invalid model selection") {
+			t.Fatalf("unexpected compact output: %q", compact)
+		}
+	})
+
+	t.Run("unicode_shrink_preserves_trailing_chinese", func(t *testing.T) {
+		raw := "antigravity: invalid model selection (--model \"İ\") " + strings.Repeat("İ", 10) +
+			"末尾中文\nAvailable models:\n  m1"
+		compact := compactModelUnavailableDetail(raw)
+		if !utf8.ValidString(compact) {
+			t.Fatalf("compact output is not valid UTF-8: %q", compact)
+		}
+		if strings.Contains(compact, "Available models") || !strings.Contains(compact, "末尾中文") {
+			t.Fatalf("compact output lost trailing text or kept model list: %q", compact)
+		}
+	})
+
+	t.Run("single_long_line_middle_needle_survives_tail", func(t *testing.T) {
+		raw := strings.Repeat("a", 310) + "invalid model selection: bad model" + strings.Repeat("b", 310)
+		compact := compactModelUnavailableDetail(raw)
+		if !utf8.ValidString(compact) {
+			t.Fatalf("compact output is not valid UTF-8: %q", compact)
+		}
+		tail := finalReplyTail(compact)
+		if !utf8.ValidString(tail) || !isModelUnavailableText(tail) {
+			t.Fatalf("finalReplyTail(compact) lost middle needle: %q", tail)
+		}
+	})
+
+	t.Run("cross_line_placeholder_and_model_not_found", func(t *testing.T) {
+		raw := strings.Repeat("preamble log line\n", 25) +
+			"unknown model key MODEL_PLACEHOLDER_M532\ndetail: model not found\n" +
+			strings.Repeat("trailing log line\n", 25)
+		compact := compactModelUnavailableDetail(raw)
+		tail := finalReplyTail(compact)
+		if !utf8.ValidString(compact) || !utf8.ValidString(tail) || !isModelUnavailableText(tail) {
+			t.Fatalf("finalReplyTail(compact) lost cross-line placeholder error: %q", tail)
+		}
+	})
+
+	t.Run("needle_near_line_end_clamps_window", func(t *testing.T) {
+		raw := strings.Repeat("header log line\n", 20) + strings.Repeat("z", 400) + " invalid model selection\n" +
+			strings.Repeat("trailing log line\n", 20)
+		compact := compactModelUnavailableDetail(raw)
+		tail := finalReplyTail(compact)
+		if !utf8.ValidString(compact) || !utf8.ValidString(tail) || !isModelUnavailableText(tail) {
+			t.Fatalf("finalReplyTail(compact) lost end-of-line needle: %q", tail)
+		}
+	})
+}
+
+func TestCronFallbackModelAgentProcessExitedCenter(t *testing.T) {
+	t.Run("empty_agent_process_exited_switches_to_backup", func(t *testing.T) {
+		e := newFBEnv(t)
+		res, code, err := e.c.enqueue(cronFallbackReq("cron:daily-bug-scan:20261212T0020"))
+		if err != nil || code != http.StatusCreated {
+			t.Fatalf("enqueue: HTTP %d err=%v", code, err)
+		}
+		e.c.step(context.Background())
+		e.finish(res.ID, queueReportFailed, "agent_process_exited", "")
+		it := e.c.lookup(res.ID)
+		if it.Status != queueStatusQueued || it.FallbackIndex != 1 {
+			t.Fatalf("after empty agent_process_exited: status=%s idx=%d, want queued/1", it.Status, it.FallbackIndex)
+		}
+		if len(it.FallbackHistory) != 1 || it.FallbackHistory[0].Reason != queueReasonEmptyResponse {
+			t.Fatalf("fallback history = %+v, want one empty_response entry", it.FallbackHistory)
+		}
+		e.c.step(context.Background())
+		if got := e.sentInstances(); len(got) != 2 || got[0] != "ser7" || got[1] != "n239" {
+			t.Fatalf("dispatch sequence = %v, want [ser7 n239]", got)
+		}
+	})
+
+	t.Run("nonempty_assistant_body_never_switches", func(t *testing.T) {
+		e := newFBEnv(t)
+		res, code, err := e.c.enqueue(cronFallbackReq("cron:daily-bug-scan:20261212T0020"))
+		if err != nil || code != http.StatusCreated {
+			t.Fatalf("enqueue: HTTP %d err=%v", code, err)
+		}
+		e.c.step(context.Background())
+		e.finish(res.ID, queueReportFailed, "agent_process_exited", "排查确认昨日告警系 invalid model selection 所致")
+		e.c.step(context.Background())
+		if got := e.sentInstances(); len(got) != 1 {
+			t.Fatalf("non-empty exit body must never switch to backup: dispatched=%v", got)
+		}
+		it := e.c.lookup(res.ID)
+		if it.Executor != nil || it.LastError != "agent_process_exited" {
+			t.Fatalf("unexpected failed item: exec=%+v lastError=%q", it.Executor, it.LastError)
+		}
+		if it.FallbackAlert != "" || len(it.FallbackHistory) != 0 || len(e.alerts) != 0 || len(e.notes) != 0 {
+			t.Fatalf("non-empty exit body must not emit fallback alerts: alert=%q history=%+v alerts=%+v notes=%+v",
+				it.FallbackAlert, it.FallbackHistory, e.alerts, e.notes)
+		}
+	})
 }
 
 func TestCronFallbackModelNonCronItemDoesNotSwitch(t *testing.T) {
 	e := newFBEnv(t)
-	req := cronFallbackReq("cron:daily-bug-scan:20261212T0020")
+	req := cronFallbackReq("task:manual-1")
+	req.Line = "adhoc"
 	req.FallbackExecutors = nil
 	res, code, err := e.c.enqueue(req)
 	if err != nil || code != http.StatusCreated {
@@ -469,6 +572,7 @@ func TestCronFallbackModelEngineEventErrorClassification(t *testing.T) {
 		wantTailExact    bool
 		wantTailContains string
 		wantTailAbsent   string
+		wantSentContains string
 	}{
 		{
 			name:          "invalid_model_selection_short_maps_to_model_unavailable",
@@ -482,11 +586,18 @@ func TestCronFallbackModelEngineEventErrorClassification(t *testing.T) {
 			wantReason:       queueReasonModelUnavailable,
 			wantTailContains: "invalid model selection",
 			wantTailAbsent:   "Available models",
+			wantSentContains: "Available models:",
 		},
 		{
 			name:          "quota_beats_model_unavailable",
 			errMsg:        "API Error: 429 Individual quota reached: " + cronFallbackModelOnlineErr,
 			wantReason:    queueReasonQuotaExceeded,
+			wantTailExact: true,
+		},
+		{
+			name:          "bot_not_in_chat_beats_model_unavailable",
+			errMsg:        "feishu send failed: code=230002 msg=Bot/User can NOT be out of the chat: " + cronFallbackModelOnlineErr,
+			wantReason:    queueReasonBotNotInChat,
 			wantTailExact: true,
 		},
 		{
@@ -550,6 +661,16 @@ func TestCronFallbackModelEngineEventErrorClassification(t *testing.T) {
 				}
 			}
 			qxIdle(t, e, key)
+			if tc.wantSentContains != "" {
+				tfWait(t, func() bool {
+					for _, s := range p.getSent() {
+						if strings.Contains(s, tc.wantSentContains) {
+							return true
+						}
+					}
+					return false
+				})
+			}
 			tfWait(t, func() bool { x.mu.Lock(); defer x.mu.Unlock(); return len(x.items) == 0 })
 		})
 	}
