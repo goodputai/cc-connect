@@ -207,7 +207,7 @@ func (e *Engine) dispatchReservedRotation(old *Session, sm *SessionManager, key,
 	e.interactiveMu.Lock()
 	state := e.interactiveStates[key]
 	if state == nil {
-		state = &interactiveState{platform: target.platform, replyCtx: target.replyCtx, agent: agent, rotationRouteKey: route, logicalSessionID: old.ID}
+		state = &interactiveState{platform: target.platform, replyCtx: target.replyCtx, agent: agent, rotationRouteKey: route, logicalSessionID: old.ID, logicalSession: old}
 		e.interactiveStates[key] = state
 	}
 	e.interactiveMu.Unlock()
@@ -402,7 +402,7 @@ func (e *Engine) performRotation(state *interactiveState, old *Session, sm *Sess
 	// under the same locks used by the normal busy-message path.
 	fresh.TryLock()
 	newState := &interactiveState{agentSession: candidate, agent: agent, platform: p, replyCtx: rc, workspaceDir: workspace,
-		eventsNeedResync: true, rotationCandidate: true, logicalSessionID: fresh.ID, rotationRouteKey: ccKey}
+		eventsNeedResync: true, rotationCandidate: true, logicalSessionID: fresh.ID, logicalSession: fresh, rotationRouteKey: ccKey}
 	e.interactiveMu.Lock()
 	state.mu.Lock()
 	newState.goalSeq = state.goalSeq

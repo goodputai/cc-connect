@@ -1253,3 +1253,268 @@ func TestDeleteOrSwitchDuringInFlightReservationDoesNotStealOrBindS2(t *testing.
 func liveAlive(live *qxDeadCloseTrackSession) bool {
 	return live != nil && live.Alive()
 }
+
+// A normal hot foreground turn on s1 carries none of the indirect reservation
+// flags (patrolReserved/placeholder/rotationRecovery/pending). After
+// DeleteByID or SwitchSession hands the route to s2, s2 must not be accepted
+// (no OnAccepted, previous-processing reply) while s1 still owns the turn;
+// once s1 finishes and its stale-ownership fence cleans up, s2 runs normally
+// without any history crossover.
+func TestNormalHotTurnDeleteOrSwitchDoesNotAcceptOrDropS2(t *testing.T) {
+	for _, kind := range []string{"delete_by_id", "switch_session"} {
+		t.Run(kind, func(t *testing.T) {
+			e, p, a := qxEnv(t)
+			s1 := e.sessions.GetOrCreateActive(qxRoute)
+			tfSend(e, p.tfPlatform, "", "S1-TURN")
+			turn := tfNext(t, a, "S1-TURN")
+			qxUntil(t, func() bool { return s1.Busy() })
+			st := qxPrimary(e)
+			if st == nil {
+				t.Fatal("no primary state for the hot turn")
+			}
+			st.mu.Lock()
+			normal := st.logicalSessionID == s1.ID && st.logicalSession == s1 &&
+				!st.patrolReserved && !st.placeholder && !st.rotationRecovery && len(st.pendingMessages) == 0
+			st.mu.Unlock()
+			if !normal {
+				t.Fatal("expected a normal hot turn with none of the indirect reservation flags set")
+			}
+
+			var s2 *Session
+			if kind == "delete_by_id" {
+				if !e.sessions.DeleteByID(s1.ID) {
+					t.Fatal("DeleteByID failed")
+				}
+				s2 = e.sessions.GetOrCreateActive(qxRoute)
+			} else {
+				s2 = e.sessions.NewSession(qxRoute, "switched")
+				if _, err := e.sessions.SwitchSession(qxRoute, s2.ID); err != nil {
+					t.Fatalf("SwitchSession: %v", err)
+				}
+			}
+			if s2.ID == s1.ID {
+				t.Fatalf("replacement session reused id %q", s1.ID)
+			}
+			p.clearSent()
+			var accepted atomic.Int32
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				e.ReceiveMessage(p.tfPlatform, &Message{
+					Platform: "test", SessionKey: qxRoute, MessageID: "S2-LIVE", Content: "S2-LIVE",
+					UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"},
+					OnAccepted: func() { accepted.Add(1) },
+				})
+			}()
+			select {
+			case <-done:
+			case <-time.After(4 * time.Second):
+				t.Fatal("s2 message blocked while the s1 turn is in flight")
+			}
+			if accepted.Load() != 0 {
+				t.Fatal("s2 message accepted while the s1 turn is still in flight")
+			}
+			if !tfSaw(p.tfPlatform, e.i18n.T(MsgPreviousProcessing)) {
+				t.Fatalf("s2 replies=%q, want previous-processing", p.getSent())
+			}
+			if s2.Busy() {
+				t.Fatal("rejected s2 message left the replacement session locked")
+			}
+			st.mu.Lock()
+			logical := st.logicalSessionID
+			pending := len(st.pendingMessages)
+			st.mu.Unlock()
+			if logical != s1.ID || pending != 0 {
+				t.Fatalf("s2 mutated the in-flight state: logical=%q pending=%d", logical, pending)
+			}
+			if len(a.started) != 0 {
+				t.Fatal("s2 started a backend while the s1 turn was in flight")
+			}
+
+			// Finish s1's turn: its stale ownership branch fences and cleans the state.
+			turn.s.finish("S1-DONE")
+			qxUntil(t, func() bool { return qxPrimary(e) == nil && !s1.Busy() })
+
+			var accepted2 atomic.Int32
+			e.ReceiveMessage(p.tfPlatform, &Message{
+				Platform: "test", SessionKey: qxRoute, MessageID: "S2-AFTER", Content: "S2-AFTER",
+				UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"},
+				OnAccepted: func() { accepted2.Add(1) },
+			})
+			if accepted2.Load() != 1 {
+				t.Fatal("s2 message not accepted after the s1 turn finished")
+			}
+			tfNext(t, a, "S2-AFTER").s.finish("S2-DONE")
+			qxUntil(t, func() bool { return !s2.Busy() })
+			if len(s2.GetHistory(0)) == 0 {
+				t.Fatal("s2 turn did not record history")
+			}
+			for _, h := range s2.GetHistory(0) {
+				if strings.Contains(h.Content, "S1-TURN") {
+					t.Fatalf("s1 turn leaked into s2 history: %+v", h)
+				}
+			}
+			if old := e.sessions.FindByID(s1.ID); old != nil {
+				for _, h := range old.GetHistory(0) {
+					if strings.Contains(h.Content, "S2-") {
+						t.Fatalf("s2 turn leaked into s1 history: %+v", h)
+					}
+				}
+			}
+		})
+	}
+}
+
+// After s1 becomes idle with a retained shell (toolLimitStopped with
+// rotationRecovery, or a card-state placeholder carrying deleteMode), a
+// SwitchSession/DeleteByID to s2 must not trap s2 behind previous-processing
+// or 409: a plain message and a center queue accept both start cleanly on s2
+// without inheriting s1's deleteMode/toolLimitStopped.
+func TestIdleToolLimitAndCardShellSwitchAllowsS2AndQueueAccept(t *testing.T) {
+	cases := []struct {
+		name          string
+		cardShell     bool
+		switchSession bool
+		viaQueue      bool
+	}{
+		{"tool_limit_switch_receive", false, true, false},
+		{"tool_limit_switch_queue", false, true, true},
+		{"tool_limit_delete_receive", false, false, false},
+		{"tool_limit_delete_queue", false, false, true},
+		{"card_shell_switch_receive", true, true, false},
+		{"card_shell_switch_queue", true, true, true},
+		{"card_shell_delete_receive", true, false, false},
+		{"card_shell_delete_queue", true, false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e, p, a := qxEnv(t)
+			s1 := e.sessions.GetOrCreateActive(qxRoute)
+			if tc.cardShell {
+				e.getOrCreateDeleteModeState(qxRoute, p, tfContext{"chat", "", "root"})
+				x, side, _, _ := qxPatrol(t, e, a, qxRoute)
+				qxEndPatrol(t, x, side, s1, a)
+			} else {
+				e.SetMaxToolStepsPerTurn(1)
+				tfSend(e, p.tfPlatform, "", "S1-LIMIT")
+				turn := tfNext(t, a, "S1-LIMIT")
+				for range 2 {
+					turn.s.events <- Event{Type: EventToolUse, ToolName: "fixture"}
+				}
+				qxUntil(t, func() bool { return !s1.Busy() })
+			}
+			if s1.Busy() {
+				t.Fatal("s1 still busy after idle shell setup")
+			}
+			shell := qxPrimary(e)
+			if shell == nil {
+				t.Fatal("idle shell missing")
+			}
+			shell.mu.Lock()
+			if tc.cardShell {
+				if !shell.placeholder || shell.deleteMode == nil || shell.agentSession != nil || shell.logicalSessionID != s1.ID || shell.logicalSession != s1 {
+					shell.mu.Unlock()
+					t.Fatal("expected an idle card-state shell owned by s1")
+				}
+			} else if !shell.toolLimitStopped || !shell.rotationRecovery || shell.agentSession != nil || shell.logicalSessionID != s1.ID || shell.logicalSession != s1 {
+				shell.mu.Unlock()
+				t.Fatal("expected an idle tool-limit shell owned by s1")
+			}
+			shell.mu.Unlock()
+
+			var s2 *Session
+			if tc.switchSession {
+				s2 = e.sessions.NewSession(qxRoute, "switched")
+				if _, err := e.sessions.SwitchSession(qxRoute, s2.ID); err != nil {
+					t.Fatalf("SwitchSession: %v", err)
+				}
+			} else {
+				if !e.sessions.DeleteByID(s1.ID) {
+					t.Fatal("DeleteByID failed")
+				}
+				s2 = e.sessions.GetOrCreateActive(qxRoute)
+			}
+			if s2.ID == s1.ID {
+				t.Fatalf("replacement session reused id %q", s1.ID)
+			}
+
+			if tc.viaQueue {
+				x := newQueueExecutor(&APIServer{engines: map[string]*Engine{"test": e}}, t.Context(), func(context.Context, string, string, queueTurnReport) error { return nil })
+				_, code, err := x.accept(queueTurnRequest{ItemID: "q_s2", Project: "test", SessionKey: qxRoute, Prompt: "S2-QUEUE"})
+				if err != nil || code != http.StatusAccepted {
+					t.Fatalf("s2 accept after idle shell: code=%d err=%v (409 regression)", code, err)
+				}
+				tfNext(t, a, "S2-QUEUE").s.finish("S2-DONE")
+				qxUntil(t, func() bool { return !s2.Busy() })
+				qxWaitReported(t, x)
+			} else {
+				var accepted atomic.Int32
+				e.ReceiveMessage(p.tfPlatform, &Message{
+					Platform: "test", SessionKey: qxRoute, MessageID: "S2-MSG", Content: "S2-MSG",
+					UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"},
+					OnAccepted: func() { accepted.Add(1) },
+				})
+				if accepted.Load() != 1 {
+					t.Fatalf("s2 message not accepted after idle shell (replies=%q)", p.getSent())
+				}
+				tfNext(t, a, "S2-MSG").s.finish("S2-DONE")
+				qxUntil(t, func() bool { return !s2.Busy() })
+			}
+
+			cur := qxPrimary(e)
+			if cur == nil || cur == shell {
+				t.Fatalf("s2 did not install a fresh primary state: %v", cur)
+			}
+			cur.mu.Lock()
+			inherited := cur.deleteMode != nil || cur.toolLimitStopped || cur.logicalSessionID != s2.ID || cur.logicalSession != s2
+			cur.mu.Unlock()
+			if inherited {
+				t.Fatal("fresh s2 state inherited s1 shell state")
+			}
+			for _, h := range s2.GetHistory(0) {
+				if !strings.Contains(h.Content, "S2-") {
+					t.Fatalf("s2 history polluted by s1: %+v", h)
+				}
+			}
+			old := e.sessions.FindByID(s1.ID)
+			if old != nil {
+				for _, h := range old.GetHistory(0) {
+					if strings.Contains(h.Content, "S2-") {
+						t.Fatalf("s2 history leaked into s1: %+v", h)
+					}
+				}
+			}
+		})
+	}
+
+	t.Run("same_session_keeps_delete_mode", func(t *testing.T) {
+		e, p, a := qxEnv(t)
+		s1 := e.sessions.GetOrCreateActive(qxRoute)
+		e.getOrCreateDeleteModeState(qxRoute, p, tfContext{"chat", "", "root"})
+		x, side, _, _ := qxPatrol(t, e, a, qxRoute)
+		qxEndPatrol(t, x, side, s1, a)
+		shell := qxPrimary(e)
+		if shell == nil {
+			t.Fatal("idle card-state shell missing")
+		}
+		shell.mu.Lock()
+		del := shell.deleteMode
+		shell.mu.Unlock()
+		if del == nil {
+			t.Fatal("card-state shell lost deleteMode")
+		}
+		tfSend(e, p.tfPlatform, "", "S1-KEEP")
+		tfNext(t, a, "S1-KEEP").s.finish("S1-DONE")
+		qxUntil(t, func() bool { return !s1.Busy() })
+		cur := qxPrimary(e)
+		if cur == nil {
+			t.Fatal("same-session turn lost primary state")
+		}
+		cur.mu.Lock()
+		kept := cur.deleteMode == del
+		cur.mu.Unlock()
+		if !kept {
+			t.Fatal("same-session turn did not retain deleteMode across cold start")
+		}
+	})
+}

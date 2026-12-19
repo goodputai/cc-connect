@@ -573,6 +573,8 @@ type interactiveState struct {
 	rotationOutcome          rotationTurnOutcome
 	rotationCandidate        bool
 	logicalSessionID         string
+	logicalSession           *Session   // owning logical session; paired with logicalSessionID
+	takeoverSession          *Session   // replacement session reserving an idle warm state before recycle
 	placeholder              bool       // created for queueing before the first backend starts
 	patrolReserved           bool       // a center reservation holds the primary against idle close
 	deferredMu               sync.Mutex // serializes steer/queue routing and queue cancellation
@@ -3465,9 +3467,17 @@ func (e *Engine) tryLockSessionForQueueing(session *Session, sessions *SessionMa
 	if current != nil {
 		current.mu.Lock()
 		canLock = !current.stopped
-		if canLock && current.logicalSessionID != "" && current.logicalSessionID != session.ID &&
-			(current.patrolReserved || current.placeholder || current.rotationRecovery || len(current.pendingMessages) > 0) {
+		if canLock && current.takeoverSession != nil && current.takeoverSession != session && current.takeoverSession.Busy() {
 			canLock = false
+		}
+		if canLock && current.logicalSessionID != "" && current.logicalSessionID != session.ID {
+			if current.logicalSession != nil {
+				// Ground truth: reject iff the owning logical session still holds its lock or has queued messages.
+				canLock = !current.logicalSession.Busy() && len(current.pendingMessages) == 0
+			} else {
+				// Fallback only for synthetic states without a *Session pointer.
+				canLock = !(current.patrolReserved || current.placeholder || current.rotationRecovery || len(current.pendingMessages) > 0)
+			}
 		}
 		current.mu.Unlock()
 	}
@@ -3484,12 +3494,31 @@ func (e *Engine) tryLockSessionForQueueing(session *Session, sessions *SessionMa
 // prompt copy can run concurrently with /new, before startup checks the map.
 // Caller holds interactiveMu and the session reservation.
 func (e *Engine) reserveInputLocked(key string, p Platform, msg *Message, active *Session) {
-	e.ensureInteractiveStateForQueueingLocked(key, p, msg.ReplyCtx, active)
 	state := e.interactiveStates[key]
 	if state != nil && active != nil {
 		state.mu.Lock()
+		if state.logicalSessionID == "" || (state.logicalSession == nil && state.logicalSessionID == active.ID) {
+			state.setLogicalSessionLocked(active)
+		} else if state.logicalSessionID != active.ID {
+			// A cross-session shell with no backend, no queued work and an idle
+			// owner (toolLimitStopped / card state) must not be inherited by the
+			// replacement session: fence and rebuild a clean placeholder for it.
+			if !state.stopped && state.agentSession == nil &&
+				(state.logicalSession == nil || !state.logicalSession.Busy()) && len(state.pendingMessages) == 0 {
+				e.fenceInteractiveStateLocked(state)
+				delete(e.interactiveStates, key)
+			} else if state.agentSession != nil {
+				state.takeoverSession = active
+			}
+		}
+		state.mu.Unlock()
+	}
+	e.ensureInteractiveStateForQueueingLocked(key, p, msg.ReplyCtx, active)
+	state = e.interactiveStates[key]
+	if state != nil && active != nil {
+		state.mu.Lock()
 		if state.logicalSessionID == "" {
-			state.logicalSessionID = active.ID
+			state.setLogicalSessionLocked(active)
 		}
 		state.mu.Unlock()
 	}
@@ -3517,7 +3546,7 @@ func (e *Engine) ensureInteractiveStateForQueueingLocked(key string, p Platform,
 			eventsNeedResync: true,
 		}
 		if active != nil {
-			state.logicalSessionID = active.ID
+			state.setLogicalSessionLocked(active)
 		}
 		e.interactiveStates[key] = state
 	}
@@ -3778,6 +3807,16 @@ func (e *Engine) drainOrphanedQueueMode(session *Session, sessions *SessionManag
 		return
 	}
 	finishHotDrain()
+}
+
+// setLogicalSessionLocked pairs the owning logical session pointer with its ID.
+// Caller holds state.mu.
+func (s *interactiveState) setLogicalSessionLocked(session *Session) {
+	if session == nil {
+		return
+	}
+	s.logicalSessionID = session.ID
+	s.logicalSession = session
 }
 
 // fenceInteractiveStateLocked publishes the stop fence on a dead state before
@@ -5102,7 +5141,7 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 				newState.placeholder = true
 			}
 			if session != nil {
-				newState.logicalSessionID = session.ID
+				newState.setLogicalSessionLocked(session)
 			}
 			adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
 			state = newState
@@ -5127,6 +5166,7 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 
 	newState := &interactiveState{
 		logicalSessionID: session.ID,
+		logicalSession:   session,
 		rotationRouteKey: ccKey,
 		agentSession:     agentSession,
 		platform:         p,

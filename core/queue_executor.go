@@ -370,28 +370,46 @@ func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManag
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	crossSession := state.logicalSessionID != "" && state.logicalSessionID != active.ID
+	if crossSession {
+		// An idle cross-session shell with no live backend (toolLimitStopped or
+		// card state) is replaced so the new session starts clean; anything with
+		// a backend, busy owner or queued work still returns 409 and never
+		// Close()s a live process under the locks.
+		if state.stopped || state.rotationFinalizing || state.modelSwitch != nil ||
+			(state.deleteMode != nil && state.deleteMode.phase == "deleting") ||
+			state.agentSession != nil || state.logicalSession == nil || state.logicalSession.Busy() ||
+			len(state.pendingMessages) > 0 || (state.takeoverSession != nil && state.takeoverSession.Busy()) {
+			active.UnlockWithoutUpdate()
+			return nil, http.StatusConflict, errors.New("primary session is changing")
+		}
+		e.fenceInteractiveStateLocked(state)
+		fresh := &interactiveState{placeholder: true, platform: p, replyCtx: replyCtx, eventsNeedResync: true}
+		fresh.setLogicalSessionLocked(active)
+		e.interactiveStates[key] = fresh
+		return fresh, http.StatusAccepted, nil
+	}
 	if state.stopped || state.rotationFinalizing || state.modelSwitch != nil || (req.NewSession && state.toolLimitStopped) ||
-		(state.deleteMode != nil && state.deleteMode.phase == "deleting") ||
-		(state.logicalSessionID != "" && state.logicalSessionID != active.ID) {
+		(state.deleteMode != nil && state.deleteMode.phase == "deleting") {
 		active.UnlockWithoutUpdate()
 		return nil, http.StatusConflict, errors.New("primary session is changing")
 	}
 	switch {
 	case state.agentSession != nil && state.agentSession.Alive():
 		state.patrolReserved = true
-		if state.logicalSessionID == "" {
-			state.logicalSessionID = active.ID
+		if state.logicalSessionID == "" || (state.logicalSession == nil && state.logicalSessionID == active.ID) {
+			state.setLogicalSessionLocked(active)
 		}
 	case state.agentSession == nil && (state.placeholder || state.rotationRecovery):
 		state.patrolReserved = false
-		if state.logicalSessionID == "" {
-			state.logicalSessionID = active.ID
+		if state.logicalSessionID == "" || (state.logicalSession == nil && state.logicalSessionID == active.ID) {
+			state.setLogicalSessionLocked(active)
 		}
 	default:
 		deadBackend = state.agentSession
 		replacement := state.replaceForPatrolLocked(p, replyCtx, req.SessionKey, expectedWorkspace)
 		if replacement.logicalSessionID == "" {
-			replacement.logicalSessionID = active.ID
+			replacement.setLogicalSessionLocked(active)
 		}
 		e.interactiveStates[key] = replacement
 	}
@@ -427,6 +445,7 @@ func (state *interactiveState) replaceForPatrolLocked(p Platform, replyCtx any, 
 	replacement := &interactiveState{
 		placeholder: true, platform: p, replyCtx: replyCtx, eventsNeedResync: true,
 		logicalSessionID:               state.logicalSessionID,
+		logicalSession:                 state.logicalSession,
 		rotationRouteKey:               route,
 		workspaceDir:                   workspace,
 		agent:                          state.agent,
