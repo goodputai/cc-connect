@@ -186,7 +186,9 @@ func TestQueueMinNewSessionNoCutInLine(t *testing.T) {
 	x, finished := qminExecutor(t, e)
 	gateEntered := make(chan struct{})
 	gateRelease := make(chan struct{})
-	var gateOnce sync.Once
+	var gateOnce, releaseOnce sync.Once
+	releaseGate := func() { releaseOnce.Do(func() { close(gateRelease) }) }
+	t.Cleanup(releaseGate)
 	a.setOnClose(func(*tfSession) {
 		gateOnce.Do(func() {
 			close(gateEntered)
@@ -215,6 +217,9 @@ func TestQueueMinNewSessionNoCutInLine(t *testing.T) {
 	probeStop := make(chan struct{})
 	probeHit := make(chan struct{}, 1)
 	var probeWG sync.WaitGroup
+	var probeStopOnce sync.Once
+	stopProbe := func() { probeStopOnce.Do(func() { close(probeStop); probeWG.Wait() }) }
+	t.Cleanup(stopProbe)
 	probeWG.Add(1)
 	go func() {
 		defer probeWG.Done()
@@ -246,21 +251,20 @@ func TestQueueMinNewSessionNoCutInLine(t *testing.T) {
 	// handoff that unlocks the primary session blocks here and never closes
 	// runDone, while a direct ownership transfer closes runDone promptly and
 	// leaves the drain goroutine owning the lock.
+	var unlockActiveOnce sync.Once
+	unlockActive := func() { unlockActiveOnce.Do(active.mu.Unlock) }
 	active.mu.Lock()
-	close(gateRelease)
+	t.Cleanup(unlockActive)
+	releaseGate()
 	select {
 	case <-entry.runDone:
 	case <-time.After(2 * time.Second):
-		active.mu.Unlock()
-		close(probeStop)
-		probeWG.Wait()
 		t.Fatal("side turn exit blocked: primary lock was released instead of handed off")
 	}
-	active.mu.Unlock()
+	unlockActive()
 
 	timer := tfNext(t, a.tfAgent, "QUEUED-TIMER")
-	close(probeStop)
-	probeWG.Wait()
+	stopProbe()
 	select {
 	case <-probeHit:
 		t.Fatal("primary session lock was free during the handoff window")
@@ -457,57 +461,133 @@ func TestQueueMinNewSessionRouteSwitch(t *testing.T) {
 	qxIdle(t, e, key)
 }
 
-// drainOrphanedQueue must refuse a state that belongs to a different logical
-// session and still release the passed session lock.
-// Negative control: without the logicalSessionID fence the other session's
-// queued message is sent on the caller's lock.
+// drainOrphanedQueue must refuse drains for a session that is no longer the
+// active route, and for a state owned by a different logical session, while
+// still releasing the passed session lock.
 func TestQueueMinDrainWrongSession(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// activeCaller makes the caller the active session so the drain gets
+		// past the route fence and reaches the logicalSessionID fence.
+		activeCaller bool
+	}{
+		{"side_caller", false},
+		{"active_caller_stale_state", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, p, a := qxEnv(t)
+			const key = "test:chat:commander"
+			owner := e.sessions.NewSession(key, "owner")
+			var caller *Session
+			if tc.activeCaller {
+				caller = e.sessions.NewSession(key, "caller")
+			} else {
+				caller = e.sessions.NewSideSession(key, "caller")
+			}
+			if e.sessions.LookupActive(key) != map[bool]*Session{true: caller, false: owner}[tc.activeCaller] {
+				t.Fatal("unexpected active session setup")
+			}
+			if !caller.TryLock() {
+				t.Fatal("caller lock failed")
+			}
+			backend := &tfSession{id: "owner-backend", events: make(chan Event, 4), a: a}
+			state := &interactiveState{
+				logicalSessionID: owner.ID,
+				agentSession:     backend,
+				platform:         p,
+				replyCtx:         tfContext{"chat", "", "root"},
+				pendingMessages: []queuedMessage{{
+					content: "OTHER-QUEUED", platform: p, replyCtx: tfContext{"chat", "", "root"},
+				}},
+			}
+			e.interactiveMu.Lock()
+			e.interactiveStates[key] = state
+			e.interactiveMu.Unlock()
+
+			drained := make(chan struct{})
+			go func() {
+				e.drainOrphanedQueue(caller, e.sessions, key, a, "")
+				close(drained)
+			}()
+			select {
+			case <-drained:
+			case <-time.After(4 * time.Second):
+				t.Fatal("wrong-session drain did not return promptly")
+			}
+			if caller.Busy() {
+				t.Fatal("wrong-session drain did not release the caller lock")
+			}
+			state.mu.Lock()
+			queued, stopped := len(state.pendingMessages), state.stopped
+			state.mu.Unlock()
+			if queued != 1 || stopped {
+				t.Fatalf("other session state changed: queued=%d stopped=%v", queued, stopped)
+			}
+			if !backend.Alive() {
+				t.Fatal("other session backend was closed")
+			}
+			select {
+			case got := <-a.started:
+				t.Fatalf("wrong-session drain sent %q", got.prompt)
+			default:
+			}
+			if tfSaw(p.tfPlatform, "agent session ended") {
+				t.Fatalf("wrong-session drain dropped the queue: %q", p.getSent())
+			}
+		})
+	}
+}
+
+// The entry ctx guard must stop a drain once the engine is shutting down,
+// leaving the queued message untouched and releasing the session lock.
+// Negative control: remove the ctx guard and the drain drops the queue.
+func TestQueueMinDrainEngineShutdown(t *testing.T) {
 	e, p, a := qxEnv(t)
 	const key = "test:chat:commander"
-	owner := e.sessions.NewSession(key, "owner")
-	caller := e.sessions.NewSideSession(key, "caller")
-	if !caller.TryLock() {
-		t.Fatal("caller lock failed")
+	active := e.sessions.NewSession(key, "active")
+	if !active.TryLock() {
+		t.Fatal("active lock failed")
 	}
-	backend := &tfSession{id: "owner-backend", events: make(chan Event, 4), a: a}
+	backend := &tfSession{id: "active-backend", events: make(chan Event, 4), a: a}
 	state := &interactiveState{
-		logicalSessionID: owner.ID,
+		logicalSessionID: active.ID,
 		agentSession:     backend,
 		platform:         p,
 		replyCtx:         tfContext{"chat", "", "root"},
 		pendingMessages: []queuedMessage{{
-			content: "OTHER-QUEUED", platform: p, replyCtx: tfContext{"chat", "", "root"},
+			content: "SHUTDOWN-QUEUED", platform: p, replyCtx: tfContext{"chat", "", "root"},
 		}},
 	}
 	e.interactiveMu.Lock()
 	e.interactiveStates[key] = state
 	e.interactiveMu.Unlock()
+	e.cancel()
 
-	drained := make(chan struct{})
+	done := make(chan struct{})
 	go func() {
-		e.drainOrphanedQueue(caller, e.sessions, key, a, "")
-		close(drained)
+		e.drainOrphanedQueue(active, e.sessions, key, a, "")
+		close(done)
 	}()
 	select {
-	case <-drained:
+	case <-done:
 	case <-time.After(4 * time.Second):
-		t.Fatal("wrong-session drain did not return promptly")
+		t.Fatal("shutdown drain did not return promptly")
 	}
-	if caller.Busy() {
-		t.Fatal("wrong-session drain did not release the caller lock")
+	if active.Busy() {
+		t.Fatal("shutdown drain did not release the session lock")
 	}
 	state.mu.Lock()
 	queued, stopped := len(state.pendingMessages), state.stopped
 	state.mu.Unlock()
 	if queued != 1 || stopped {
-		t.Fatalf("other session state changed: queued=%d stopped=%v", queued, stopped)
+		t.Fatalf("shutdown drain changed state: queued=%d stopped=%v", queued, stopped)
 	}
-	if !backend.Alive() {
-		t.Fatal("other session backend was closed")
+	if tfSaw(p.tfPlatform, "agent session ended") {
+		t.Fatalf("shutdown drain dropped the queue: %q", p.getSent())
 	}
 	select {
 	case got := <-a.started:
-		t.Fatalf("wrong-session drain sent %q", got.prompt)
+		t.Fatalf("shutdown drain sent %q", got.prompt)
 	default:
 	}
 }
