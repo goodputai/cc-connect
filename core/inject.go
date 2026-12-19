@@ -172,7 +172,7 @@ func (e *Engine) injectUserMessageForBusySession(p Platform, msg *Message, key s
 		state.mu.Unlock()
 		return false
 	}
-	if session != nil && ((state.logicalSessionID != "" && state.logicalSessionID != session.ID) || state.hasActiveTakeoverLocked(session)) {
+	if session != nil && ((state.logicalSessionID != "" && state.logicalSessionID != session.ID) || state.hasActiveTakeoverLocked(session) || state.hasInFlightLifecycleOpLocked()) {
 		state.mu.Unlock()
 		return false
 	}

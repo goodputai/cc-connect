@@ -332,14 +332,10 @@ func (e *Engine) queueBindingMatchesLocked(route, expected string, snap queueBin
 // accept holds x.mu; lifecycle commands take rotationMu before interactiveMu.
 func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManager, active *Session, p Platform, replyCtx any, key, expectedWorkspace string, binding queueBindingSnapshot) (*interactiveState, int, error) {
 	var deadBackend AgentSession
-	var staleState *interactiveState
 	var idleCancel context.CancelFunc
 	defer func() {
 		if idleCancel != nil {
 			idleCancel()
-		}
-		if staleState != nil {
-			e.stopUnsolicitedReader(staleState)
 		}
 		if deadBackend != nil {
 			go e.closeAgentSessionWithTimeout(key, deadBackend)
@@ -385,29 +381,31 @@ func (e *Engine) reserveQueueSession(req queueTurnRequest, manager *SessionManag
 	crossSession := state.logicalSessionID != "" && state.logicalSessionID != active.ID
 	if crossSession {
 		if state.stopped || state.hasInFlightLifecycleOpLocked() ||
-			state.logicalSession == nil || state.logicalSession.Busy() ||
-			len(state.pendingMessages) > 0 ||
-			(state.agentSession != nil && state.agentSession.Alive() && agentTurnRunning(state.agentSession)) {
+			state.logicalSession == nil || state.hasCrossSessionActivityLocked() {
 			active.UnlockWithoutUpdate()
 			return nil, http.StatusConflict, errors.New("primary session is changing")
 		}
-		if state.agentSession != nil && state.agentSession.Alive() && !req.NewSession {
+		if state.agentSession != nil && state.agentSession.Alive() {
 			// An idle warm backend is handed over through the same takeover
-			// protocol as plain input: startInteractiveStateWith recycles the
-			// old process synchronously (issue #327 protection).
+			// protocol as plain input: x.run (outside x.mu) recycles the old
+			// process synchronously before the new turn starts.
 			state.takeoverSession = active
 			idleCancel = state.agentSessionIdleCancel
 			state.agentSessionIdleCancel = nil
 			state.agentSessionIdleToken = 0
 			return state, http.StatusAccepted, nil
 		}
-		// No usable warm backend for the replacement session (cold shell, dead
-		// backend, or a new_per_run patrol): fence the old state, detach its
-		// dead resources for out-of-lock cleanup, and start the new session on
-		// a clean placeholder.
+		// No usable warm backend for the replacement session (cold shell or
+		// dead backend): fence the old state, signal its reader without
+		// waiting, detach its dead backend for out-of-lock cleanup, and start
+		// the new session on a clean placeholder.
 		e.fenceInteractiveStateLocked(state)
+		if state.unsolicitedCancel != nil {
+			state.unsolicitedCancel()
+			state.unsolicitedCancel = nil
+		}
+		state.unsolicitedDone = nil
 		if state.agentSession != nil {
-			staleState = state
 			deadBackend = state.agentSession
 			state.agentSession = nil
 		}
@@ -502,12 +500,12 @@ func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager
 	}
 
 	session, turnKey := active, key
+	sideCreated := false
 	if req.NewSession {
-		session = manager.NewSideSession(req.SessionKey, "queue-"+req.ItemID)
-		session.TryLock()
-		turnKey = key + "#queue:" + session.ID
 		defer func() {
-			engine.cleanupInteractiveState(turnKey)
+			if sideCreated {
+				engine.cleanupInteractiveState(turnKey)
+			}
 			if engine.drainCanceled() {
 				active.Unlock()
 				return
@@ -531,7 +529,7 @@ func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager
 			if isBotNotInChatError(err) {
 				slog.Warn("queue prompt copy failed: bot not in chat", "item_id", req.ItemID, "error", err)
 				if req.NewSession {
-					session.Unlock()
+					engine.releaseTakeoverForPatrol(key, primary, active)
 				} else {
 					engine.releaseOrDrainOrphanedQueue(active, manager, key, agent, workspace)
 				}
@@ -540,6 +538,22 @@ func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager
 			}
 			slog.Warn("queue prompt copy failed", "item_id", req.ItemID, "error", err)
 		}
+	}
+	if req.NewSession {
+		// Recycle an idle warm takeover synchronously (issue #327) before the
+		// new_per_run side session starts. Returns false when the takeover
+		// claim was already released and the primary reservation is drained by
+		// the deferred handoff instead.
+		if !engine.recycleTakeoverForPatrol(key, req.SessionKey, manager, active, platform, replyCtx, primary) {
+			return
+		}
+		session = manager.NewSideSession(req.SessionKey, "queue-"+req.ItemID)
+		session.TryLock()
+		sideCreated = true
+		turnKey = key + "#queue:" + session.ID
+		observation.mu.Lock()
+		entry.key = turnKey
+		observation.mu.Unlock()
 	}
 	if tracker, ok := platform.(QueueReplyTracking); ok {
 		replyCtx = tracker.WithQueueReplyTracking(replyCtx, observation.recordReplyID)
@@ -556,6 +570,80 @@ func (x *queueExecutor) run(engine *Engine, agent Agent, manager *SessionManager
 		msg.queuePlaceholder = primary
 	}
 	engine.processInteractiveMessageWith(platform, msg, session, agent, manager, turnKey, workspace, req.SessionKey)
+}
+
+// releaseTakeoverForPatrol drops an unused takeover claim outside all state
+// locks and re-arms the idle close.
+func (e *Engine) releaseTakeoverForPatrol(key string, primary *interactiveState, active *Session) {
+	if primary == nil || active == nil {
+		return
+	}
+	primary.mu.Lock()
+	startIdle := e.releaseTakeoverClaimLocked(key, primary, active)
+	primary.mu.Unlock()
+	startIdle()
+}
+
+// recycleTakeoverForPatrol recycles an idle warm backend reserved for the
+// new_per_run patrol, outside x.mu. The old state stays installed as a stop
+// fence while the old backend closes synchronously (issue #327); only after
+// the close completes is it replaced by a clean placeholder owned by active.
+// Returns false when the claim was released instead and the caller must let
+// the deferred drain release active.
+func (e *Engine) recycleTakeoverForPatrol(key, route string, manager *SessionManager, active *Session, p Platform, replyCtx any, primary *interactiveState) bool {
+	if primary == nil || active == nil {
+		return true
+	}
+	e.interactiveMu.Lock()
+	if e.interactiveStates[key] != primary {
+		e.interactiveMu.Unlock()
+		return true
+	}
+	primary.mu.Lock()
+	if primary.stopped || primary.logicalSessionID == active.ID || primary.takeoverSession != active {
+		primary.mu.Unlock()
+		e.interactiveMu.Unlock()
+		return true
+	}
+	if e.drainCanceled() || manager.LookupActive(route) != active || primary.hasCrossSessionActivityLocked() {
+		startIdle := e.releaseTakeoverClaimLocked(key, primary, active)
+		primary.mu.Unlock()
+		e.interactiveMu.Unlock()
+		startIdle()
+		return false
+	}
+	primary.takeoverSession = nil
+	backend := primary.agentSession
+	primary.agentSession = nil
+	e.fenceInteractiveStateLocked(primary)
+	pending := primary.pending
+	primary.pending = nil
+	primary.mu.Unlock()
+	e.interactiveMu.Unlock()
+	if pending != nil {
+		pending.resolve()
+	}
+	// Keep primary in interactiveStates[key] as a stop fence until the old
+	// process is fully closed, then replace it with a clean placeholder.
+	e.stopUnsolicitedReader(primary)
+	if backend != nil {
+		e.closeAgentSessionWithTimeout(key, backend)
+	}
+	e.interactiveMu.Lock()
+	if e.interactiveStates[key] != primary {
+		e.interactiveMu.Unlock()
+		return false
+	}
+	if e.drainCanceled() || manager.LookupActive(route) != active {
+		delete(e.interactiveStates, key)
+		e.interactiveMu.Unlock()
+		return false
+	}
+	fresh := &interactiveState{placeholder: true, platform: p, replyCtx: replyCtx, eventsNeedResync: true}
+	fresh.setLogicalSessionLocked(active)
+	e.interactiveStates[key] = fresh
+	e.interactiveMu.Unlock()
+	return true
 }
 
 func (x *queueExecutor) reportTurn(entry *queueExecution) {

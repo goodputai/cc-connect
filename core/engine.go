@@ -3225,8 +3225,11 @@ sessionLocked:
 			session.UnlockWithoutUpdate()
 			return
 		}
-		e.reserveInputLocked(interactiveKey, p, msg, session)
+		deadBackend := e.reserveInputLocked(interactiveKey, p, msg, session)
 		e.interactiveMu.Unlock()
+		if deadBackend != nil {
+			go e.closeAgentSessionWithTimeout(interactiveKey, deadBackend)
+		}
 	}
 	// Record that a real user message is being processed. This keeps
 	// LastUserActivity separate from UpdatedAt (bumped by every Unlock), so
@@ -3401,7 +3404,9 @@ func (e *Engine) enqueueBusyMessageAndUnlock(state *interactiveState, p Platform
 
 // Append metadata only. The event loop sends stdin after the current turn.
 func (e *Engine) enqueueBusyMessageLocked(state *interactiveState, p Platform, msg *Message, interactiveKey string) (res busyQueueResult, replyText string, accepted func()) {
-	if e.drainCanceled() || state.stopped || (state.agentSession != nil && !state.agentSession.Alive()) {
+	if e.drainCanceled() || state.stopped ||
+		state.modelSwitch != nil || (state.deleteMode != nil && state.deleteMode.phase == "deleting") ||
+		(state.agentSession != nil && !state.agentSession.Alive()) {
 		return busyQueueRejected, "", nil
 	}
 	if e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs) {
@@ -3466,50 +3471,60 @@ func (e *Engine) tryLockSessionForQueueing(session *Session, sessions *SessionMa
 	canLock := current == nil
 	if current != nil {
 		current.mu.Lock()
-		canLock = !current.stopped && !current.rotationFinalizing
+		canLock = !current.stopped && !current.hasInFlightLifecycleOpLocked()
 		if canLock && current.hasActiveTakeoverLocked(session) {
 			canLock = false
 		}
 		if canLock && current.logicalSessionID != "" && current.logicalSessionID != session.ID {
-			if current.logicalSession != nil {
-				// Ground truth: reject iff the owning logical session still holds its lock, has queued messages,
-				// or a card/rotation operation is still in flight on this state.
-				canLock = !current.hasInFlightLifecycleOpLocked() && !current.logicalSession.Busy() && len(current.pendingMessages) == 0
-			} else {
-				// Fallback only for synthetic states without a *Session pointer.
-				canLock = !current.hasInFlightLifecycleOpLocked() &&
-					!(current.patrolReserved || current.placeholder || current.rotationRecovery || len(current.pendingMessages) > 0)
-			}
+			canLock = !current.hasCrossSessionActivityLocked()
 		}
 		current.mu.Unlock()
 	}
 	locked := canLock && session.TryLock()
+	var deadBackend AgentSession
 	if locked {
-		e.reserveInputLocked(interactiveKey, p, msg, session)
+		deadBackend = e.reserveInputLocked(interactiveKey, p, msg, session)
 	}
 	e.interactiveMu.Unlock()
 	e.rotationMu.Unlock()
+	if deadBackend != nil {
+		go e.closeAgentSessionWithTimeout(interactiveKey, deadBackend)
+	}
 	return locked
 }
 
 // Bind even a warm input to its exact generation. OnAccepted and a visible
 // prompt copy can run concurrently with /new, before startup checks the map.
-// Caller holds interactiveMu and the session reservation.
-func (e *Engine) reserveInputLocked(key string, p Platform, msg *Message, active *Session) {
+// Caller holds interactiveMu and the session reservation. Returns a dead
+// backend that must be closed outside all locks.
+func (e *Engine) reserveInputLocked(key string, p Platform, msg *Message, active *Session) AgentSession {
+	var deadBackend AgentSession
 	state := e.interactiveStates[key]
 	if state != nil && active != nil {
 		state.mu.Lock()
 		if state.logicalSessionID == "" || (state.logicalSession == nil && state.logicalSessionID == active.ID) {
 			state.setLogicalSessionLocked(active)
 		} else if state.logicalSessionID != active.ID {
-			// A cross-session shell with no backend, no queued work and an idle
-			// owner (toolLimitStopped / card state) must not be inherited by the
-			// replacement session: fence and rebuild a clean placeholder for it.
-			if !state.stopped && state.agentSession == nil && !state.hasInFlightLifecycleOpLocked() &&
-				(state.logicalSession == nil || !state.logicalSession.Busy()) && len(state.pendingMessages) == 0 {
+			// A cross-session shell or dead backend with no live work and an idle
+			// owner (toolLimitStopped / card state / exited process) must not be
+			// inherited by the replacement session: fence and rebuild a clean
+			// placeholder for it, closing any dead backend outside all locks.
+			if !state.stopped && !state.hasInFlightLifecycleOpLocked() &&
+				!state.hasCrossSessionActivityLocked() && !state.hasActiveTakeoverLocked(active) &&
+				(state.agentSession == nil || !state.agentSession.Alive()) {
+				deadBackend = state.agentSession
 				e.fenceInteractiveStateLocked(state)
+				if state.unsolicitedCancel != nil {
+					state.unsolicitedCancel()
+					state.unsolicitedCancel = nil
+				}
+				state.unsolicitedDone = nil
+				if pp := state.pending; pp != nil {
+					state.pending = nil
+					pp.resolve()
+				}
 				delete(e.interactiveStates, key)
-			} else if state.agentSession != nil {
+			} else if state.agentSession != nil && state.agentSession.Alive() {
 				state.takeoverSession = active
 			}
 		}
@@ -3526,6 +3541,7 @@ func (e *Engine) reserveInputLocked(key string, p Platform, msg *Message, active
 	}
 	msg.queuePlaceholder = state
 	e.cancelAgentSessionIdleClose(msg.queuePlaceholder)
+	return deadBackend
 }
 
 // ensureInteractiveStateForQueueing creates a placeholder interactiveState
@@ -3593,11 +3609,15 @@ func (e *Engine) retryReleasedQueue(session *Session, sm *SessionManager, key st
 		}
 	}
 	acquired := session.TryLock()
+	var deadBackend AgentSession
 	if acquired {
-		e.reserveInputLocked(key, p, msg, session)
+		deadBackend = e.reserveInputLocked(key, p, msg, session)
 	}
 	e.interactiveMu.Unlock()
 	e.rotationMu.Unlock()
+	if deadBackend != nil {
+		go e.closeAgentSessionWithTimeout(key, deadBackend)
+	}
 	if !acquired {
 		return releasedQueueUnavailable
 	}
@@ -3650,9 +3670,20 @@ func (e *Engine) drainOrphanedQueueMode(session *Session, sessions *SessionManag
 	}()
 	if route == "" || sessions.LookupActive(route) != session {
 		orphan := e.detachOrphanedReservationLocked(interactiveKey, session.ID, nil)
+		var startIdle func()
+		if orphan == nil {
+			if cur := e.interactiveStates[interactiveKey]; cur != nil {
+				cur.mu.Lock()
+				startIdle = e.releaseTakeoverClaimLocked(interactiveKey, cur, session)
+				cur.mu.Unlock()
+			}
+		}
 		e.interactiveMu.Unlock()
 		if orphan != nil && !asyncWork {
 			e.cleanupInteractiveState(interactiveKey, orphan)
+			if startIdle != nil {
+				startIdle()
+			}
 			session.Unlock()
 			return
 		}
@@ -3660,13 +3691,32 @@ func (e *Engine) drainOrphanedQueueMode(session *Session, sessions *SessionManag
 		if orphan != nil {
 			go e.cleanupInteractiveState(interactiveKey, orphan)
 		}
+		if startIdle != nil {
+			startIdle()
+		}
 		return
 	}
 	if state != nil {
 		state.mu.Lock()
 		if state.stopped || (state.logicalSessionID != "" && state.logicalSessionID != session.ID) || e.drainCanceled() {
+			crossSession := !state.stopped && !e.drainCanceled() &&
+				state.logicalSessionID != "" && state.logicalSessionID != session.ID
+			var startIdle func()
+			if crossSession {
+				startIdle = e.releaseTakeoverClaimLocked(interactiveKey, state, session)
+			}
 			state.mu.Unlock()
 			e.interactiveMu.Unlock()
+			if startIdle != nil {
+				startIdle()
+			}
+			if crossSession {
+				// Hand the reservation back through the rotation-aware release
+				// path so a pending rotation is not stranded.
+				delegated = true
+				e.releaseRotationReservation(session, sessions, interactiveKey)
+				return
+			}
 			session.Unlock()
 			return
 		}
@@ -3702,7 +3752,9 @@ func (e *Engine) drainOrphanedQueueMode(session *Session, sessions *SessionManag
 		}
 		return
 	}
-	rearm := state.patrolReserved && state.agentSessionIdleToken != 0
+	// Release the patrol reservation and re-arm the idle close for the idle
+	// backend, even if no timer was armed while the patrol owned the state.
+	rearm := state.patrolReserved
 	state.patrolReserved = false
 	if rearm {
 		state.agentSessionIdleToken = 0 // fence callbacks that fired during the patrol
@@ -3711,7 +3763,7 @@ func (e *Engine) drainOrphanedQueueMode(session *Session, sessions *SessionManag
 	e.interactiveMu.Unlock()
 
 	if rearm {
-		e.scheduleAgentSessionIdleClose(interactiveKey, state)
+		e.scheduleAgentSessionIdleCloseFor(interactiveKey, state, session)
 	}
 
 	finishHotDrain := func() {
@@ -3838,6 +3890,16 @@ func (s *interactiveState) hasInFlightLifecycleOpLocked() bool {
 	return s.rotationFinalizing || s.modelSwitch != nil || (s.deleteMode != nil && s.deleteMode.phase == "deleting")
 }
 
+// hasCrossSessionActivityLocked reports whether the logical owner still has
+// work in flight on this state. Caller holds state.mu.
+func (s *interactiveState) hasCrossSessionActivityLocked() bool {
+	turnRunning := s.agentSession != nil && s.agentSession.Alive() && agentTurnRunning(s.agentSession)
+	if s.logicalSession != nil {
+		return s.logicalSession.Busy() || s.patrolReserved || len(s.pendingMessages) > 0 || turnRunning
+	}
+	return s.patrolReserved || s.placeholder || s.rotationRecovery || len(s.pendingMessages) > 0 || turnRunning
+}
+
 // fenceInteractiveStateLocked publishes the stop fence on a dead state before
 // the queue locks are released, so a replacement session cannot adopt it while
 // out-of-lock cleanup is still running. Caller holds e.interactiveMu and state.mu.
@@ -3879,7 +3941,7 @@ func (e *Engine) detachOrphanedReservationLocked(key, sessionID string, expected
 		if state != expected {
 			return nil
 		}
-		if state.logicalSessionID != "" && state.logicalSessionID != sessionID {
+		if (state.logicalSessionID != "" && state.logicalSessionID != sessionID) || state.hasActiveTakeoverByIDLocked(sessionID) {
 			return nil
 		}
 	} else if state.logicalSessionID != sessionID || state.hasActiveTakeoverByIDLocked(sessionID) {
@@ -4314,6 +4376,32 @@ func (e *Engine) processInteractiveMessage(p Platform, msg *Message, session *Se
 	e.processInteractiveMessageWith(p, msg, session, e.agent, e.sessions, msg.SessionKey, "", "")
 }
 
+// releasePlaceholderOnEarlyExit handles an early return before
+// startInteractiveStateWith. A cross-session takeover claim is released and
+// its idle close re-armed without touching the old owner's state; only a
+// placeholder owned by this same session on the FirstInput-uncertain path is
+// cleaned up.
+func (e *Engine) releasePlaceholderOnEarlyExit(interactiveKey string, expected *interactiveState, session *Session, cleanupOwned bool) {
+	if expected == nil {
+		return
+	}
+	var startIdle func()
+	owned := false
+	expected.mu.Lock()
+	if session != nil && expected.takeoverSession == session {
+		startIdle = e.releaseTakeoverClaimLocked(interactiveKey, expected, session)
+	} else if cleanupOwned && session != nil && (expected.logicalSessionID == "" || expected.logicalSessionID == session.ID) {
+		owned = true
+	}
+	expected.mu.Unlock()
+	if startIdle != nil {
+		startIdle()
+	}
+	if owned {
+		e.cleanupInteractiveState(interactiveKey, expected)
+	}
+}
+
 // processInteractiveMessageWith is the core interactive processing loop.
 // It accepts an explicit agent, interactiveKey (for the interactiveStates map),
 // and workspaceDir so that multi-workspace mode can route to per-workspace agents.
@@ -4355,9 +4443,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	session.setQueueTurn(turnStart, msg.UserID, msg.queueItemID, stallAfter)
 	if first := session.FirstInput(); first != nil && first.State != "accepted" {
 		if first.State != "pending" {
-			if msg.queuePlaceholder != nil {
-				e.cleanupInteractiveState(interactiveKey, msg.queuePlaceholder)
-			}
+			e.releasePlaceholderOnEarlyExit(interactiveKey, msg.queuePlaceholder, session, true)
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRotationUncertain))
 			return
 		}
@@ -4394,6 +4480,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		run.startMu.Unlock()
 	}
 	if state == nil || (msg.queuePlaceholder != nil && e.drainCanceled()) {
+		e.releasePlaceholderOnEarlyExit(interactiveKey, msg.queuePlaceholder, session, false)
 		if msg.queuePlaceholder != nil && !e.drainCanceled() {
 			return fmt.Errorf("session %q is busy", msg.SessionKey)
 		}
@@ -4427,7 +4514,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 				// has neither a reader nor an idle timer. Retire it now.
 				e.retireUnusedBackend(interactiveKey, state, backend, msg, workspaceDir)
 			} else if msg.queuePlaceholder != nil {
-				e.scheduleAgentSessionIdleClose(interactiveKey, state)
+				e.scheduleAgentSessionIdleCloseFor(interactiveKey, state, session)
 			}
 			e.reply(p, msg.ReplyCtx, modeErr.Error())
 			unlocked = true
@@ -4673,7 +4760,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	state.mu.Unlock()
 	if alive {
 		e.startUnsolicitedReader(state, session, sessions, interactiveKey, workspaceDir)
-		e.scheduleAgentSessionIdleClose(interactiveKey, state)
+		e.scheduleAgentSessionIdleCloseFor(interactiveKey, state, session)
 	}
 
 	// Guard against a narrow race: a message may have been queued between
@@ -4945,24 +5032,21 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 			// before releasing interactiveMu, then close its backend outside
 			// all locks (no sessionSpawnMu is held on this early path).
 			orphan := e.detachOrphanedReservationLocked(sessionKey, session.ID, expected)
-			rescheduleIdle := false
+			var startIdle func()
 			if orphan == nil && e.interactiveStates[sessionKey] == expected {
 				// The state survived (a live replacement is taking it over):
-				// drop our takeover claim and re-arm the idle close we cancelled.
+				// drop our takeover claim and re-arm the idle close atomically
+				// under state.mu so no callback can reap an active backend.
 				expected.mu.Lock()
-				if expected.takeoverSession == session {
-					expected.takeoverSession = nil
-				}
-				rescheduleIdle = !expected.stopped && expected.agentSession != nil && expected.agentSession.Alive() &&
-					(expected.logicalSession == nil || !expected.logicalSession.Busy()) && len(expected.pendingMessages) == 0
+				startIdle = e.releaseTakeoverClaimLocked(sessionKey, expected, session)
 				expected.mu.Unlock()
 			}
 			e.interactiveMu.Unlock()
 			if orphan != nil {
 				e.cleanupInteractiveState(sessionKey, orphan)
 			}
-			if rescheduleIdle {
-				e.scheduleAgentSessionIdleClose(sessionKey, expected)
+			if startIdle != nil {
+				startIdle()
 			}
 			return nil, nil
 		}
@@ -4996,18 +5080,26 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 		needRecycle := currentID != "" && (wantID == "" || wantID != currentID)
 		state.mu.Lock()
 		otherLogical := state.logicalSessionID != "" && state.logicalSessionID != session.ID
+		var startIdle func()
 		if state.takeoverSession == session {
-			state.takeoverSession = nil
+			startIdle = e.releaseTakeoverClaimLocked(sessionKey, state, session)
 		}
-		if otherLogical && ((state.logicalSession != nil && state.logicalSession.Busy()) || state.patrolReserved || len(state.pendingMessages) > 0) {
+		refuse := otherLogical && state.hasCrossSessionActivityLocked()
+		if refuse {
 			// Never force-close a live backend or drop queued work of a session
 			// that is still active; refuse instead.
 			state.mu.Unlock()
+			if startIdle != nil {
+				startIdle()
+			}
 			return nil, errors.New("previous session is still active")
 		}
 		candidate := state.rotationCandidate && state.logicalSessionID == session.ID
 		state.rotationCandidate = false
 		state.mu.Unlock()
+		if startIdle != nil {
+			startIdle()
+		}
 		needRecycle = otherLogical || needRecycle
 		if candidate {
 			needRecycle = false
@@ -5317,43 +5409,72 @@ func (e *Engine) cancelAgentSessionIdleClose(state *interactiveState) {
 }
 
 func (e *Engine) scheduleAgentSessionIdleClose(sessionKey string, state *interactiveState) {
+	e.scheduleAgentSessionIdleCloseFor(sessionKey, state, nil)
+}
+
+// scheduleAgentSessionIdleCloseFor arms the idle close. self names the session
+// whose lock the caller itself holds for the turn that just finished (nil when
+// the caller holds no logical session lock). A different session holding the
+// logical lock is an in-flight turn and blocks arming.
+func (e *Engine) scheduleAgentSessionIdleCloseFor(sessionKey string, state *interactiveState, self *Session) {
 	if state == nil {
 		return
 	}
-	timeout := time.Duration(e.agentSessionIdleTimeoutNanos.Load())
-	if timeout <= 0 {
-		return
-	}
+	state.mu.Lock()
+	start := e.scheduleAgentSessionIdleCloseLocked(sessionKey, state, self)
+	state.mu.Unlock()
+	start()
+}
 
-	e.cancelAgentSessionIdleClose(state)
+// scheduleAgentSessionIdleCloseLocked arms the idle close while the caller
+// holds state.mu, replacing any previous timer atomically. The returned
+// starter must be called outside state.mu.
+func (e *Engine) scheduleAgentSessionIdleCloseLocked(sessionKey string, state *interactiveState, self *Session) func() {
+	noop := func() {}
+	if state == nil {
+		return noop
+	}
+	if cancel := state.agentSessionIdleCancel; cancel != nil {
+		state.agentSessionIdleCancel = nil
+		cancel()
+	}
+	state.agentSessionIdleToken = 0
+	timeout := time.Duration(e.agentSessionIdleTimeoutNanos.Load())
+	if timeout <= 0 || state.stopped || state.patrolReserved ||
+		state.agentSession == nil || !state.agentSession.Alive() ||
+		state.eventsNeedResync || state.pending != nil || len(state.pendingMessages) > 0 ||
+		(state.logicalSession != nil && state.logicalSession != self && state.logicalSession.Busy()) ||
+		state.hasActiveTakeoverLocked(nil) || agentTurnRunning(state.agentSession) {
+		return noop
+	}
 	ctx, cancel := context.WithCancel(e.ctx)
 	token := e.agentSessionIdleSeq.Add(1)
-	state.mu.Lock()
-	if state.stopped ||
-		state.agentSession == nil ||
-		!state.agentSession.Alive() ||
-		state.eventsNeedResync ||
-		state.pending != nil ||
-		len(state.pendingMessages) > 0 {
-		state.mu.Unlock()
-		cancel()
-		return
-	}
 	state.agentSessionIdleCancel = cancel
 	state.agentSessionIdleToken = token
-	state.mu.Unlock()
+	return func() {
+		go func() {
+			timer := time.NewTimer(timeout)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
 
-	go func() {
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-		}
+			e.cleanupInteractiveStateForIdleToken(sessionKey, state, token, timeout)
+		}()
+	}
+}
 
-		e.cleanupInteractiveStateForIdleToken(sessionKey, state, token, timeout)
-	}()
+// releaseTakeoverClaimLocked drops this session's takeover claim and re-arms
+// the idle close inside the same state.mu critical section. Caller holds
+// state.mu and runs the returned starter outside the lock.
+func (e *Engine) releaseTakeoverClaimLocked(sessionKey string, state *interactiveState, session *Session) func() {
+	if state == nil || session == nil || state.takeoverSession != session {
+		return func() {}
+	}
+	state.takeoverSession = nil
+	return e.scheduleAgentSessionIdleCloseLocked(sessionKey, state, nil)
 }
 
 func (e *Engine) cleanupInteractiveStateForIdleToken(sessionKey string, expected *interactiveState, token uint64, timeout time.Duration) {
@@ -5372,7 +5493,10 @@ func (e *Engine) cleanupInteractiveStateForIdleToken(sessionKey string, expected
 		state.stopped ||
 		state.eventsNeedResync ||
 		state.pending != nil ||
-		len(state.pendingMessages) > 0 {
+		len(state.pendingMessages) > 0 ||
+		(state.logicalSession != nil && state.logicalSession.Busy()) ||
+		state.hasActiveTakeoverLocked(nil) ||
+		agentTurnRunning(state.agentSession) {
 		state.mu.Unlock()
 		e.interactiveMu.Unlock()
 		return
@@ -8081,7 +8205,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 
 		if !queued.goalObjective && e.blockMessageForActiveGoal(queued.platform, &Message{ReplyCtx: queued.replyCtx}, sessionKey) {
-			e.scheduleAgentSessionIdleClose(sessionKey, state)
+			e.scheduleAgentSessionIdleCloseFor(sessionKey, state, session)
 			continue
 		}
 		e.i18n.DetectAndSet(queued.content)
@@ -8119,7 +8243,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			}
 			e.reply(queued.platform, queued.replyCtx, err.Error())
 			e.restartUnsolicitedReaderIfClean(state, session, sessions, sessionKey)
-			e.scheduleAgentSessionIdleClose(sessionKey, state)
+			e.scheduleAgentSessionIdleCloseFor(sessionKey, state, session)
 			continue
 		}
 		if !e.commitForegroundTurn(sessionKey, state, as, session, sessions, "", queued.content, false, false) {
@@ -8165,7 +8289,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		// still held, so no foreground turn can be reading concurrently; the next
 		// iteration (or the next turn) stops it again before sending.
 		e.restartUnsolicitedReaderIfClean(state, session, sessions, sessionKey)
-		e.scheduleAgentSessionIdleClose(sessionKey, state)
+		e.scheduleAgentSessionIdleCloseFor(sessionKey, state, session)
 	}
 }
 
@@ -8528,7 +8652,7 @@ func (e *Engine) cmdGoal(p Platform, msg *Message, args []string, routes ...fore
 		}
 		e.watchTopicWork(msg.SessionKey, state)
 		e.startUnsolicitedReader(state, session, sessions, interactiveKey, workspaceDir)
-		e.scheduleAgentSessionIdleClose(interactiveKey, state)
+		e.scheduleAgentSessionIdleCloseFor(interactiveKey, state, session)
 	}
 	notice, _ := gc.(GoalResumeNotice)
 	old := ""
@@ -12595,16 +12719,22 @@ func (e *Engine) cmdCompress(p Platform, msg *Message, routes ...foregroundRoute
 		return
 	}
 
+	session := sessions.GetOrCreateActive(msg.SessionKey)
 	e.interactiveMu.Lock()
 	state, hasState := e.interactiveStates[iKey]
-	e.interactiveMu.Unlock()
-
 	if !hasState || state == nil {
+		e.interactiveMu.Unlock()
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCompressNoSession))
 		return
 	}
-
-	session := sessions.GetOrCreateActive(msg.SessionKey)
+	state.mu.Lock()
+	takeover := state.hasActiveTakeoverLocked(session)
+	state.mu.Unlock()
+	e.interactiveMu.Unlock()
+	if takeover {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+		return
+	}
 	if !session.TryLock() {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
 		return
@@ -12653,7 +12783,7 @@ func (state *interactiveState) claimCompressSession(session *Session) AgentSessi
 	if state.stopped || backend == nil || !backend.Alive() {
 		return nil
 	}
-	if session != nil && (state.logicalSessionID != session.ID || backend.CurrentSessionID() != session.GetAgentSessionID()) {
+	if session != nil && (state.logicalSessionID != session.ID || backend.CurrentSessionID() != session.GetAgentSessionID() || state.hasActiveTakeoverLocked(session)) {
 		return nil
 	}
 	state.agentSessionIdleToken = 0
@@ -12668,7 +12798,7 @@ func (state *interactiveState) claimCompressSession(session *Session) AgentSessi
 func (e *Engine) runManualCompress(state *interactiveState, backend AgentSession, cmd string, session *Session, sessions *SessionManager, iKey string, p Platform, replyCtx any) {
 	canDrain := e.runCompress(state, backend, cmd, session, sessions, iKey, p, replyCtx, false)
 	e.restartUnsolicitedReaderIfClean(state, session, sessions, iKey)
-	e.scheduleAgentSessionIdleClose(iKey, state)
+	e.scheduleAgentSessionIdleCloseFor(iKey, state, session)
 	if !canDrain || !e.drainPendingMessages(state, session, sessions, iKey) {
 		session.Unlock()
 	}

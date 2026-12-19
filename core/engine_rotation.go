@@ -180,6 +180,19 @@ func (e *Engine) ScheduleRotation(req RotateRequest) (RotationOperation, error) 
 		e.rotationMu.Unlock()
 		return RotationOperation{}, ErrRotationStale
 	}
+	key := e.interactiveKeyForSessionKey(req.SessionKey)
+	e.interactiveMu.Lock()
+	var takeover bool
+	if state := e.interactiveStates[key]; state != nil {
+		state.mu.Lock()
+		takeover = state.hasActiveTakeoverLocked(old)
+		state.mu.Unlock()
+	}
+	e.interactiveMu.Unlock()
+	if takeover {
+		e.rotationMu.Unlock()
+		return RotationOperation{}, ErrRotationStale
+	}
 	op, err := sm.PrepareRotation(req.SessionKey, req.ExpectedSessionID, req.RequestID, req.Name, req.Handoff)
 	if err != nil || op.Status != "SCHEDULED" {
 		e.rotationMu.Unlock()
@@ -197,7 +210,6 @@ func (e *Engine) ScheduleRotation(req RotateRequest) (RotationOperation, error) 
 	if !locked || nativeWaiting {
 		return op, nil
 	}
-	key := e.interactiveKeyForSessionKey(req.SessionKey)
 	return e.dispatchReservedRotation(old, sm, key, req.SessionKey, op, target)
 }
 
@@ -214,6 +226,9 @@ func (e *Engine) dispatchReservedRotation(old *Session, sm *SessionManager, key,
 		if state.hasActiveTakeoverLocked(old) {
 			state.mu.Unlock()
 			e.interactiveMu.Unlock()
+			if saveErr := sm.FinishRotation(op.RequestID, "FAILED", "session takeover in progress"); saveErr != nil {
+				slog.Error("rotation takeover failure receipt", "error", saveErr)
+			}
 			return op, ErrRotationStale
 		}
 		if state.logicalSessionID == "" || (state.logicalSession == nil && state.logicalSessionID == old.ID) {
