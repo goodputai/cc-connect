@@ -1771,3 +1771,145 @@ func TestPushAndManualStopSealsPushState(t *testing.T) {
 		}
 	})
 }
+
+func TestPushPsAndDirectPreemptMutualExclusion(t *testing.T) {
+	setupPreemptibleTimerState := func(t *testing.T) (*Engine, *pushPlatform, *pushAgent, AgentSession, *Session, *interactiveState, time.Time, func()) {
+		t.Helper()
+		e, p, a, _, release := pushEnv(t, "")
+		session := e.sessions.GetOrCreateActive(pushKey)
+		if !session.TryLock() {
+			t.Fatal("failed to lock test session")
+		}
+		started := time.Now().UTC().Add(-time.Second)
+		session.setQueueTurn(started, "timer", "", time.Minute)
+		iKey := e.interactiveKeyForSessionKey(pushKey)
+		as, err := a.StartSession(context.Background(), "")
+		if err != nil {
+			session.Unlock()
+			t.Fatal(err)
+		}
+		state := &interactiveState{
+			agentSession:     as,
+			logicalSessionID: session.ID,
+			platform:         p,
+			replyCtx:         "ctx",
+			stopCh:           make(chan struct{}),
+		}
+		e.interactiveMu.Lock()
+		e.interactiveStates[iKey] = state
+		e.interactiveMu.Unlock()
+		return e, p, a, as, session, state, started, release
+	}
+
+	t.Run("ps_in_flight_blocks_direct_preempt", func(t *testing.T) {
+		e, _, a, as, session, state, started, release := setupPreemptibleTimerState(t)
+		unlocked := false
+		defer func() {
+			release()
+			if !unlocked {
+				session.Unlock()
+			}
+		}()
+		hold, blocked, resume := pushGate()
+		defer resume()
+		a.beforeSend = func(text, _ string) {
+			if text == "ps text" {
+				hold()
+			}
+		}
+		resCh := make(chan MsgKey, 1)
+		go func() { resCh <- state.sendSupplement(session, "ps text") }()
+		pushAwait(t, blocked)
+
+		api := &APIServer{engines: map[string]*Engine{"push": e}}
+		exec := newQueueExecutor(api, context.Background(), nil)
+		exec.halt = func(string) (bool, error) { return false, nil }
+		type stopResult struct {
+			code int
+			err  error
+		}
+		stopCh := make(chan stopResult, 1)
+		go func() {
+			code, err := exec.stopSession(context.Background(), queueSessionStopRequest{
+				Project: "push", SessionKey: pushKey, TurnStartedAt: started, Preempt: true,
+			})
+			stopCh <- stopResult{code, err}
+		}()
+		var sr stopResult
+		select {
+		case sr = <-stopCh:
+		case <-time.After(time.Second):
+			resume()
+			sr = stopResult{code: http.StatusAccepted}
+		}
+		if sr.code != http.StatusConflict || !errors.Is(sr.err, errQueueTurnChanged) {
+			t.Fatalf("direct preempt during /ps = HTTP %d %v, want 409 errQueueTurnChanged", sr.code, sr.err)
+		}
+		state.mu.Lock()
+		preempted := state.directPreempted
+		state.mu.Unlock()
+		if preempted {
+			t.Fatal("direct preempt marked state during in-flight /ps")
+		}
+		if !as.Alive() || !session.Busy() {
+			t.Fatal("direct preempt interrupted backend or session during /ps")
+		}
+		resume()
+		if got := <-resCh; got != MsgPsSent {
+			t.Fatalf("sendSupplement = %v, want MsgPsSent", got)
+		}
+		if source := e.queueSessionSnapshot()[pushKey].TurnSource; source != "human" {
+			t.Fatalf("TurnSource after /ps = %q, want human", source)
+		}
+		unlocked = true
+		session.Unlock()
+	})
+
+	t.Run("direct_preempt_rejects_ps", func(t *testing.T) {
+		e, _, a, as, session, state, started, release := setupPreemptibleTimerState(t)
+		unlocked := false
+		defer func() {
+			release()
+			if !unlocked {
+				session.Unlock()
+			}
+		}()
+		api := &APIServer{engines: map[string]*Engine{"push": e}}
+		exec := newQueueExecutor(api, context.Background(), nil)
+		exec.halt = func(string) (bool, error) { return false, nil }
+		stopDone := make(chan error, 1)
+		go func() {
+			_, err := exec.stopSession(context.Background(), queueSessionStopRequest{
+				Project: "push", SessionKey: pushKey, TurnStartedAt: started, Preempt: true,
+			})
+			stopDone <- err
+		}()
+		pushAwait(t, a.closing) // Close is in flight and blocked until release
+		tfWait(t, func() bool { return session.isDirectPreempted() })
+		if !as.Alive() || !session.Busy() {
+			t.Fatal("preempt teardown settled before Close release; backend/session should still be live and busy")
+		}
+		if got := state.sendSupplement(session, "late ps"); got != MsgPsNoSession {
+			t.Fatalf("sendSupplement after direct preempt = %v, want MsgPsNoSession", got)
+		}
+		select {
+		case input := <-a.inputs:
+			t.Fatalf("sendSupplement sent %q to backend after direct preempt", input)
+		default:
+		}
+		if len(a.started) != 0 {
+			t.Fatal("backend Send invoked after direct preempt")
+		}
+		release()
+		unlocked = true
+		session.Unlock()
+		select {
+		case err := <-stopDone:
+			if err != nil {
+				t.Fatalf("stopSession(Preempt) = %v, want nil", err)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("direct preempt stop did not complete after Close released")
+		}
+	})
+}

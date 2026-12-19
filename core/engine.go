@@ -7685,10 +7685,11 @@ func (state *interactiveState) sendSupplement(session *Session, text string) Msg
 		return MsgPsDuringPush
 	}
 	backend := state.agentSession
-	if state.stopped || backend == nil {
+	if state.stopped || state.directPreempted || backend == nil || !session.Busy() || session.isDirectPreempted() {
 		state.mu.Unlock()
 		return MsgPsNoSession
 	}
+	session.protectQueueTurnWithHumanInput()
 	state.psSending++
 	state.mu.Unlock()
 	defer func() {
@@ -7696,10 +7697,9 @@ func (state *interactiveState) sendSupplement(session *Session, text string) Msg
 		state.psSending--
 		state.mu.Unlock()
 	}()
-	if !backend.Alive() || !session.Busy() {
+	if !backend.Alive() {
 		return MsgPsNoSession
 	}
-	session.protectQueueTurnWithHumanInput()
 	if err := backend.Send(text, "", nil, nil); err != nil {
 		slog.Error("ps: send failed", "error", err)
 		return MsgPsSendFailed
