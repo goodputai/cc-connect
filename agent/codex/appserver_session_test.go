@@ -75,7 +75,8 @@ func TestAppServerSession_HandleRateLimitsUpdatedCachesUsage(t *testing.T) {
 }
 
 func TestAppServerSession_HandleThreadTokenUsageUpdatedCachesContextUsage(t *testing.T) {
-	s := &appServerSession{}
+	s := &appServerSession{currentTurn: "turn-1"}
+	s.threadID.Store("thread-1")
 	raw, err := json.Marshal(appServerThreadTokenUsageNotification{
 		ThreadID: "thread-1",
 		TurnID:   "turn-1",
@@ -139,11 +140,10 @@ func TestAppServerSession_RequestTimeoutIncludesBlockedStdinWrite(t *testing.T) 
 	defer func() { _ = stdin.Close() }()
 
 	s := &appServerSession{
-		ctx:     ctx,
-		cancel:  cancel,
-		events:  make(chan core.Event),
-		stdin:   stdin,
-		pending: make(map[int64]chan rpcResponseEnvelope),
+		ctx:    ctx,
+		cancel: cancel,
+		events: make(chan core.Event),
+		stdin:  stdin,
 	}
 
 	done := make(chan error, 1)
@@ -221,9 +221,11 @@ func TestAppServerSession_HandleRequestUserInputEmitsAskQuestion(t *testing.T) {
 	s := &appServerSession{
 		events:           make(chan core.Event, 4),
 		ctx:              ctx,
+		currentTurn:      "turn-1",
 		pendingApprovals: make(map[string]chan core.PermissionResult),
 		stdin:            stdin,
 	}
+	s.threadID.Store("thread-1")
 
 	s.handleServerRequest(serverRequestProbe(t, `"rui-1"`, "item/tool/requestUserInput", map[string]any{
 		"threadId": "thread-1",
@@ -282,9 +284,11 @@ func TestAppServerSession_HandleRequestUserInputWritesCodexResponse(t *testing.T
 	s := &appServerSession{
 		events:           make(chan core.Event, 4),
 		ctx:              ctx,
+		currentTurn:      "turn-1",
 		pendingApprovals: make(map[string]chan core.PermissionResult),
 		stdin:            stdin,
 	}
+	s.threadID.Store("thread-1")
 
 	s.handleServerRequest(serverRequestProbe(t, `"rui-2"`, "item/tool/requestUserInput", map[string]any{
 		"threadId": "thread-1",
