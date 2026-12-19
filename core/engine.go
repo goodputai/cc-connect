@@ -3405,19 +3405,37 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 		}
 	}()
 
+	if e.ctx != nil && e.ctx.Err() != nil {
+		return
+	}
+
 	e.interactiveMu.Lock()
 	state, hasState := e.interactiveStates[interactiveKey]
 	e.interactiveMu.Unlock()
+	if routeKey := sessions.KeyForSession(session.ID); routeKey != "" && sessions.LookupActive(routeKey) != session {
+		return
+	}
 
-	recovering := false
+	skipState, stopped, recovering := false, false, false
+	var backend AgentSession
 	if hasState && state != nil {
 		state.mu.Lock()
-		recovering = state.rotationRecovery && !state.stopped && len(state.pendingMessages) > 0
+		if (state.logicalSessionID != "" && state.logicalSessionID != session.ID) ||
+			(state.logicalSessionID == "" && state.agentSession == nil && !state.stopped) {
+			skipState = true
+		} else {
+			backend = state.agentSession
+			stopped = state.stopped
+			recovering = state.rotationRecovery && !state.stopped && len(state.pendingMessages) > 0
+		}
 		state.mu.Unlock()
+	}
+	if skipState {
+		return
 	}
 	// A dead process whose queue was retained for --resume is recovered by
 	// drainPendingMessages; only drop when there is nothing to recover.
-	if !recovering && (!hasState || state == nil || state.agentSession == nil || !state.agentSession.Alive()) {
+	if !recovering && (stopped || backend == nil || !backend.Alive()) {
 		if hasState && state != nil {
 			e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent session ended"))
 		}
