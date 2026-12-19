@@ -6770,6 +6770,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						reason = queueReasonBotNotInChat
 					} else if isQuotaOrRateLimitText(errMsg) {
 						reason = queueReasonQuotaExceeded
+					} else if isModelUnavailableText(errMsg) {
+						reason = queueReasonModelUnavailable
 					}
 					queueTurn.finish(queueReportFailed, reason, errMsg)
 				}

@@ -1,0 +1,374 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+)
+
+const cronFallbackModelOnlineErr = `antigravity: invalid model selection (--model "gemini-4-neon-high" --effort ""): model gemini-4-neon-high is not recognized as a known model or custom model in settings`
+
+const cronFallbackModelOnlineErrWithList = cronFallbackModelOnlineErr + "\nAvailable models:\n  Gemini 4 Hydrogen (High)\n  Gemini 4 Neon (High on 12-19)"
+
+func TestCronFallbackModelReasonClassification(t *testing.T) {
+	cases := []struct {
+		name       string
+		reason     string
+		detail     string
+		wantReason string
+		wantOK     bool
+	}{
+		{
+			name:       "online_invalid_model_selection_full_list",
+			reason:     "agent_error",
+			detail:     cronFallbackModelOnlineErrWithList,
+			wantReason: queueReasonModelUnavailable,
+			wantOK:     true,
+		},
+		{
+			name:       "online_invalid_model_selection_plain",
+			reason:     "agent_error",
+			detail:     cronFallbackModelOnlineErr,
+			wantReason: queueReasonModelUnavailable,
+			wantOK:     true,
+		},
+		{
+			name:       "known_model_settings_phrase_only",
+			reason:     "agent_error",
+			detail:     "model foo is not recognized as a known model or custom model in settings",
+			wantReason: queueReasonModelUnavailable,
+			wantOK:     true,
+		},
+		{
+			name:       "placeholder_model_not_found",
+			reason:     "agent_error",
+			detail:     "unknown model key MODEL_PLACEHOLDER_M532: model not found",
+			wantReason: queueReasonModelUnavailable,
+			wantOK:     true,
+		},
+		{
+			name:       "cascade_timeout_prefixed_dot",
+			reason:     "agent_error",
+			detail:     "antigravity: timeout waiting for cascade to start running.",
+			wantReason: queueReasonModelUnavailable,
+			wantOK:     true,
+		},
+		{
+			name:       "cascade_timeout_exact",
+			reason:     "agent_error",
+			detail:     "timeout waiting for cascade to start running",
+			wantReason: queueReasonModelUnavailable,
+			wantOK:     true,
+		},
+		{
+			name:       "canonical_model_unavailable",
+			reason:     queueReasonModelUnavailable,
+			detail:     "",
+			wantReason: queueReasonModelUnavailable,
+			wantOK:     true,
+		},
+		{
+			name:       "canonical_model_unavailable_prefixed",
+			reason:     queueReasonModelUnavailable + ": antigravity: invalid model selection",
+			detail:     "",
+			wantReason: queueReasonModelUnavailable,
+			wantOK:     true,
+		},
+		{
+			name:       "legacy_executor_agent_error_with_online_detail",
+			reason:     "agent_error",
+			detail:     cronFallbackModelOnlineErr,
+			wantReason: queueReasonModelUnavailable,
+			wantOK:     true,
+		},
+		{
+			name:       "negative_plain_agent_error",
+			reason:     "agent_error",
+			detail:     "something failed while running",
+			wantReason: "",
+			wantOK:     false,
+		},
+		{
+			name:       "negative_generic_invalid_model",
+			reason:     "agent_error",
+			detail:     "INVALID_ARGUMENT (code 400): invalid model",
+			wantReason: "",
+			wantOK:     false,
+		},
+		{
+			name:       "negative_unknown_custom_model_key",
+			reason:     "agent_error",
+			detail:     "unknown model key custom-model: model not found",
+			wantReason: "",
+			wantOK:     false,
+		},
+		{
+			name:       "negative_chinese_discussion_text",
+			reason:     "agent_error",
+			detail:     "讨论：模型不可用时只说 invalid model，不是本次错误",
+			wantReason: "",
+			wantOK:     false,
+		},
+		{
+			name:       "negative_empty",
+			reason:     "",
+			detail:     "",
+			wantReason: "",
+			wantOK:     false,
+		},
+		{
+			name:       "priority_bot_not_in_chat_reason",
+			reason:     queueReasonBotNotInChat,
+			detail:     cronFallbackModelOnlineErr,
+			wantReason: queueReasonBotNotInChat,
+			wantOK:     true,
+		},
+		{
+			name:       "priority_quota_reason",
+			reason:     queueReasonQuotaExceeded,
+			detail:     cronFallbackModelOnlineErr,
+			wantReason: queueReasonQuotaExceeded,
+			wantOK:     true,
+		},
+		{
+			name:       "priority_bot_not_in_chat_detail_beats_model_reason",
+			reason:     queueReasonModelUnavailable,
+			detail:     "feishu send failed: code=230002 msg=Bot/User can NOT be out of the chat",
+			wantReason: queueReasonBotNotInChat,
+			wantOK:     true,
+		},
+		{
+			name:       "priority_quota_detail_beats_model_reason",
+			reason:     queueReasonModelUnavailable,
+			detail:     "API Error: 429 Individual quota reached",
+			wantReason: queueReasonQuotaExceeded,
+			wantOK:     true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotReason, gotOK := cronFallbackReason(tc.reason, tc.detail)
+			if gotReason != tc.wantReason || gotOK != tc.wantOK {
+				t.Fatalf("cronFallbackReason(%q, %q) = (%q, %v), want (%q, %v)",
+					tc.reason, tc.detail, gotReason, gotOK, tc.wantReason, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestCronFallbackModelSwitchesToBackupExecutor(t *testing.T) {
+	cases := []struct {
+		name       string
+		reason     string
+		tail       string
+		wantReason string
+	}{
+		{
+			name:       "legacy_executor_agent_error_with_online_tail",
+			reason:     "agent_error",
+			tail:       cronFallbackModelOnlineErr,
+			wantReason: queueReasonModelUnavailable,
+		},
+		{
+			name:       "new_executor_model_unavailable_reason",
+			reason:     queueReasonModelUnavailable,
+			tail:       cronFallbackModelOnlineErr,
+			wantReason: queueReasonModelUnavailable,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newFBEnv(t)
+			res, code, err := e.c.enqueue(cronFallbackReq("cron:daily-bug-scan:20261212T0020"))
+			if err != nil || code != http.StatusCreated {
+				t.Fatalf("enqueue: HTTP %d err=%v", code, err)
+			}
+			e.c.step(context.Background())
+			if got := e.sentInstances(); len(got) != 1 || got[0] != "ser7" {
+				t.Fatalf("initial dispatch = %v, want [ser7]", got)
+			}
+
+			e.finish(res.ID, queueReportFailed, tc.reason, tc.tail)
+
+			it := e.c.lookup(res.ID)
+			if it.Status != queueStatusQueued || it.FallbackIndex != 1 {
+				t.Fatalf("after model failure: status=%s fallbackIndex=%d, want queued/1", it.Status, it.FallbackIndex)
+			}
+			if len(it.FallbackHistory) != 1 || it.FallbackHistory[0].Reason != tc.wantReason {
+				t.Fatalf("fallback history = %+v, want one entry with reason %q", it.FallbackHistory, tc.wantReason)
+			}
+			if !strings.Contains(it.FallbackAlert, tc.wantReason) || len(e.alerts) != 1 || !strings.Contains(e.alerts[0].text, tc.wantReason) {
+				t.Fatalf("expected visible alert mentioning %q: item alert=%q alerts=%+v", tc.wantReason, it.FallbackAlert, e.alerts)
+			}
+			if len(e.notes) != 1 || !strings.Contains(e.notes[0], tc.wantReason) {
+				t.Fatalf("expected ops note mentioning %q, got %+v", tc.wantReason, e.notes)
+			}
+
+			e.c.step(context.Background())
+			if got := e.sentInstances(); len(got) != 2 || got[0] != "ser7" || got[1] != "n239" {
+				t.Fatalf("dispatch sequence = %v, want [ser7 n239]", got)
+			}
+			e.finish(res.ID, queueReportDone, "", "backup completed scan")
+
+			it = e.c.lookup(res.ID)
+			if it.Status != queueStatusDone || it.Instance != "n239" || it.FallbackIndex != 1 {
+				t.Fatalf("unexpected final item: status=%s inst=%s idx=%d", it.Status, it.Instance, it.FallbackIndex)
+			}
+		})
+	}
+}
+
+func TestCronFallbackModelExhaustedAndHalted(t *testing.T) {
+	t.Run("exhausted_when_backup_also_model_unavailable", func(t *testing.T) {
+		e := newFBEnv(t)
+		res, code, err := e.c.enqueue(cronFallbackReq("cron:daily-bug-scan:20261212T0020"))
+		if err != nil || code != http.StatusCreated {
+			t.Fatalf("enqueue: HTTP %d err=%v", code, err)
+		}
+		e.c.step(context.Background())
+		e.finish(res.ID, queueReportFailed, "agent_error", cronFallbackModelOnlineErr)
+		e.c.step(context.Background())
+		e.finish(res.ID, queueReportFailed, queueReasonModelUnavailable, cronFallbackModelOnlineErr)
+
+		it := e.c.lookup(res.ID)
+		if it.Executor != nil || !strings.Contains(it.LastError, "定时任务全链路失败") || !strings.Contains(it.FallbackAlert, "定时任务全链路失败") {
+			t.Fatalf("expected visible full-chain failure: exec=%+v err=%q alert=%q", it.Executor, it.LastError, it.FallbackAlert)
+		}
+		if len(it.FallbackHistory) != 2 ||
+			it.FallbackHistory[0].Reason != queueReasonModelUnavailable ||
+			it.FallbackHistory[1].Reason != queueReasonModelUnavailable {
+			t.Fatalf("expected 2 model_unavailable fallback history entries, got %+v", it.FallbackHistory)
+		}
+		if len(e.notes) != 2 || !strings.Contains(e.notes[1], "定时任务全链路失败") {
+			t.Fatalf("expected exhausted alert on ops session, got %+v", e.notes)
+		}
+		if len(e.alerts) != 2 || !strings.Contains(e.alerts[1].text, "定时任务全链路失败") {
+			t.Fatalf("expected exhausted alert on chat target, got %+v", e.alerts)
+		}
+	})
+
+	t.Run("halted_group_blocks_fallback_switch", func(t *testing.T) {
+		e := newFBEnv(t)
+		res, code, err := e.c.enqueue(cronFallbackReq("cron:daily-bug-scan:20261212T0020"))
+		if err != nil || code != http.StatusCreated {
+			t.Fatalf("enqueue: HTTP %d err=%v", code, err)
+		}
+		e.c.step(context.Background())
+		if got := e.sentInstances(); len(got) != 1 || got[0] != "ser7" {
+			t.Fatalf("initial dispatch = %v, want [ser7]", got)
+		}
+		e.mu.Lock()
+		e.halted["feishu:oc_bugscan:ou_main"] = true
+		e.mu.Unlock()
+
+		e.finish(res.ID, queueReportFailed, "agent_error", cronFallbackModelOnlineErr)
+		e.c.step(context.Background())
+
+		if got := e.sentInstances(); len(got) != 1 {
+			t.Fatalf("halted group must never switch to backup: dispatched=%v", got)
+		}
+		it := e.c.lookup(res.ID)
+		if it.Executor != nil || !strings.Contains(it.FallbackAlert, "fallback aborted: group is stopped") {
+			t.Fatalf("expected halted abort without dispatch: exec=%+v alert=%q err=%q", it.Executor, it.FallbackAlert, it.LastError)
+		}
+		if len(it.FallbackHistory) != 1 || it.FallbackHistory[0].Reason != queueReasonModelUnavailable {
+			t.Fatalf("expected recorded model_unavailable trigger before halt abort, got %+v", it.FallbackHistory)
+		}
+		if len(e.alerts) != 0 || len(e.notes) != 0 {
+			t.Fatalf("halted abort must not emit fallback alerts: alerts=%+v notes=%+v", e.alerts, e.notes)
+		}
+	})
+
+	t.Run("halt_check_error_is_fail_closed", func(t *testing.T) {
+		e := newFBEnv(t)
+		res, code, err := e.c.enqueue(cronFallbackReq("cron:daily-bug-scan:20261212T0020"))
+		if err != nil || code != http.StatusCreated {
+			t.Fatalf("enqueue: HTTP %d err=%v", code, err)
+		}
+		e.c.step(context.Background())
+		e.c.halt = func(string) (bool, error) { return false, errors.New("halt marker unreadable") }
+
+		e.finish(res.ID, queueReportFailed, "agent_error", cronFallbackModelOnlineErr)
+		e.c.step(context.Background())
+
+		if got := e.sentInstances(); len(got) != 1 {
+			t.Fatalf("halt check error must never switch to backup: dispatched=%v", got)
+		}
+		it := e.c.lookup(res.ID)
+		if it.Executor != nil || !strings.Contains(it.FallbackAlert, "fallback aborted: cannot check group stop marker") {
+			t.Fatalf("expected fail-closed halt error abort: exec=%+v alert=%q err=%q", it.Executor, it.FallbackAlert, it.LastError)
+		}
+	})
+}
+
+func TestCronFallbackModelEngineEventErrorClassification(t *testing.T) {
+	cases := []struct {
+		name       string
+		errMsg     string
+		wantReason string
+	}{
+		{
+			name:       "invalid_model_selection_maps_to_model_unavailable",
+			errMsg:     cronFallbackModelOnlineErr,
+			wantReason: queueReasonModelUnavailable,
+		},
+		{
+			name:       "ordinary_error_stays_agent_error",
+			errMsg:     "agent exploded unexpectedly",
+			wantReason: "agent_error",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e, p, a := qxEnv(t)
+			const key = "test:chat:commander"
+			e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: key, MessageID: "MAIN", Content: "MAIN", UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"}})
+			tfNext(t, a, "MAIN").s.finish("main ready")
+			qxIdle(t, e, key)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			reports := make(chan qxReport, 2)
+			x := newQueueExecutor(&APIServer{engines: map[string]*Engine{"test": e}}, ctx,
+				func(_ context.Context, item, event string, body queueTurnReport) error {
+					reports <- qxReport{item, event, body}
+					return nil
+				})
+			x.halt = func(string) (bool, error) { return false, nil }
+			req := queueTurnRequest{ItemID: "q_model_err", Project: "test", SessionKey: key, Prompt: "queued request"}
+			start, status, err := x.accept(req)
+			if status != http.StatusAccepted || err != nil {
+				t.Fatalf("accept: HTTP %d %v", status, err)
+			}
+			session := tfNext(t, a, req.Prompt).s
+			session.events <- Event{Type: EventError, Error: errors.New(tc.errMsg)}
+
+			for _, event := range []string{"started", "finished"} {
+				select {
+				case report := <-reports:
+					if report.event != event || report.item != req.ItemID || report.body.TurnID != start.TurnID {
+						t.Fatalf("wrong report for %s: %+v", event, report)
+					}
+					if event == "finished" {
+						if report.body.Status != queueReportFailed || report.body.Reason != tc.wantReason {
+							t.Fatalf("finished report status=%q reason=%q, want failed/%q", report.body.Status, report.body.Reason, tc.wantReason)
+						}
+						if report.body.Tail != tc.errMsg {
+							t.Fatalf("finished report tail=%q, want original error %q", report.body.Tail, tc.errMsg)
+						}
+					}
+				case <-ctx.Done():
+					t.Fatalf("no queue %s report: %v", event, ctx.Err())
+				}
+			}
+			qxIdle(t, e, key)
+			tfWait(t, func() bool { x.mu.Lock(); defer x.mu.Unlock(); return len(x.items) == 0 })
+		})
+	}
+}

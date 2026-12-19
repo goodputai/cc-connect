@@ -15,6 +15,7 @@ import (
 const (
 	queueReasonBotNotInChat      = "bot_not_in_chat"
 	queueReasonQuotaExceeded     = "quota_exceeded"
+	queueReasonModelUnavailable  = "model_unavailable"
 	queueReasonEmptyResponse     = "empty_response"
 	queueReasonExecutorUnavail   = "executor_unreachable"
 	queueReasonFallbackExhausted = "fallback_exhausted"
@@ -233,6 +234,24 @@ func isEmptyResponseText(text string) bool {
 		strings.Contains(lower, "produced an empty response")
 }
 
+func isModelUnavailableText(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	if strings.Contains(lower, "invalid model selection") ||
+		strings.Contains(lower, "is not recognized as a known model or custom model in settings") {
+		return true
+	}
+	if strings.Contains(lower, "unknown model key model_placeholder_") &&
+		strings.Contains(lower, "model not found") {
+		return true
+	}
+	msg := strings.TrimSuffix(lower, ".")
+	return msg == "timeout waiting for cascade to start running" ||
+		strings.HasSuffix(msg, ": timeout waiting for cascade to start running")
+}
+
 // cronFallbackReason classifies a failure reason/detail into a canonical fallback
 // trigger category. Returns ("", false) when the failure should not trigger failover.
 func cronFallbackReason(reason, detail string) (string, bool) {
@@ -244,6 +263,10 @@ func cronFallbackReason(reason, detail string) (string, bool) {
 	case rLower == queueReasonQuotaExceeded || strings.HasPrefix(rLower, queueReasonQuotaExceeded+":") ||
 		isQuotaOrRateLimitText(r) || isQuotaOrRateLimitText(detail):
 		return queueReasonQuotaExceeded, true
+	case rLower == queueReasonModelUnavailable ||
+		strings.HasPrefix(rLower, queueReasonModelUnavailable+":") ||
+		isModelUnavailableText(r) || isModelUnavailableText(detail):
+		return queueReasonModelUnavailable, true
 	case isEmptyResponseText(r) || isEmptyResponseText(detail):
 		return queueReasonEmptyResponse, true
 	case rLower == "agent_process_exited" && strings.TrimSpace(detail) == "":
