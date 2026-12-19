@@ -43,6 +43,9 @@ func (c *queueCenter) commitLocked(note string, items ...*queueItem) error {
 		if it.Status != queueStatusQueued || it.Executor == nil {
 			it.CronRetry = nil
 		}
+		if it.Executor == nil || (it.Status != queueStatusQueued && (it.Status != queueStatusRunning || it.StartedAt != nil)) {
+			it.clearDirectPreempt()
+		}
 		it.Revision++
 	}
 	event := queueStoreEvent{At: c.now(), Note: note, Changes: items}

@@ -509,6 +509,9 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		}
 		next.CronRetry = nil
 		next.assign(executor)
+		if next.lane() != it.lane() {
+			next.clearDirectPreempt()
+		}
 		if executor == nil || next.lane() != it.lane() {
 			next.clearCompletionPreempt()
 		}

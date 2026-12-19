@@ -213,6 +213,9 @@ func (c *queueCenter) applyCronProbeLocked(it *queueItem, views map[string]queue
 			state.NextAt = time.Time{}
 			next.CronRetry = &state
 			next.assign(&target)
+			if next.lane() != it.lane() {
+				next.clearDirectPreempt()
+			}
 			next.FallbackIndex = idx
 			// All prior skips are pre-dispatch offline observations. Replace
 			// them with this round's route, retaining probe details in History.
