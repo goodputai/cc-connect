@@ -1168,3 +1168,94 @@ func TestQueueCancelRebaseGuards(t *testing.T) {
 		}
 	})
 }
+
+func TestQueueCancelWaitingForCronProbe(t *testing.T) {
+	for _, mode := range []string{"cancel", "patch"} {
+		t.Run(mode, func(t *testing.T) {
+			e := offlineCron(t)
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			e.c.spawn = func(f func()) { go f() }
+			entered := make(chan struct{}, 1)
+			cancelSeen := make(chan struct{}, 1)
+			release := make(chan struct{})
+			released := false
+			t.Cleanup(func() {
+				if !released {
+					close(release)
+				}
+			})
+			e.c.probeCron = func(probeCtx context.Context, _ []queueSource) map[string]queueView {
+				entered <- struct{}{}
+				<-probeCtx.Done()
+				cancelSeen <- struct{}{}
+				<-release
+				// Even a late successful result must not revive the cancelled item.
+				e.setReachable("ser7", true)
+				e.setReachable("n239", true)
+				return e.c.views()
+			}
+			res, code, err := e.c.enqueue(cronFallbackReq(retryKey))
+			if err != nil || code != http.StatusCreated || res.Error != "" || !e.c.lookup(res.ID).waitingForProbe() {
+				t.Fatalf("enqueue cron fallback = HTTP %d err=%v res=%+v", code, err, res)
+			}
+			id := res.ID
+			e.advance(3 * time.Second)
+			e.c.step(ctx)
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("cron probe did not start")
+			}
+
+			const reason = "cancelled while cron probe in flight"
+			var w *httptest.ResponseRecorder
+			if mode == "cancel" {
+				w = queueCancelHTTP(e.c, http.MethodPost, "/v1/queue/items/"+id+"/cancel", `{"reason":"`+reason+`"}`)
+			} else {
+				w = queueCancelHTTP(e.c, http.MethodPatch, "/v1/queue/items/"+id, `{"state":"`+queueStatusCancelled+`","reason":"`+reason+`"}`)
+			}
+			if w.Code != http.StatusOK {
+				t.Fatalf("%s cancel = HTTP %d %s", mode, w.Code, w.Body)
+			}
+			cancelled := e.c.lookup(id)
+			if cancelled.Status != queueStatusCancelled || cancelled.Reason != reason ||
+				cancelled.CronRetry != nil || cancelled.CancelStopPending {
+				t.Fatalf("cancel state = %+v", cancelled)
+			}
+			select {
+			case <-cancelSeen:
+			case <-time.After(2 * time.Second):
+				t.Fatal("in-flight cron probe context was not cancelled by commitLocked")
+			}
+			rev := cancelled.Revision
+			close(release)
+			released = true
+			done := make(chan struct{})
+			go func() { e.c.cronWG.Wait(); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("cron probe did not exit after release")
+			}
+			after := e.c.lookup(id)
+			if after.Status != queueStatusCancelled || after.Reason != reason || after.Revision != rev ||
+				after.CronRetry != nil || after.CancelStopPending || after.FallbackAlert != "" || len(after.FallbackHistory) != 0 {
+				t.Fatalf("late probe result changed cancelled item: %+v", after)
+			}
+			e.mu.Lock()
+			alerts := append([]fbAlert(nil), e.alerts...)
+			e.mu.Unlock()
+			if len(alerts) != 0 {
+				t.Fatalf("late probe triggered %d fallback alert(s): %+v", len(alerts), alerts)
+			}
+			if len(e.c.cronProbes) != 0 {
+				t.Fatalf("cron probe still registered: %d", len(e.c.cronProbes))
+			}
+			e.c.step(ctx)
+			if final := e.c.lookup(id); final.Status != queueStatusCancelled || len(e.sentInstances()) != 0 {
+				t.Fatalf("cancelled cron item revived: %+v sent=%v", final, e.sentInstances())
+			}
+		})
+	}
+}
