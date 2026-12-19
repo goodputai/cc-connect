@@ -1087,3 +1087,169 @@ func TestQueueExecutorNewSessionFalseDeleteOrSwitchCleansReservation(t *testing.
 		})
 	}
 }
+
+// While s1's reservation is still in flight (a cold placeholder holding queued
+// work, or a hot patrolReserved state blocked in platform.Send before it
+// reaches detachOrphanedReservationLocked), DeleteByID or SwitchSession hands
+// the route to s2. A message from s2 must be rejected as previous-processing
+// without binding to st1, firing OnAccepted, or stealing s1's queue. Once the
+// s1 cleanup fence completes, s2 runs normally with clean history.
+func TestDeleteOrSwitchDuringInFlightReservationDoesNotStealOrBindS2(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		hot           bool
+		switchSession bool
+	}{
+		{"cold_placeholder_delete_by_id", false, false},
+		{"cold_placeholder_switch_session", false, true},
+		{"hot_patrol_delete_by_id", true, false},
+		{"hot_patrol_switch_session", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, p, a := qxEnv(t)
+			s1 := e.sessions.GetOrCreateActive(qxRoute)
+			queued := queuedMessage{
+				platform:      p.tfPlatform,
+				replyCtx:      tfContext{"chat", "", "root"},
+				content:       "S1-QUEUED",
+				messageID:     "S1-QUEUED",
+				msgSessionKey: qxRoute,
+				msgPlatform:   "test",
+			}
+			st := &interactiveState{
+				agent:            a,
+				platform:         p,
+				replyCtx:         tfContext{"chat", "", "root"},
+				logicalSessionID: s1.ID,
+				eventsNeedResync: true,
+				pendingMessages:  []queuedMessage{queued},
+			}
+			var gate *qxPromptGate
+			var live *qxDeadCloseTrackSession
+			if tc.hot {
+				gate = &qxPromptGate{tqPlatform: p, entered: make(chan struct{}), release: make(chan struct{})}
+				e.platforms = []Platform{gate}
+				live = &qxDeadCloseTrackSession{
+					tfSession: &tfSession{id: "hot-s1", a: a, events: make(chan Event, 4)},
+					onClose:   func() {},
+				}
+				st.agentSession = live
+				st.platform = gate
+			} else {
+				st.placeholder = true
+				if !s1.TryLock() {
+					t.Fatal("lock s1")
+				}
+			}
+			e.interactiveMu.Lock()
+			e.interactiveStates[qxRoute] = st
+			e.interactiveMu.Unlock()
+
+			if tc.hot {
+				x := newQueueExecutor(&APIServer{engines: map[string]*Engine{"test": e}}, t.Context(), func(context.Context, string, string, queueTurnReport) error { return nil })
+				if _, code, err := x.accept(queueTurnRequest{ItemID: "q_visible", Project: "test", SessionKey: qxRoute, Prompt: "VISIBLE", Visible: true}); err != nil || code != http.StatusAccepted {
+					t.Fatalf("accept: code=%d err=%v", code, err)
+				}
+				qxSignal(t, gate.entered)
+				st.mu.Lock()
+				reserved := st.patrolReserved
+				st.mu.Unlock()
+				if !reserved {
+					t.Fatal("hot reservation not marked patrolReserved before switch")
+				}
+			}
+
+			var s2 *Session
+			if tc.switchSession {
+				s2 = e.sessions.NewSession(qxRoute, "switched")
+				if _, err := e.sessions.SwitchSession(qxRoute, s2.ID); err != nil {
+					t.Fatalf("SwitchSession: %v", err)
+				}
+			} else {
+				if !e.sessions.DeleteByID(s1.ID) {
+					t.Fatal("DeleteByID failed")
+				}
+				s2 = e.sessions.GetOrCreateActive(qxRoute)
+			}
+			if s2.ID == s1.ID {
+				t.Fatalf("replacement session reused id %q", s1.ID)
+			}
+			p.clearSent()
+
+			var accepted atomic.Int32
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				e.ReceiveMessage(p.tfPlatform, &Message{
+					Platform: "test", SessionKey: qxRoute, MessageID: "S2-LIVE", Content: "S2-LIVE",
+					UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"},
+					OnAccepted: func() { accepted.Add(1) },
+				})
+			}()
+			select {
+			case <-done:
+			case <-time.After(4 * time.Second):
+				t.Fatal("s2 message blocked while the s1 reservation is in flight")
+			}
+			if accepted.Load() != 0 {
+				t.Fatal("s2 message accepted while the s1 reservation is in flight")
+			}
+			if !tfSaw(p.tfPlatform, e.i18n.T(MsgPreviousProcessing)) {
+				t.Fatalf("s2 replies=%q, want previous-processing", p.getSent())
+			}
+			if s2.Busy() {
+				t.Fatal("rejected s2 message left the replacement session locked")
+			}
+			if got := qxPrimary(e); got != st {
+				t.Fatalf("in-flight s1 reservation replaced during window: %v", got)
+			}
+			st.mu.Lock()
+			logical := st.logicalSessionID
+			pending := append([]queuedMessage(nil), st.pendingMessages...)
+			st.mu.Unlock()
+			if logical != s1.ID {
+				t.Fatalf("s2 rebound st1 logicalSessionID: %q, want %q", logical, s1.ID)
+			}
+			if len(pending) != 1 || pending[0].content != "S1-QUEUED" {
+				t.Fatalf("s1 queued message stolen or changed: %+v", pending)
+			}
+			if len(a.started) != 0 {
+				t.Fatal("s2 started a backend on the in-flight s1 reservation")
+			}
+
+			// Complete s1's exit fence and cleanup.
+			if tc.hot {
+				close(gate.release)
+			} else {
+				go e.releaseRotationReservation(s1, e.sessions, qxRoute)
+			}
+			qxUntil(t, func() bool {
+				return qxPrimary(e) == nil && !s1.Busy() && !liveAlive(live)
+			})
+
+			// s2 now works normally and neither its nor s1's history crosses over.
+			tfSend(e, p.tfPlatform, "", "S2-AFTER")
+			tfNext(t, a, "S2-AFTER").s.finish("S2-DONE")
+			qxUntil(t, func() bool { return !s2.Busy() })
+			for _, h := range s2.GetHistory(0) {
+				if strings.Contains(h.Content, "S1-QUEUED") || strings.Contains(h.Content, "S2-LIVE") {
+					t.Fatalf("rejected in-flight message leaked into s2 history: %+v", h)
+				}
+			}
+			if len(s2.GetHistory(0)) == 0 {
+				t.Fatal("s2 turn did not record history")
+			}
+			if old := e.sessions.FindByID(s1.ID); old != nil {
+				for _, h := range old.GetHistory(0) {
+					if strings.Contains(h.Content, "S2-AFTER") {
+						t.Fatalf("s2 turn leaked into s1 history: %+v", h)
+					}
+				}
+			}
+		})
+	}
+}
+
+func liveAlive(live *qxDeadCloseTrackSession) bool {
+	return live != nil && live.Alive()
+}

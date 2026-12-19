@@ -3461,7 +3461,17 @@ func (e *Engine) tryLockSessionForQueueing(session *Session, sessions *SessionMa
 	// Idle cleanup detaches the backend before its (possibly slow) Close.
 	// Do not acknowledge an input that startup would reject as stopped.
 	current := e.interactiveStates[interactiveKey]
-	locked := (current == nil || !current.isStopped()) && session.TryLock()
+	canLock := current == nil
+	if current != nil {
+		current.mu.Lock()
+		canLock = !current.stopped
+		if canLock && current.logicalSessionID != "" && current.logicalSessionID != session.ID &&
+			(current.patrolReserved || current.placeholder || current.rotationRecovery || len(current.pendingMessages) > 0) {
+			canLock = false
+		}
+		current.mu.Unlock()
+	}
+	locked := canLock && session.TryLock()
 	if locked {
 		e.reserveInputLocked(interactiveKey, p, msg, session)
 	}
@@ -3770,6 +3780,19 @@ func (e *Engine) drainOrphanedQueueMode(session *Session, sessions *SessionManag
 	finishHotDrain()
 }
 
+// fenceInteractiveStateLocked publishes the stop fence on a dead state before
+// the queue locks are released, so a replacement session cannot adopt it while
+// out-of-lock cleanup is still running. Caller holds e.interactiveMu and state.mu.
+func (e *Engine) fenceInteractiveStateLocked(state *interactiveState) {
+	state.patrolReserved = false
+	if state.agentSessionIdleCancel != nil {
+		state.agentSessionIdleCancel()
+		state.agentSessionIdleCancel = nil
+	}
+	state.agentSessionIdleToken = 0
+	state.markStoppedLocked()
+}
+
 // detachOrphanedReservationLocked sets the stop fence on an inactive session's
 // interactiveState and either deletes an empty cold placeholder immediately or
 // returns the state for out-of-lock cleanup. Every matched state is stopped
@@ -3804,13 +3827,7 @@ func (e *Engine) detachOrphanedReservationLocked(key, sessionID string, expected
 	} else if state.logicalSessionID != sessionID {
 		return nil
 	}
-	state.patrolReserved = false
-	if state.agentSessionIdleCancel != nil {
-		state.agentSessionIdleCancel()
-		state.agentSessionIdleCancel = nil
-	}
-	state.agentSessionIdleToken = 0
-	state.markStoppedLocked()
+	e.fenceInteractiveStateLocked(state)
 	if state.agentSession == nil && len(state.pendingMessages) == 0 &&
 		state.unsolicitedDone == nil && state.pending == nil {
 		delete(e.interactiveStates, key)
@@ -4784,6 +4801,10 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 		return
 	}
 	existing.mu.Lock()
+	if existing.logicalSessionID != "" && newState.logicalSessionID != "" && existing.logicalSessionID != newState.logicalSessionID {
+		existing.mu.Unlock()
+		return
+	}
 	newState.goalSeq = existing.goalSeq
 	if existing.placeholder {
 		// A patrol can convert a card-only state into a cold queue. Starting
@@ -4898,9 +4919,11 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 		// a concrete ID, reusing would keep --resume context — recycle (#238).
 		needRecycle := currentID != "" && (wantID == "" || wantID != currentID)
 		state.mu.Lock()
+		otherLogical := state.logicalSessionID != "" && state.logicalSessionID != session.ID
 		candidate := state.rotationCandidate && state.logicalSessionID == session.ID
 		state.rotationCandidate = false
 		state.mu.Unlock()
+		needRecycle = otherLogical || needRecycle
 		if candidate {
 			needRecycle = false
 		}
@@ -5077,6 +5100,8 @@ func (e *Engine) startInteractiveStateWith(sessionKey string, p Platform, replyC
 			newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true}
 			if options.Placeholder != nil {
 				newState.placeholder = true
+			}
+			if session != nil {
 				newState.logicalSessionID = session.ID
 			}
 			adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
@@ -5900,6 +5925,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		state.mu.Lock()
 		owned, stillInstalled := e.isEventTurnOwnedLocked(sessionKey, state, turnBackend, session, sessions)
 		if !owned {
+			if stillInstalled && !e.drainCanceled() {
+				e.fenceInteractiveStateLocked(state)
+			}
 			state.mu.Unlock()
 			e.interactiveMu.Unlock()
 			if stillInstalled && !e.drainCanceled() {
@@ -6272,6 +6300,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					activeOwned &&
 					!state.stopped && state.toolLimitStopped && state.rotationRecovery && state.agentSession == nil
 				if !owned {
+					if stillInstalled && !e.drainCanceled() {
+						e.fenceInteractiveStateLocked(state)
+					}
 					state.mu.Unlock()
 					e.interactiveMu.Unlock()
 					if stillInstalled && !e.drainCanceled() {
@@ -6797,6 +6828,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.mu.Lock()
 			owned, stillInstalled := e.isEventTurnOwnedLocked(sessionKey, state, turnBackend, session, sessions)
 			if !owned {
+				if stillInstalled && !e.drainCanceled() {
+					e.fenceInteractiveStateLocked(state)
+				}
 				state.mu.Unlock()
 				e.interactiveMu.Unlock()
 				if stillInstalled && !e.drainCanceled() {
@@ -7419,6 +7453,8 @@ channelClosed:
 			session.AddHistory("assistant", fullResponse)
 			commitPartial = true
 		}
+	} else if stillInstalled && !e.drainCanceled() {
+		e.fenceInteractiveStateLocked(state)
 	}
 	state.mu.Unlock()
 	e.interactiveMu.Unlock()
@@ -7841,6 +7877,8 @@ func (e *Engine) commitForegroundTurn(
 		}
 		session.AddHistory("user", content)
 		needSave = true
+	} else if stillInstalled && !e.drainCanceled() {
+		e.fenceInteractiveStateLocked(state)
 	}
 	state.mu.Unlock()
 	e.interactiveMu.Unlock()

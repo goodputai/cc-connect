@@ -553,9 +553,10 @@ func (e *Engine) releaseRotationReservation(session *Session, sm *SessionManager
 		state.mu.Lock()
 		owned := !state.stopped && (state.logicalSessionID == "" || state.logicalSessionID == session.ID)
 		hasQueue = owned && len(state.pendingMessages) > 0
-		// A card-only placeholder must remain a valid queue for late arrivals.
-		if owned && !pending && !hasQueue && state.placeholder && state.agentSession == nil &&
+		// A card-only placeholder or empty rotationRecovery shell must not outlive its reservation.
+		if owned && !pending && !hasQueue && (state.placeholder || state.rotationRecovery) && state.agentSession == nil &&
 			!state.toolLimitStopped && state.deleteMode == nil && state.pendingProviderAdd == nil {
+			state.markStoppedLocked()
 			delete(e.interactiveStates, key)
 		}
 		state.mu.Unlock()
