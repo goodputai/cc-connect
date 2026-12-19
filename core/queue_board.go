@@ -674,7 +674,7 @@ func newQueueFilter(q map[string][]string, limit int, defaultTerminalWindow bool
 		instance: get("instance"), sessionKey: get("session_key"), kind: get("kind"),
 		idempotencyKey: get("idempotency_key"),
 		stage:          strings.TrimSpace(get("stage")), trainID: strings.TrimSpace(get("train_id")),
-		open:           get("open") == "true", overdue: get("overdue") == "true", includeHistory: get("include") == "history",
+		open: get("open") == "true", overdue: get("overdue") == "true", includeHistory: get("include") == "history",
 		summary: true, defaultTerminalWindow: defaultTerminalWindow,
 	}
 	if f.stage != "" && !validQueueStage(f.stage) {
