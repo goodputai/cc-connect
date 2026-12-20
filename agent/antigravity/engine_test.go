@@ -250,7 +250,10 @@ notice:
 			if strings.Contains(reply.content, "ALL-25-TOOLS") {
 				t.Fatal("all 25 tools ran without the guard stopping the subprocess")
 			}
-			if strings.Contains(reply.content, "超步数，请把剩余执行写成令派给 codex") {
+			if strings.Contains(reply.content, "This turn stopped after exceeding 20 tool calls.") {
+				if strings.Contains(reply.content, "codex") {
+					t.Fatalf("tool step limit notice still references codex: %s", reply.content)
+				}
 				break notice
 			}
 		case <-deadline:
@@ -295,7 +298,7 @@ func TestIndependentReview_ManualCompactRearmsIdleReaping(t *testing.T) {
 			}
 			before := h.started(t)
 			if interrupted {
-				h.reply(t, "超步数")
+				h.reply(t, "This turn stopped after exceeding 20 tool calls.")
 				assertAgyClosed(t, before)
 			} else {
 				h.reply(t, "ALL-20-TOOLS")
