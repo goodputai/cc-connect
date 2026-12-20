@@ -1,6 +1,7 @@
 package core
 
 import (
+	"strings"
 	"sync"
 	"testing"
 )
@@ -59,7 +60,7 @@ func TestI18n_AllKeysHaveEnglish(t *testing.T) {
 
 func TestDetectLanguage(t *testing.T) {
 	tests := []struct {
-		text    string
+		text     string
 		wantLang Language
 	}{
 		// Japanese Hiragana
@@ -165,5 +166,31 @@ func TestIsJapanese(t *testing.T) {
 	}
 	if isJapanese('a') {
 		t.Error("ASCII 'a' should not be Japanese")
+	}
+}
+
+func TestMsgToolStepLimitAllLanguagesNoCodex(t *testing.T) {
+	langs := []Language{LangEnglish, LangChinese, LangTraditionalChinese, LangJapanese, LangSpanish}
+	for _, lang := range langs {
+		t.Run(string(lang), func(t *testing.T) {
+			tmpl, ok := messages[MsgToolStepLimit][lang]
+			if !ok || tmpl == "" {
+				t.Fatalf("missing MsgToolStepLimit translation for %q", lang)
+			}
+			if !strings.Contains(tmpl, "%d") {
+				t.Fatalf("MsgToolStepLimit translation for %q lacks %%d placeholder: %q", lang, tmpl)
+			}
+			got := NewI18n(lang).Tf(MsgToolStepLimit, 20)
+			if !strings.Contains(got, "20") {
+				t.Fatalf("formatted notice for %q lacks limit value: %q", lang, got)
+			}
+			if strings.Contains(got, "%!") {
+				t.Fatalf("formatted notice for %q has format error: %q", lang, got)
+			}
+			lower := strings.ToLower(got)
+			if strings.Contains(lower, "codex") || strings.Contains(got, "派给") {
+				t.Fatalf("formatted notice for %q still references codex handoff: %q", lang, got)
+			}
+		})
 	}
 }

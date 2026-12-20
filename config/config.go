@@ -525,7 +525,7 @@ type ProjectConfig struct {
 	Platforms                    []PlatformConfig   `toml:"platforms"`
 	Heartbeat                    HeartbeatConfig    `toml:"heartbeat"`
 	AutoCompress                 AutoCompressConfig `toml:"auto_compress"`
-	// Unset uses the backend default. An explicitly non-positive value disables the cap.
+	// 0 or nil disables the cap; positive values enforce a per-turn tool-call cap.
 	MaxToolStepsPerTurn *int `toml:"max_tool_steps_per_turn,omitempty"`
 	// ResetOnIdleMins automatically rotates to a new cc-connect session after
 	// the current session has been inactive for the specified number of minutes.

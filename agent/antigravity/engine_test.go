@@ -284,6 +284,53 @@ notice:
 	h.reply(t, "OK-2")
 	waitIdle()
 }
+
+func TestAntigravityEngine_DefaultUnlimitedAllowsOver20ToolSteps(t *testing.T) {
+	h := newAgyEngineTest(t, "AGY_TEST_STEP_LIMIT=1")
+	// Intentionally leave SetMaxToolStepsPerTurn uncalled: the engine's default
+	// zero limit must let antigravity turns run past the old 20-step cap.
+	const key = "agy-test:group:user"
+	h.message(key, "TOOL-STEPS-25")
+	first := h.started(t)
+	deadline := time.After(6 * time.Second)
+allTools:
+	for {
+		select {
+		case reply := <-h.platform.replies:
+			if strings.Contains(reply.content, "exceeding") || strings.Contains(reply.content, "超步数") || strings.Contains(strings.ToLower(reply.content), "codex") {
+				t.Fatalf("unexpected tool step limit notice on default unlimited turn: %s", reply.content)
+			}
+			if strings.Contains(reply.content, "ALL-25-TOOLS") {
+				break allTools
+			}
+		case <-deadline:
+			t.Fatal("ALL-25-TOOLS missing under default unlimited limit")
+		}
+	}
+	session := h.engine.GetSessions().GetOrCreateActive(key)
+	deadlineIdle := time.Now().Add(5 * time.Second)
+	for session.Busy() {
+		if time.Now().After(deadlineIdle) {
+			t.Fatal("session remained busy")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !first.Alive() {
+		t.Fatal("default unlimited turn must not kill the resident process after 20 tool steps")
+	}
+	progress, err := os.ReadFile(filepath.Join(h.agent.workDir, "last-tool-step"))
+	if err != nil || string(progress) != "25" {
+		t.Fatalf("subprocess reached tool step %q, want 25: %v", progress, err)
+	}
+	select {
+	case extra := <-h.platform.replies:
+		if strings.Contains(extra.content, "exceeding") || strings.Contains(extra.content, "超步数") || strings.Contains(strings.ToLower(extra.content), "codex") {
+			t.Fatalf("unexpected tool step limit notice after turn: %s", extra.content)
+		}
+	default:
+	}
+}
+
 func TestIndependentReview_ManualCompactRearmsIdleReaping(t *testing.T) {
 	for _, interrupted := range []bool{false, true} {
 		t.Run(fmt.Sprintf("interrupted=%t", interrupted), func(t *testing.T) {
