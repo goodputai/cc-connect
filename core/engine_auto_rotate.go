@@ -188,9 +188,33 @@ func (e *Engine) finishAutoRotation(state *interactiveState, session *Session, s
 	state.mu.Lock()
 	state.midTurnReady = false
 	state.autoRotateCancelCh = cancel
-	oldAS := state.agentSession
+	oldAS, agent := state.agentSession, state.agent
 	state.mu.Unlock()
+	if agent == nil {
+		agent, _ = e.sessionContextForKey(route)
+	}
+	var sourceDirty, sourceClosed bool
 	defer func() {
+		// A late private result cannot be drained reliably. Take ownership
+		// before Close so a simultaneous stop/cleanup cannot close it twice.
+		if reserved == nil && (sourceDirty || sourceClosed) {
+			e.interactiveMu.Lock()
+			state.mu.Lock()
+			owned := state.agentSession == oldAS && !state.stopped
+			if owned {
+				state.agentSession = nil
+				state.rotationRecovery = true
+				state.eventsNeedResync = true
+			}
+			state.mu.Unlock()
+			e.interactiveMu.Unlock()
+			if owned && sourceDirty && !sourceClosed && oldAS != nil {
+				rememberRotationSource(state, session, oldAS, agent)
+				if err := e.closeRotationSource(oldAS, "auto-rotate-abort"); err != nil {
+					slog.Warn("closing interrupted handoff", "session", session.ID, "error", err)
+				}
+			}
+		}
 		state.mu.Lock()
 		state.rotationFinalizing = false
 		state.autoRotateCancelCh = nil
@@ -218,8 +242,9 @@ func (e *Engine) finishAutoRotation(state *interactiveState, session *Session, s
 		state.mu.Lock()
 		state.eventsNeedResync = true
 		state.mu.Unlock()
-		var aborted bool
-		text, aborted = e.generateAutoHandoff(state, oldAS, cancel, cfg)
+		var clean, aborted bool
+		text, clean, aborted = e.generateAutoHandoff(state, oldAS, cancel, cfg)
+		sourceDirty = !clean
 		if aborted {
 			return false
 		}
@@ -237,13 +262,13 @@ func (e *Engine) finishAutoRotation(state *interactiveState, session *Session, s
 		}
 		return false
 	}
-	reserved = e.commitAutoRotation(sm, session, state, key, op, trigger, oldAS, cfg)
+	reserved, sourceClosed = e.commitAutoRotation(sm, session, state, key, op, trigger, oldAS, agent, cfg)
 	return reserved != nil
 }
 
 // generateAutoHandoff owns Events until this private turn ends. A blocked
 // synchronous Send must not prevent permission handling or cancellation.
-func (e *Engine) generateAutoHandoff(state *interactiveState, as AgentSession, cancel <-chan struct{}, cfg AutoRotateConfig) (text string, aborted bool) {
+func (e *Engine) generateAutoHandoff(state *interactiveState, as AgentSession, cancel <-chan struct{}, cfg AutoRotateConfig) (text string, clean bool, aborted bool) {
 	timer := time.NewTimer(cfg.HandoffTimeout)
 	defer timer.Stop()
 	stop := state.stopSignal()
@@ -266,20 +291,20 @@ func (e *Engine) generateAutoHandoff(state *interactiveState, as AgentSession, c
 	for {
 		select {
 		case <-stop:
-			return "", true
+			return "", false, true
 		case <-cancel:
-			return "", true
+			return "", false, true
 		case <-e.ctx.Done():
-			return "", true
+			return "", false, true
 		case <-timer.C:
-			return "", false
+			return "", false, false
 		case err := <-sent:
 			if err != nil {
-				return "", false
+				return "", true, false
 			}
 		case event, ok := <-events:
 			if !ok {
-				return "", false
+				return "", true, false
 			}
 			switch event.Type {
 			case EventText:
@@ -291,16 +316,16 @@ func (e *Engine) generateAutoHandoff(state *interactiveState, as AgentSession, c
 				if err := as.RespondPermission(event.RequestID, PermissionResult{Behavior: "deny"}); err != nil {
 					slog.Warn("handoff permission denial failed", "error", err)
 				}
-				return "", false
+				return "", false, false
 			case EventToolUse, EventError:
-				return "", false
+				return "", false, false
 			case EventResult:
 				if event.Done {
 					text := strings.TrimSpace(event.Content)
 					if text == "" {
 						text = strings.TrimSpace(streamed.String())
 					}
-					return limitHandoff(text, cfg.HandoffMaxBytes), false
+					return limitHandoff(text, cfg.HandoffMaxBytes), true, false
 				}
 			}
 		}
@@ -334,34 +359,18 @@ func recordAutoRotateFailure(state *interactiveState, err error) {
 	slog.Warn("automatic rotation failed, keeping source", "error", err)
 }
 
-func (e *Engine) commitAutoRotation(sm *SessionManager, old *Session, state *interactiveState, key string, op RotationOperation, trigger *autoRotateTrigger, oldAS AgentSession, cfg AutoRotateConfig) *Session {
+func (e *Engine) commitAutoRotation(sm *SessionManager, old *Session, state *interactiveState, key string, op RotationOperation, trigger *autoRotateTrigger, oldAS AgentSession, agent Agent, cfg AutoRotateConfig) (fresh *Session, sourceClosed bool) {
 	state.mu.Lock()
-	agent, p, rc, workspace := state.agent, state.platform, state.replyCtx, state.workspaceDir
+	p, rc, workspace := state.platform, state.replyCtx, state.workspaceDir
 	state.mu.Unlock()
-	if agent == nil {
-		agent, _ = e.sessionContextForKey(op.SessionKey)
-	}
-	closing := false
-	fail := func(status string, err error) *Session {
+	fail := func(status string, err error) (*Session, bool) {
 		if saveErr := sm.FinishRotation(op.RequestID, status, err.Error()); saveErr != nil {
 			slog.Error("auto rotation receipt", "error", saveErr)
 		}
 		if status == "FAILED" {
 			recordAutoRotateFailure(state, err)
 		}
-		// Never feed pending input to a process with an outstanding Close.
-		if closing {
-			e.interactiveMu.Lock()
-			state.mu.Lock()
-			if state.agentSession == oldAS {
-				state.agentSession = nil
-				state.rotationRecovery = true
-				state.eventsNeedResync = true
-			}
-			state.mu.Unlock()
-			e.interactiveMu.Unlock()
-		}
-		return nil
+		return nil, sourceClosed
 	}
 	// Called with rotationMu held, including the final check and publication.
 	valid := func() bool {
@@ -375,7 +384,7 @@ func (e *Engine) commitAutoRotation(sm *SessionManager, old *Session, state *int
 	if !ready {
 		return fail("CANCELLED", ErrRotationStale)
 	}
-	closing = true
+	sourceClosed = true // Close owns this process even if it times out.
 	err := e.closeRotationSource(oldAS, op.RequestID)
 	rememberRotationSource(state, old, oldAS, agent)
 	e.rotationMu.Lock()
@@ -387,7 +396,7 @@ func (e *Engine) commitAutoRotation(sm *SessionManager, old *Session, state *int
 		e.rotationMu.Unlock()
 		return fail("FAILED", err)
 	}
-	fresh, err := sm.CommitRotation(op)
+	fresh, err = sm.CommitRotation(op)
 	if err != nil {
 		e.rotationMu.Unlock()
 		return fail("FAILED", err)
@@ -404,5 +413,50 @@ func (e *Engine) commitAutoRotation(sm *SessionManager, old *Session, state *int
 		}
 	}
 	slog.Info("auto-rotate committed", "source", old.ID, "target", fresh.ID, "context_tokens", trigger.Tokens, "request_id", op.RequestID)
-	return fresh
+	return fresh, sourceClosed
+}
+
+// A normal message queued behind a goal can be the first input eligible for
+// the handoff. Keep its stored user text separate from the recovery prompt.
+func (e *Engine) queuedPrompt(session *Session, q queuedMessage) (string, bool) {
+	prompt := e.buildSenderPrompt(q.content, q.userID, q.userName, q.msgPlatform, q.msgSessionKey, q.channelKey)
+	if first := session.FirstInput(); !q.goalObjective && first != nil && first.AutoHandoff && first.State == "pending" {
+		return first.Text + "\n\n" + prompt, true
+	}
+	return prompt, false
+}
+
+func (sm *SessionManager) sendQueuedInput(session *Session, state *interactiveState, as AgentSession, q queuedMessage, prompt string, handoff bool) error {
+	if handoff {
+		if err := sm.SetFirstInputState(session, "in_flight"); err != nil {
+			return err
+		}
+	}
+	err := sendForegroundMessage(state, as, prompt, q.messageID, q.images, q.files)
+	if handoff {
+		return sm.finishFirstInput(session, err)
+	}
+	return err
+}
+
+// Both foreground and queued sends use the same durable receipt policy.
+func (sm *SessionManager) finishFirstInput(session *Session, sendErr error) error {
+	first := session.FirstInput()
+	if first == nil || first.State != "in_flight" {
+		return sendErr
+	}
+	receipt := "accepted"
+	if sendErr != nil {
+		receipt = "uncertain"
+		if first.AutoHandoff {
+			receipt = "pending"
+		}
+	}
+	if err := sm.SetFirstInputState(session, receipt); err != nil {
+		slog.Error("rotation outbox receipt failed", "session", session.ID, "error", err)
+		if sendErr == nil {
+			return err
+		}
+	}
+	return sendErr
 }

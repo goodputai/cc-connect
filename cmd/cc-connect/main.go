@@ -2109,12 +2109,17 @@ func buildHeartbeatConfig(hc config.HeartbeatConfig) core.HeartbeatConfig {
 	return cfg
 }
 
-func configureContextLimits(engine *core.Engine, compress config.AutoCompressConfig, rotate config.AutoRotateConfig) {
+type contextLimitSetter interface {
+	SetAutoCompressConfig(bool, int, time.Duration)
+	SetAutoRotateConfig(core.AutoRotateConfig)
+}
+
+func configureContextLimits(engine contextLimitSetter, compress config.AutoCompressConfig, rotate config.AutoRotateConfig) {
 	enabled := compress.Enabled != nil && *compress.Enabled
 	limit := derefInt(compress.MaxTokens)
 	if enabled && limit <= 0 {
-		slog.Warn("auto_compress enabled without a positive max_tokens, using default", "max_tokens", 12000)
 		limit = 12000
+		slog.Warn("auto_compress enabled without a positive max_tokens, using default", "max_tokens", limit)
 	}
 	engine.SetAutoCompressConfig(enabled, limit, time.Duration(derefInt(compress.MinGapMins))*time.Minute)
 	engine.SetAutoRotateConfig(resolveAutoRotate(rotate))

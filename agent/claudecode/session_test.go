@@ -652,9 +652,9 @@ func makeFiller(n int) string {
 // assistant text reaches the user.
 //
 // Cases covered:
-//  - string content (plain text result)
-//  - array content (Anthropic SDK multi-block: [{type:"text", text:"..."}])
-//  - is_error=true (exit code 1, success=false)
+//   - string content (plain text result)
+//   - array content (Anthropic SDK multi-block: [{type:"text", text:"..."}])
+//   - is_error=true (exit code 1, success=false)
 func TestHandleUserEmitsToolResult(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -670,10 +670,10 @@ func TestHandleUserEmitsToolResult(t *testing.T) {
 				"message": map[string]any{
 					"content": []any{
 						map[string]any{
-							"type":          "tool_result",
-							"tool_use_id":   "toolu_abc",
-							"is_error":      false,
-							"content":       "command output here",
+							"type":        "tool_result",
+							"tool_use_id": "toolu_abc",
+							"is_error":    false,
+							"content":     "command output here",
 						},
 					},
 				},
@@ -827,4 +827,30 @@ func TestClaudeAskUserQuestionReportsToolUse(t *testing.T) {
 	default:
 		t.Fatal("AskUserQuestion was omitted from tool-step events")
 	}
+}
+
+func TestEventCompact_AssistantResetsBoundaryAndResultCanLead(t *testing.T) {
+	boundary := map[string]any{"subtype": "compact_boundary", "session_id": "sid"}
+	t.Run("assistant separates two boundaries", func(t *testing.T) {
+		cs := &claudeSession{events: make(chan core.Event, 8), ctx: context.Background()}
+		cs.handleSystem(boundary)
+		cs.handleAssistant(map[string]any{"message": map[string]any{
+			"content": []any{map[string]any{"type": "text", "text": "continuing"}},
+		}})
+		cs.handleSystem(boundary)
+		if len(cs.events) != 3 || (<-cs.events).Type != core.EventCompact || (<-cs.events).Type != core.EventText || (<-cs.events).Type != core.EventCompact {
+			t.Fatal("expected two distinct compactions separated by assistant text")
+		}
+	})
+	t.Run("result before boundary", func(t *testing.T) {
+		cs := &claudeSession{events: make(chan core.Event, 8), ctx: context.Background()}
+		cs.handleResult(map[string]any{"subtype": "compact"})
+		cs.handleSystem(boundary)
+		if len(cs.events) != 2 || (<-cs.events).Type != core.EventCompact {
+			t.Fatal("expected a single compact event before the result")
+		}
+		if ev := <-cs.events; ev.Type != core.EventResult || ev.Done {
+			t.Fatalf("unexpected compact result: %+v", ev)
+		}
+	})
 }

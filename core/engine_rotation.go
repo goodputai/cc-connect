@@ -515,6 +515,15 @@ func (e *Engine) runLatestRotation(state *interactiveState, old *Session, sm *Se
 // replacement handoff to the source conversation.
 func (e *Engine) processRotationFailureQueue(state *interactiveState, session *Session, sm *SessionManager, key string) bool {
 	e.rotationMu.Lock()
+	if _, pending := sm.PendingRotation(sm.KeyForSession(session.ID), session.ID); pending {
+		e.rotationMu.Unlock()
+		return false // releaseRotationReservation will pick up the new request.
+	}
+	return e.processRotationFailureQueueLocked(state, session, sm, key)
+}
+
+// Takes ownership of rotationMu and releases it before any backend work.
+func (e *Engine) processRotationFailureQueueLocked(state *interactiveState, session *Session, sm *SessionManager, key string) bool {
 	if sm.LookupActive(sm.KeyForSession(session.ID)) != session {
 		e.rotationMu.Unlock()
 		return false
@@ -673,14 +682,14 @@ func (e *Engine) rotationWorkStateGate(state *interactiveState, finalizing bool)
 	}
 	return unlock, nil
 }
-func (e *Engine) sendGoalForState(state *interactiveState, as AgentSession, objective, visibleObjective string, p Platform, rc any) error {
+func (e *Engine) sendGoalForState(state *interactiveState, as AgentSession, objective string, p Platform, rc any) error {
 	state.mu.Lock()
 	finalizing := state.rotationFinalizing
 	state.mu.Unlock()
 	if finalizing {
 		return fmt.Errorf("session rotation is finalizing; goal was not started")
 	}
-	return e.sendGoal(as, objective, visibleObjective, p, rc)
+	return e.sendGoal(as, objective, p, rc)
 }
 
 func (e *Engine) nativeDeliveryOutstanding(route string) bool {

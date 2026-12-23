@@ -5,6 +5,7 @@ import (
 	"context"
 	"flag"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -447,5 +448,28 @@ func TestAutoRotateDefaultsAndExplicitZero(t *testing.T) {
 	cfg = resolveAutoRotate(config.AutoRotateConfig{Enabled: true, MaxTokens: &zero, SilentNotice: &silent, MaxCompacts: &zero, MidTurnBrakeTokens: &zero})
 	if !cfg.Enabled || cfg.MaxTokens != 0 || cfg.MaxCompacts != 0 || cfg.MidTurnBrakeTokens != 0 || cfg.SilentNotice {
 		t.Fatalf("overrides: %+v", cfg)
+	}
+}
+
+type contextLimitProbe struct {
+	enabled bool
+	limit   int
+}
+
+func (p *contextLimitProbe) SetAutoCompressConfig(enabled bool, limit int, _ time.Duration) {
+	p.enabled, p.limit = enabled, limit
+}
+func (*contextLimitProbe) SetAutoRotateConfig(core.AutoRotateConfig) {}
+
+func TestAutoCompress_MissingMaxTokensWarnsAndAppliesDefault(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	enabled := true
+	var probe contextLimitProbe
+	configureContextLimits(&probe, config.AutoCompressConfig{Enabled: &enabled}, config.AutoRotateConfig{})
+	if !probe.enabled || probe.limit != 12000 || !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "max_tokens=12000") {
+		t.Fatalf("applied %+v, log %q", probe, logs.String())
 	}
 }

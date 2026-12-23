@@ -25,9 +25,10 @@ func dietConfig() AutoRotateConfig {
 // are synchronized separately so tests can interrupt any handoff phase.
 type dietAgent struct {
 	rotAgent
-	calls    chan dietCall
-	wrap     func(*dietSession) AgentSession
-	failNext atomic.Bool
+	calls     chan dietCall
+	wrap      func(*dietSession) AgentSession
+	failNext  atomic.Bool
+	failStart atomic.Bool
 }
 type dietCall struct {
 	s    *dietSession
@@ -42,7 +43,13 @@ type dietSession struct {
 
 func (a *dietAgent) CompressCommand() string { return "/compact" }
 func (a *dietAgent) StartSession(ctx context.Context, id string) (AgentSession, error) {
-	base, _ := a.rotAgent.StartSession(ctx, id)
+	if a.failStart.Swap(false) {
+		return nil, errors.New("candidate failed")
+	}
+	base, err := a.rotAgent.StartSession(ctx, id)
+	if err != nil {
+		return nil, err
+	}
 	s := &dietSession{rotAgentSession: base.(*rotAgentSession), host: a, decisions: make(chan string, 4)}
 	if a.wrap != nil {
 		return a.wrap(s), nil
@@ -50,8 +57,9 @@ func (a *dietAgent) StartSession(ctx context.Context, id string) (AgentSession, 
 	return s, nil
 }
 func (s *dietSession) Send(text, id string, _ []ImageAttachment, _ []FileAttachment) error {
+	fail := s.host.failNext.Swap(false)
 	s.host.calls <- dietCall{s, text}
-	if s.host.failNext.Swap(false) {
+	if fail {
 		return errors.New("send failed")
 	}
 	return nil
@@ -351,7 +359,10 @@ func TestAutoRotate_HandoffConcurrencyGuards(t *testing.T) {
 		msg.goalObjective = true
 		d.e.ReceiveMessage(d.p, msg)
 		s.result("carry", 100)
-		c := d.next("carry\n\nobjective")
+		c := d.next("objective")
+		if c.text != "objective" || d.active().FirstInput().State != "pending" {
+			t.Fatal("queued goal consumed a private handoff")
+		}
 		c.s.result("done", 10)
 		d.idle()
 		if strings.Contains(strings.Join(d.p.getSent(), ""), "carry") || d.active().GetHistory(0)[0].Content != "objective" {
@@ -910,5 +921,223 @@ func TestAutoRotate_CommitFailureAndLateCancellation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A non-blocking drain cannot protect against private output that arrives
+// after the next foreground Send has already started.
+func TestAutoRotate_AbortedPrivateTurnDetachesSource(t *testing.T) {
+	for _, mode := range []string{"lifecycle", "timeout-prepare-failure", "manual-start-failure"} {
+		t.Run(mode, func(t *testing.T) {
+			d := newDiet(t, nil)
+			cfg := dietConfig()
+			if mode == "timeout-prepare-failure" {
+				cfg.HandoffTimeout = 150 * time.Millisecond
+			}
+			d.e.SetAutoRotateConfig(cfg)
+			s := d.start()
+			old, state := d.active(), d.state()
+			d.summary(s, 200000)
+			switch mode {
+			case "lifecycle":
+				done := d.e.beginRotationLifecycle(d.key)
+				done()
+			case "timeout-prepare-failure":
+				// A directory cannot be replaced with the session meta file.
+				bad := t.TempDir()
+				d.e.sessions.mu.Lock()
+				d.e.sessions.storePath = bad
+				d.e.sessions.mu.Unlock()
+			case "manual-start-failure":
+				d.a.failStart.Store(true)
+				if _, err := d.e.ScheduleRotation(RotateRequest{SessionKey: d.key, ExpectedSessionID: old.ID, RequestID: "manual", Handoff: "operator"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// A failed manual preparation enqueues its own recovery notice.
+			if mode == "manual-start-failure" {
+				wake := d.next("session switch failed")
+				if wake.s == s {
+					t.Fatal("manual failure wake reused the private turn")
+				}
+				wake.s.result("wake delivered", 1)
+			}
+			d.idle()
+			d.e.sessions.mu.Lock()
+			d.e.sessions.storePath = ""
+			d.e.sessions.mu.Unlock()
+			state.mu.Lock()
+			detached := state.agentSession == nil && state.rotationRecovery && state.eventsNeedResync
+			failed := !state.lastAutoRotateAttemptAt.IsZero()
+			state.mu.Unlock()
+			if d.active() != old || s.Alive() || (!detached && mode != "manual-start-failure") || (mode == "timeout-prepare-failure" && !failed) {
+				t.Fatalf("source alive=%t detached=%t failed=%t", s.Alive(), detached, failed)
+			}
+			d.send("follow up")
+			c := d.next("follow up")
+			s.result("LATE_PRIVATE_OUTPUT", 1)
+			c.s.result("public answer", 1)
+			d.idle()
+			d.a.mu.Lock()
+			resumed := len(d.a.resumeIDs) == 2 && d.a.resumeIDs[1] == s.id
+			d.a.mu.Unlock()
+			out := strings.Join(d.p.getSent(), "\n")
+			if c.s == s || !resumed || strings.Contains(out, "LATE_PRIVATE_OUTPUT") || !strings.Contains(out, "public answer") {
+				t.Fatalf("resumed=%t replies=%q", resumed, out)
+			}
+		})
+	}
+}
+
+type dietClosing struct {
+	*dietSession
+	entered chan struct{}
+}
+
+func (s *dietClosing) Close() error {
+	close(s.entered)
+	return s.dietSession.Close()
+}
+
+func TestAutoRotate_ManualBeforeRecoveryQueue(t *testing.T) {
+	for _, phase := range []string{"summary", "close"} {
+		t.Run(phase, func(t *testing.T) {
+			entered := make(chan struct{})
+			d := newDiet(t, func(s *dietSession) AgentSession {
+				if s.host.count() == 1 {
+					return &dietClosing{s, entered}
+				}
+				return s
+			})
+			s := d.start()
+			old := d.active()
+			d.summary(s, 200000)
+			d.send("queued input")
+			gate := make(chan struct{})
+			if phase == "close" {
+				s.mu.Lock()
+				s.closeBlock = gate
+				s.mu.Unlock()
+				s.result("private summary", 1)
+				select {
+				case <-entered:
+				case <-time.After(time.Second):
+					close(gate)
+					t.Fatal("auto rotation never reached Close")
+				}
+			}
+			op, err := d.e.ScheduleRotation(RotateRequest{SessionKey: d.key, ExpectedSessionID: old.ID, RequestID: "manual", Handoff: "operator handoff"})
+			close(gate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := d.next("operator handoff")
+			if c.s == s || d.active().ID != op.TargetID {
+				t.Fatal("manual switch did not acquire the route")
+			}
+			c.s.result("switched", 1)
+			next := d.next("queued input")
+			if next.s != c.s || strings.Contains(next.text, "private summary") {
+				t.Fatal("queue ran on wrong process or received stale summary")
+			}
+			next.s.result("done", 1)
+			d.idle()
+			d.a.mu.Lock()
+			defer d.a.mu.Unlock()
+			if len(d.a.resumeIDs) != 2 || d.a.resumeIDs[1] != "" {
+				t.Fatalf("unexpected old-session resume: %v", d.a.resumeIDs)
+			}
+		})
+	}
+}
+
+func TestAutoRotate_GoalDefersPrivatePrefix(t *testing.T) {
+	for _, via := range []string{"direct", "queued", "drain", "queued-retry"} {
+		t.Run(via, func(t *testing.T) {
+			d := newDiet(t, func(s *dietSession) AgentSession { return &dietGoal{s} })
+			fresh := d.rotate()
+			msg := d.msg("objective")
+			msg.goalObjective = true
+			d.e.ReceiveMessage(d.p, msg)
+			c := d.next("objective")
+			if c.text != "objective" || fresh.FirstInput().State != "pending" {
+				t.Fatalf("SetGoal received %q, receipt=%s", c.text, fresh.FirstInput().State)
+			}
+			if via != "direct" {
+				d.send("ordinary")
+			}
+			if via == "queued-retry" {
+				d.a.failNext.Store(true)
+			}
+			if via == "drain" {
+				d.e.SetAutoCompressConfig(true, 100000, time.Minute)
+				c.s.result("goal done", 120000)
+				d.next("/compact").s.result("compacted", 1)
+			} else {
+				c.s.result("goal done", 1)
+			}
+			if via == "queued-retry" {
+				d.next("private-summary\n\nordinary")
+			}
+			if via == "direct" || via == "queued-retry" {
+				d.idle()
+				if fresh.FirstInput().State != "pending" {
+					t.Fatal("automatic prefix was lost before delivery")
+				}
+				d.send("ordinary")
+			}
+			d.next("private-summary\n\nordinary").s.result("ok", 1)
+			d.idle()
+			if fresh.FirstInput().State != "accepted" || strings.Contains(strings.Join(d.p.getSent(), ""), "private-summary") {
+				t.Fatal("prefix receipt missing or private goal leaked")
+			}
+		})
+	}
+}
+
+// A graceful cancellation can fail after the private reader has already
+// closed its transport. Falling back to another Close would double-close ACP.
+type dietLateCancel struct {
+	*dietSession
+	closed chan struct{}
+	closes atomic.Int32
+}
+
+func (s *dietLateCancel) Close() error {
+	if s.closes.Add(1) == 1 {
+		defer close(s.closed)
+	}
+	return s.dietSession.Close()
+}
+
+func (s *dietLateCancel) CancelTurn() error {
+	select {
+	case <-s.closed:
+	case <-time.After(time.Second):
+		return errors.New("private turn was not interrupted")
+	}
+	return errors.New("transport already closed")
+}
+
+func TestAutoRotate_LateCancelFailureDoesNotCloseTwice(t *testing.T) {
+	var source *dietLateCancel
+	d := newDiet(t, func(s *dietSession) AgentSession {
+		source = &dietLateCancel{dietSession: s, closed: make(chan struct{})}
+		return source
+	})
+	s := d.start()
+	d.summary(s, 200000)
+	done := make(chan struct{})
+	if !d.e.stopInteractiveSessionMatching(d.key, true, nil, func() { close(done) }) {
+		t.Fatal("stop missed the handoff")
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stop did not finish")
+	}
+	d.idle()
+	if source.closes.Load() != 1 || d.state() == nil {
+		t.Fatalf("source closes=%d, recovery placeholder lost=%v", source.closes.Load(), d.state() == nil)
 	}
 }

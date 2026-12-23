@@ -3999,6 +3999,11 @@ func (e *Engine) processInteractiveMessageWithOutcome(p Platform, msg *Message, 
 			return
 		}
 	}
+	// Goals are persisted and may be echoed by status or resume notices.
+	// Leave an automatic prefix pending for the next ordinary input.
+	if msg.goalObjective && first != nil && first.AutoHandoff {
+		first = nil
+	}
 	if first != nil && first.State != "accepted" {
 		if first.State != "pending" {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRotationUncertain))
@@ -4147,11 +4152,9 @@ func (e *Engine) processInteractiveMessageWithOutcome(p Platform, msg *Message, 
 	}
 
 	promptContent := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
-	objective := msg.Content
-	if first != nil && first.AutoHandoff && first.State == "pending" {
-		prefix := first.Text + "\n\n"
-		promptContent = prefix + promptContent
-		objective = prefix + objective
+	claimFirst := first != nil && first.State == "pending"
+	if claimFirst && first.AutoHandoff {
+		promptContent = first.Text + "\n\n" + promptContent
 	}
 
 	sendStart := time.Now()
@@ -4167,7 +4170,7 @@ func (e *Engine) processInteractiveMessageWithOutcome(p Platform, msg *Message, 
 	as := state.agentSession // capture under lock to avoid race with cleanup
 	state.mu.Unlock()
 
-	if first := session.FirstInput(); first != nil && first.State == "pending" {
+	if claimFirst {
 		if err := sessions.SetFirstInputState(session, "in_flight"); err != nil {
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
 			return
@@ -4195,7 +4198,7 @@ func (e *Engine) processInteractiveMessageWithOutcome(p Platform, msg *Message, 
 			if !e.topicGoalCurrent(msg) {
 				err = errGoalCanceled
 			} else {
-				err = e.sendGoalForState(state, as, objective, msg.Content, p, msg.ReplyCtx)
+				err = e.sendGoalForState(state, as, msg.Content, p, msg.ReplyCtx)
 			}
 			state.goalControlMu.Unlock()
 			if msg.goalStarted != nil {
@@ -4204,20 +4207,8 @@ func (e *Engine) processInteractiveMessageWithOutcome(p Platform, msg *Message, 
 		} else {
 			err = sendForegroundMessage(state, as, promptContent, msg.MessageID, msg.Images, msg.Files)
 		}
-		if first := session.FirstInput(); first != nil && first.State == "in_flight" {
-			receipt := "accepted"
-			if err != nil {
-				receipt = "uncertain"
-				if first.AutoHandoff {
-					receipt = "pending"
-				}
-			}
-			if saveErr := sessions.SetFirstInputState(session, receipt); saveErr != nil {
-				slog.Error("rotation outbox receipt failed", "session", session.ID, "error", saveErr)
-				if err == nil {
-					err = saveErr
-				}
-			}
+		if claimFirst {
+			err = sessions.finishFirstInput(session, err)
 		}
 		if err == nil {
 			state.mu.Lock()
@@ -6948,7 +6939,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.mu.Lock()
 				state.lastTurnSucceeded = false
 				state.mu.Unlock()
-				queuedPrompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
+				queuedPrompt, handoff := e.queuedPrompt(session, queued)
 
 				state.mu.Lock()
 				if state.stopped || state.directPreempted || session.isDirectPreempted() {
@@ -6981,7 +6972,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if queued.goalObjective {
 						err = e.sendQueuedGoal(state, as, queued.goalSeq, queued.content, queued.platform, queued.replyCtx, queued)
 					} else {
-						err = sendForegroundMessage(state, as, queuedPrompt, queued.messageID, queued.images, queued.files)
+						err = sessions.sendQueuedInput(session, state, as, queued, queuedPrompt, handoff)
 					}
 					if err == nil {
 						state.mu.Lock()
@@ -7432,14 +7423,6 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 	for {
 		previous := state
 		state = e.resumePush(state, session, sessions, sessionKey)
-		// Checked every iteration: a queued turn below can lose its agent process
-		// (external kill), which retains the queue for a --resume'd process.
-		state.mu.Lock()
-		recoverQueue := state.rotationRecovery && !state.stopped && len(state.pendingMessages) > 0
-		state.mu.Unlock()
-		if recoverQueue && e.processRotationFailureQueue(state, session, sessions, sessionKey) {
-			return true
-		}
 		e.rotationMu.Lock()
 		if _, pending := sessions.PendingRotation(sessions.KeyForSession(session.ID), session.ID); pending && !rotationTried {
 			e.rotationMu.Unlock()
@@ -7450,7 +7433,13 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			rotationTried = true
 			e.rotationMu.Lock()
 		}
+		// Keep rotationMu from the manual check through FIFO removal. A
+		// superseding operator request must win before any source resume.
 		state.mu.Lock()
+		if state.rotationRecovery && !state.stopped && len(state.pendingMessages) > 0 {
+			state.mu.Unlock()
+			return e.processRotationFailureQueueLocked(state, session, sessions, sessionKey)
+		}
 		if state.pushRecovery && !state.stopped && len(state.pendingMessages) > 0 {
 			state.mu.Unlock()
 			e.rotationMu.Unlock()
@@ -7535,7 +7524,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			continue
 		}
 		e.i18n.DetectAndSet(queued.content)
-		prompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
+		prompt, handoff := e.queuedPrompt(session, queued)
 
 		state.mu.Lock()
 		as := state.agentSession // capture under lock to avoid race with cleanup (mirrors #1436)
@@ -7617,7 +7606,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			if queued.goalObjective {
 				err = e.sendQueuedGoal(state, as, queued.goalSeq, queued.content, queued.platform, queued.replyCtx, queued)
 			} else {
-				err = sendForegroundMessage(state, as, prompt, queued.messageID, queued.images, queued.files)
+				err = sessions.sendQueuedInput(session, state, as, queued, prompt, handoff)
 			}
 			if err == nil {
 				state.mu.Lock()
@@ -7856,10 +7845,10 @@ func (e *Engine) sendQueuedGoal(state *interactiveState, as AgentSession, seq ui
 	if gc.GetGoal().Active() || (hasRunning && running.GoalTurnRunning()) {
 		return errGoalBusy
 	}
-	return e.sendGoalForState(state, as, objective, objective, p, replyCtx)
+	return e.sendGoalForState(state, as, objective, p, replyCtx)
 }
 
-func (e *Engine) sendGoal(as AgentSession, objective, visibleObjective string, p Platform, replyCtx any) error {
+func (e *Engine) sendGoal(as AgentSession, objective string, p Platform, replyCtx any) error {
 	gc, ok := as.(GoalController)
 	if !ok {
 		return fmt.Errorf("agent session does not support goals")
@@ -7875,10 +7864,6 @@ func (e *Engine) sendGoal(as AgentSession, objective, visibleObjective string, p
 	info, err := gc.SetGoal(objective)
 	if err != nil {
 		return err
-	}
-	// Do not echo the private handoff in the public goal acknowledgement.
-	if objective != visibleObjective {
-		info.Objective = visibleObjective
 	}
 	e.reply(p, replyCtx, fmt.Sprintf("goal 已设置（%s）：%s\n达成或要停止时发 /goal clear。", info.Status, info.Objective))
 	return nil
@@ -11916,17 +11901,20 @@ func (e *Engine) stopMatchedInteractiveSession(sessionKey string, notifyQueued b
 	// backend is stopped, not which turn the request is allowed to stop.
 	done := e.reserveRotationLifecycle(e.rotationMessageKey(sessionKey))
 	defer done()
-	if match == nil {
-		e.cancelScheduledRotation(sessionKey, "stopped by user")
-	}
-	cancelMatchedRotation := func() {
-		if match != nil {
-			reason := "stopped by queue"
-			if !notifyQueued {
-				reason = "message recalled"
-			}
-			e.cancelScheduledRotation(sessionKey, reason)
+	// Capture the target before waking a private handoff. Its owner can
+	// otherwise detach the process before we see it and skip CancelTurn.
+	cancelMatchedRotation := sync.OnceFunc(func() {
+		reason := "stopped by queue"
+		if match == nil {
+			reason = "stopped by user"
+		} else if !notifyQueued {
+			reason = "message recalled"
 		}
+		e.cancelScheduledRotation(sessionKey, reason)
+	})
+	if match == nil {
+		// An unconditional stop also cancels registrations on an idle route.
+		defer cancelMatchedRotation()
 	}
 	e.interactiveMu.Lock()
 	state, ok := e.interactiveStates[sessionKey]
@@ -11975,9 +11963,8 @@ func (e *Engine) stopMatchedInteractiveSession(sessionKey string, notifyQueued b
 	// send a cancel notification and keep the session alive for the next
 	// user message, rather than killing the process and destroying state.
 	if canceller, ok := agentSession.(AgentSessionCanceller); ok && agentSession != nil && !closeOnly {
-		// Keep the state in the map so the next message reuses this session.
-		// Don't markStopped — the session is still usable.
-		// Don't delete from interactiveStates — keep it alive.
+		// Ordinary turns keep their process. The owner of an unfinished
+		// private handoff will instead detach it and resume on next input.
 		e.interactiveMu.Unlock()
 		cancelMatchedRotation()
 
@@ -12014,7 +12001,7 @@ func (e *Engine) stopMatchedInteractiveSession(sessionKey string, notifyQueued b
 			}
 			// Compare identity only: match has side effects and already ran.
 			state.mu.Lock()
-			sameTurn := state.queueTurn == queueTurn
+			sameTurn := state.queueTurn == queueTurn && state.agentSession == agentSession
 			state.mu.Unlock()
 			if !sameTurn {
 				e.interactiveMu.Unlock()
@@ -12027,7 +12014,7 @@ func (e *Engine) stopMatchedInteractiveSession(sessionKey string, notifyQueued b
 		}
 
 		closed()
-		slog.Info("agent session turn cancelled, session kept alive",
+		slog.Info("agent session turn cancelled",
 			"session_key", sessionKey)
 
 		e.hooks.Emit(HookEvent{
