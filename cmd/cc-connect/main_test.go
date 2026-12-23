@@ -435,3 +435,17 @@ func TestRunTopLevelCommandUnknown(t *testing.T) {
 		t.Fatal("runTopLevelCommand() handled unknown command")
 	}
 }
+
+func TestAutoRotateDefaultsAndExplicitZero(t *testing.T) {
+	cfg := resolveAutoRotate(config.AutoRotateConfig{})
+	if cfg.Enabled || !cfg.SilentNotice || cfg.MaxTokens != 200000 || cfg.AfterCompactMaxTokens != 150000 ||
+		cfg.MaxCompacts != 1 || cfg.HandoffTimeout != 45*time.Second || cfg.HandoffMaxBytes != 4096 || cfg.Cooldown != 5*time.Minute ||
+		cfg.MidTurnWarnTokens != 160000 || cfg.MidTurnBrakeTokens != 200000 {
+		t.Fatalf("defaults: %+v", cfg)
+	}
+	zero, silent := 0, false
+	cfg = resolveAutoRotate(config.AutoRotateConfig{Enabled: true, MaxTokens: &zero, SilentNotice: &silent, MaxCompacts: &zero, MidTurnBrakeTokens: &zero})
+	if !cfg.Enabled || cfg.MaxTokens != 0 || cfg.MaxCompacts != 0 || cfg.MidTurnBrakeTokens != 0 || cfg.SilentNotice {
+		t.Fatalf("overrides: %+v", cfg)
+	}
+}

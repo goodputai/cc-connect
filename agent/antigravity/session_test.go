@@ -637,7 +637,7 @@ func TestR6OversizedRecordReportsScannerErrorWithStderr(t *testing.T) {
 func TestR6ResumedCompactReportsCheckpointUsage(t *testing.T) {
 	previous := &core.ContextUsage{UsedTokens: 89000}
 	as := &antigravitySession{
-		ctx: context.Background(), events: make(chan core.Event, 1), lastUsage: previous,
+		ctx: context.Background(), events: make(chan core.Event, 4), lastUsage: previous,
 		turn: &agyTurn{contextUsage: previous},
 	}
 	as.chatID.Store("resumed")
@@ -649,6 +649,12 @@ func TestR6ResumedCompactReportsCheckpointUsage(t *testing.T) {
 		t.Fatal("checkpoint did not clear the previous context snapshot")
 	}
 	as.handleReadLoopLine([]byte(`{"event":"result","result":{"conversation_id":"resumed","status":"SUCCESS","usage":{"input_tokens":42000081,"output_tokens":390013,"cache_read_tokens":68000207,"cache_creation_tokens":40009}}}`), &cumulative)
+	if len(as.events) != 2 {
+		t.Fatalf("want one compact and one result, got %d events", len(as.events))
+	}
+	if event := <-as.Events(); event.Type != core.EventCompact || event.SessionID != "resumed" {
+		t.Fatalf("unexpected checkpoint: %+v", event)
+	}
 	select {
 	case event := <-as.Events():
 		if event.Type != core.EventResult || !event.Done || event.SessionID != "resumed" || event.ContextUsage != nil {
@@ -706,6 +712,23 @@ func TestR6CloseSuppressesProcessExitError(t *testing.T) {
 	for event := range s.Events() {
 		if event.Type == core.EventError {
 			t.Fatalf("explicit Close produced an error event: %v", event.Error)
+		}
+	}
+}
+
+func TestEventCompact_CheckpointDeduplication(t *testing.T) {
+	as := &antigravitySession{ctx: context.Background(), events: make(chan core.Event, 8), turn: &agyTurn{}}
+	as.chatID.Store("sid")
+	var usage agyUsage
+	for _, fields := range []string{`"step_index":1,"state":"ACTIVE"`, `"step_index":1`, `"step_index":1,"state":"DONE"`, `"step_index":2`, `"state":"DONE"`, `"state":"DONE"`} {
+		as.handleReadLoopLine([]byte(`{"event":"step_update","step_update":{"step_type":"checkpoint",`+fields+`}}`), &usage)
+	}
+	if len(as.events) != 3 {
+		t.Fatalf("want 2 distinct indices and 1 unindexed event, got %d", len(as.events))
+	}
+	for range 3 {
+		if ev := <-as.events; ev.Type != core.EventCompact || ev.SessionID != "sid" {
+			t.Fatal(ev)
 		}
 	}
 }

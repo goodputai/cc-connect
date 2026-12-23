@@ -435,11 +435,9 @@ type Engine struct {
 	baseWorkDir                  string
 	projectState                 *ProjectStateStore
 
-	// Auto-compress settings
-	autoCompressEnabled   bool
-	autoCompressMaxTokens int
-	autoCompressMinGap    time.Duration
-	resetOnIdle           time.Duration
+	autoRotateCfg   atomic.Pointer[AutoRotateConfig]
+	autoCompressCfg atomic.Pointer[autoCompressConfig]
+	resetOnIdle     time.Duration
 
 	// Reply footer composition flags. The footer renders up to two lines:
 	//   line 1 — model · [effort ·] out/in/cw/cr · ctx%   (gated by showContextIndicator)
@@ -552,6 +550,9 @@ type interactiveState struct {
 	rotationFinalizing       bool
 	rotationRouteKey         string
 	rotationRecovery         bool
+	pendingAutoRotate        *autoRotateTrigger
+	lastAutoRotateAttemptAt  time.Time
+	autoRotateCancelCh       chan struct{}
 	rotationOutcome          rotationTurnOutcome
 	rotationCandidate        bool
 	logicalSessionID         string
@@ -980,12 +981,14 @@ func (e *Engine) SetMaxToolStepsPerTurn(limit int) {
 
 // SetAutoCompressConfig configures automatic context compression.
 func (e *Engine) SetAutoCompressConfig(enabled bool, maxTokens int, minGap time.Duration) {
-	e.autoCompressEnabled = enabled
-	e.autoCompressMaxTokens = maxTokens
+	if !enabled {
+		e.autoCompressCfg.Store(nil)
+		return
+	}
 	if minGap <= 0 {
 		minGap = 30 * time.Minute
 	}
-	e.autoCompressMinGap = minGap
+	e.autoCompressCfg.Store(&autoCompressConfig{maxTokens: maxTokens, minGap: minGap})
 }
 
 // SetResetOnIdle configures automatic session rotation after prolonged inactivity.
@@ -3331,7 +3334,7 @@ func (e *Engine) queueMessageForBusySessionResult(p Platform, msg *Message, inte
 	// Allow queueing when agentSession is nil (session is starting up,
 	// issue #565), except after a failed or cancelled handoff has sealed
 	// the detached placeholder. Live adapters keep their normal fallback.
-	if (state.agentSession == nil && state.stopped) || (state.agentSession != nil && !state.agentSession.Alive()) {
+	if (state.agentSession == nil && state.stopped) || (!state.rotationFinalizing && state.agentSession != nil && !state.agentSession.Alive()) {
 		return busyQueueRejected
 	}
 
@@ -3984,17 +3987,28 @@ func (e *Engine) processInteractiveMessageWithOutcome(p Platform, msg *Message, 
 		stallAfter = msg.queueTurn.stallAfter
 	}
 	session.setQueueTurn(turnStart, msg.UserID, msg.queueItemID, stallAfter)
-	if first := session.FirstInput(); first != nil && first.State != "accepted" {
+	first := session.FirstInput()
+	if first != nil && first.AutoHandoff && first.State == "in_flight" {
+		// Startup may already have persisted the backend ID before Send.
+		first.State = "pending"
+		if session.HasAssistantHistory() {
+			first.State = "accepted"
+		}
+		if err := sessions.SetFirstInputState(session, first.State); err != nil {
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
+			return
+		}
+	}
+	if first != nil && first.State != "accepted" {
 		if first.State != "pending" {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRotationUncertain))
 			return
 		}
-		cp := *msg
-		if msg.rotationState == nil {
+		if !first.AutoHandoff && msg.rotationState == nil {
+			cp := *msg
 			cp.Content = first.Text + "\n\n" + msg.Content
+			msg = &cp
 		}
-		msg = &cp
-
 	}
 
 	var restartMarker string
@@ -4133,6 +4147,12 @@ func (e *Engine) processInteractiveMessageWithOutcome(p Platform, msg *Message, 
 	}
 
 	promptContent := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
+	objective := msg.Content
+	if first != nil && first.AutoHandoff && first.State == "pending" {
+		prefix := first.Text + "\n\n"
+		promptContent = prefix + promptContent
+		objective = prefix + objective
+	}
 
 	sendStart := time.Now()
 	state.mu.Lock()
@@ -4175,10 +4195,12 @@ func (e *Engine) processInteractiveMessageWithOutcome(p Platform, msg *Message, 
 			if !e.topicGoalCurrent(msg) {
 				err = errGoalCanceled
 			} else {
-				err = e.sendGoalForState(state, as, msg.Content, p, msg.ReplyCtx)
+				err = e.sendGoalForState(state, as, objective, msg.Content, p, msg.ReplyCtx)
 			}
 			state.goalControlMu.Unlock()
-			msg.goalStarted()
+			if msg.goalStarted != nil {
+				msg.goalStarted()
+			}
 		} else {
 			err = sendForegroundMessage(state, as, promptContent, msg.MessageID, msg.Images, msg.Files)
 		}
@@ -4186,6 +4208,9 @@ func (e *Engine) processInteractiveMessageWithOutcome(p Platform, msg *Message, 
 			receipt := "accepted"
 			if err != nil {
 				receipt = "uncertain"
+				if first.AutoHandoff {
+					receipt = "pending"
+				}
 			}
 			if saveErr := sessions.SetFirstInputState(session, receipt); saveErr != nil {
 				slog.Error("rotation outbox receipt failed", "session", session.ID, "error", saveErr)
@@ -4212,6 +4237,10 @@ func (e *Engine) processInteractiveMessageWithOutcome(p Platform, msg *Message, 
 	}
 	stopTyping = nil // ownership transferred; prevent defer from double-stopping
 	if e.finishScheduledRotation(state, session, sessions, interactiveKey, workspaceDir, ccSessionKey) {
+		return
+	}
+
+	if e.finishAutoRotation(state, session, sessions, interactiveKey, ccSessionKey) {
 		return
 	}
 
@@ -4419,6 +4448,10 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 	}
 	existing.mu.Lock()
 	newState.goalSeq = existing.goalSeq
+	if existing.logicalSessionID == newState.logicalSessionID {
+		newState.lastAutoRotateAttemptAt = existing.lastAutoRotateAttemptAt
+		newState.lastCompletedUserMessageTimeMs = existing.lastCompletedUserMessageTimeMs
+	}
 	if !existing.pushSealed && len(existing.pendingMessages) > 0 {
 		newState.pendingMessages = existing.pendingMessages
 		existing.pendingMessages = nil
@@ -5364,6 +5397,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	state.mu.Lock()
 	state.lastTurnSucceeded = false
 	state.rotationOutcome = rotationTurnOutcome{}
+	state.pendingAutoRotate = nil
 	turnPlatform := state.platform.Name()
 	state.mu.Unlock()
 	turnEvent := e.beginTurnHook(session, sessionKey, turnPlatform, input, turn.restartMarker)
@@ -5393,6 +5427,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var cardMessageID any
 	var partialText string
 	triggerAutoCompress := false
+	monitor := newMidTurnMonitor(e.ctx)
+	defer func() { monitor.cancel() }()
+	generation := e.currentRotationGeneration(sessionKey)
 	pendingSend := sendDone
 	recoveryInput := turn.recoveryInput
 
@@ -5890,7 +5927,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 			}
 
+		case EventCompact:
+			session.IncrementCompactCount()
+			sessions.Save()
+
 		case EventToolUse:
+			e.observeContextStep(&monitor, state, session, turnBackend)
 			toolCount++
 			// The first N calls are allowed. The N+1 event stops the turn
 			// before any platform updates for that tool.
@@ -6386,6 +6428,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				)
 				continue
 			}
+			monitor.cancel()
 			defer e.topicDeliveryFinished(state)
 			state.mu.Lock()
 			state.midTurnReady = false
@@ -6437,21 +6480,19 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			// Threshold decisions use the snapshot attached to this result.
 			// A session's footer may still show usage from a previous turn.
-			if e.autoCompressEnabled && e.autoCompressMaxTokens > 0 {
-				estimate := contextEstimate
-				if realUsed := contextUsageUsedTokens(event.ContextUsage); realUsed > 0 {
-					estimate = realUsed
-				}
-				now := time.Now()
+			usedTokens := contextUsageUsedTokens(event.ContextUsage)
+			if usedTokens <= 0 {
+				usedTokens = contextEstimate
+			}
+			session.SetLastContextTokens(usedTokens)
+			if compress := e.autoCompressCfg.Load(); compress != nil && compress.maxTokens > 0 && usedTokens >= compress.maxTokens {
 				state.mu.Lock()
 				last := state.lastAutoCompressAt
-				state.mu.Unlock()
-				if estimate >= e.autoCompressMaxTokens && (last.IsZero() || now.Sub(last) >= e.autoCompressMinGap) {
-					triggerAutoCompress = true
-					state.mu.Lock()
-					state.lastAutoCompressTokens = estimate
-					state.mu.Unlock()
+				triggerAutoCompress = last.IsZero() || time.Since(last) >= compress.minGap
+				if triggerAutoCompress {
+					state.lastAutoCompressTokens = usedTokens
 				}
+				state.mu.Unlock()
 			}
 
 			// Detect NO_REPLY marker on the base response (before indicators/footer are appended).
@@ -6774,8 +6815,25 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.rotationOutcome = rotationTurnOutcome{Complete: true, Delivered: safeRotation}
 			state.queueTurn = nil
 			state.mu.Unlock()
-			if _, pending := sessions.PendingRotation(sessions.KeyForSession(session.ID), session.ID); pending {
+			route := sessions.KeyForSession(session.ID)
+			if _, pending := sessions.PendingRotation(route, session.ID); pending {
 				return
+			}
+			cfg := e.getAutoRotateConfig()
+			if cfg.Enabled && sessions.LookupActive(route) == session {
+				n := session.GetCompactCount()
+				if safeRotation && shouldAutoRotate(cfg, usedTokens, n) {
+					state.mu.Lock()
+					if !state.stopped && !coolingDown(state.lastAutoRotateAttemptAt, cfg) {
+						state.pendingAutoRotate = &autoRotateTrigger{Tokens: usedTokens, Generation: generation}
+						state.mu.Unlock()
+						return // Preserve the entire FIFO for the fresh session.
+					}
+					state.mu.Unlock()
+				}
+				if n >= cfg.MaxCompacts {
+					triggerAutoCompress = false
+				}
 			}
 
 			// Auto-compress after finishing a turn, before sending any queued messages.
@@ -6831,6 +6889,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				queued := state.pendingMessages[0]
 				turnStart = time.Now()
 				inQueuedTurn = true
+				triggerAutoCompress = false
+				state.rotationOutcome = rotationTurnOutcome{}
+				state.pendingAutoRotate = nil
+				monitor = newMidTurnMonitor(e.ctx)
 				session.setQueueTurn(turnStart, queued.userID, "", e.queueStallThreshold())
 				state.pendingMessages = state.pendingMessages[1:]
 				for _, pending := range state.pendingMessages {
@@ -6850,6 +6912,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
 				state.mu.Unlock()
 
+				generation = e.currentRotationGeneration(sessionKey)
 				if !queued.goalObjective && e.blockMessageForActiveGoal(queued.platform, &Message{ReplyCtx: queued.replyCtx}, sessionKey) {
 					return
 				}
@@ -7577,6 +7640,10 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			session.Unlock()
 			return true
 		}
+		if e.finishAutoRotation(state, session, sessions, sessionKey, queued.msgSessionKey) {
+			session.Unlock()
+			return true
+		}
 		// Hand Events() back to the unsolicited reader while the session lock is
 		// still held, so no foreground turn can be reading concurrently; the next
 		// iteration (or the next turn) stops it again before sending.
@@ -7789,10 +7856,10 @@ func (e *Engine) sendQueuedGoal(state *interactiveState, as AgentSession, seq ui
 	if gc.GetGoal().Active() || (hasRunning && running.GoalTurnRunning()) {
 		return errGoalBusy
 	}
-	return e.sendGoalForState(state, as, objective, p, replyCtx)
+	return e.sendGoalForState(state, as, objective, objective, p, replyCtx)
 }
 
-func (e *Engine) sendGoal(as AgentSession, objective string, p Platform, replyCtx any) error {
+func (e *Engine) sendGoal(as AgentSession, objective, visibleObjective string, p Platform, replyCtx any) error {
 	gc, ok := as.(GoalController)
 	if !ok {
 		return fmt.Errorf("agent session does not support goals")
@@ -7808,6 +7875,10 @@ func (e *Engine) sendGoal(as AgentSession, objective string, p Platform, replyCt
 	info, err := gc.SetGoal(objective)
 	if err != nil {
 		return err
+	}
+	// Do not echo the private handoff in the public goal acknowledgement.
+	if objective != visibleObjective {
+		info.Objective = visibleObjective
 	}
 	e.reply(p, replyCtx, fmt.Sprintf("goal 已设置（%s）：%s\n达成或要停止时发 /goal clear。", info.Status, info.Objective))
 	return nil
@@ -11863,6 +11934,18 @@ func (e *Engine) stopMatchedInteractiveSession(sessionKey string, notifyQueued b
 		e.interactiveMu.Unlock()
 		return false
 	}
+	if match == nil {
+		state.mu.Lock()
+		cold := state.agentSession == nil && len(state.pendingMessages) == 0 && state.rotationRecovery
+		if cold {
+			delete(e.interactiveStates, sessionKey)
+		}
+		state.mu.Unlock()
+		if cold {
+			e.interactiveMu.Unlock()
+			return false
+		}
+	}
 	if match == nil && state.isPushSealedTombstone() {
 		e.interactiveMu.Unlock()
 		return false
@@ -12117,13 +12200,18 @@ func (e *Engine) runCompress(state *interactiveState, backend AgentSession, cmd 
 		return false
 	}
 
-	return e.processCompressEvents(state, backend, iKey, p, replyCtx, auto)
+	alive, succeeded := e.processCompressEvents(state, backend, iKey, p, replyCtx, auto)
+	if succeeded {
+		session.IncrementCompactCount()
+		sessions.Save()
+	}
+	return alive
 }
 
 // processCompressEvents drains agent events after a compress command.
 // Unlike processInteractiveEvents it does NOT record history and treats
 // an empty result as success rather than "(empty response)".
-func (e *Engine) processCompressEvents(state *interactiveState, backend AgentSession, sessionKey string, p Platform, replyCtx any, auto bool) bool {
+func (e *Engine) processCompressEvents(state *interactiveState, backend AgentSession, sessionKey string, p Platform, replyCtx any, auto bool) (alive, succeeded bool) {
 	var textParts []string
 	events := backend.Events()
 	stopCh := state.stopSignal()
@@ -12142,7 +12230,7 @@ func (e *Engine) processCompressEvents(state *interactiveState, backend AgentSes
 
 		select {
 		case <-stopCh:
-			return false
+			return false, false
 		case event, ok = <-events:
 			if !ok {
 				e.cleanupInteractiveState(sessionKey, state)
@@ -12154,7 +12242,7 @@ func (e *Engine) processCompressEvents(state *interactiveState, backend AgentSes
 					}
 				}
 				e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent process exited during compress"))
-				return false
+				return false, false
 			}
 		case <-idleCh:
 			if !auto {
@@ -12162,13 +12250,13 @@ func (e *Engine) processCompressEvents(state *interactiveState, backend AgentSes
 			}
 			e.cleanupInteractiveState(sessionKey, state)
 			e.notifyDroppedQueuedMessages(state, fmt.Errorf("compress timed out"))
-			return false
+			return false, false
 		case <-e.ctx.Done():
-			return false
+			return false, false
 		}
 
 		if state.isStopped() {
-			return false
+			return false, false
 		}
 
 		if idleTimer != nil {
@@ -12202,6 +12290,9 @@ func (e *Engine) processCompressEvents(state *interactiveState, backend AgentSes
 				textParts = append(textParts, fmt.Sprintf(e.i18n.T(MsgToolResult), tn, out)+"\n")
 			}
 		case EventResult:
+			if !event.Done {
+				continue
+			}
 			result := event.Content
 			if result == "" && len(textParts) > 0 {
 				result = strings.Join(textParts, "")
@@ -12219,7 +12310,7 @@ func (e *Engine) processCompressEvents(state *interactiveState, backend AgentSes
 			state.mu.Lock()
 			state.eventsNeedResync = false
 			state.mu.Unlock()
-			return true
+			return true, true
 		case EventError:
 			if !auto && event.Error != nil {
 				e.reply(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), event.Error))
@@ -12227,10 +12318,10 @@ func (e *Engine) processCompressEvents(state *interactiveState, backend AgentSes
 			// Only drop queued messages if the agent is dead; some agents
 			// emit per-turn EventError while staying alive.
 			if backend.Alive() {
-				return true
+				return true, false
 			}
 			e.notifyDroppedQueuedMessages(state, event.Error)
-			return false
+			return false, false
 		case EventPermissionRequest:
 			_ = backend.RespondPermission(event.RequestID, PermissionResult{
 				Behavior:     "allow",

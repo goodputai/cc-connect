@@ -478,6 +478,20 @@ type HeartbeatConfig struct {
 	TimeoutMins  *int   `toml:"timeout_mins,omitempty"`   // max execution time; default 30
 }
 
+// AutoRotateConfig controls automatic handoff at a confirmed turn boundary.
+type AutoRotateConfig struct {
+	Enabled               bool  `toml:"enabled"`
+	MaxTokens             *int  `toml:"max_tokens"`
+	AfterCompactMaxTokens *int  `toml:"after_compact_max_tokens"`
+	MaxCompacts           *int  `toml:"max_compacts"`
+	HandoffTimeoutSecs    *int  `toml:"handoff_timeout_secs"`
+	HandoffMaxBytes       *int  `toml:"handoff_max_bytes"`
+	CooldownMins          *int  `toml:"cooldown_mins"`
+	SilentNotice          *bool `toml:"silent_notice"`
+	MidTurnWarnTokens     *int  `toml:"mid_turn_warn_tokens"`
+	MidTurnBrakeTokens    *int  `toml:"mid_turn_brake_tokens"`
+}
+
 // AutoCompressConfig controls automatic context compression for a project.
 type AutoCompressConfig struct {
 	Enabled    *bool `toml:"enabled,omitempty"`      // default false
@@ -524,6 +538,7 @@ type ProjectConfig struct {
 	Agent                        AgentConfig        `toml:"agent"`
 	Platforms                    []PlatformConfig   `toml:"platforms"`
 	Heartbeat                    HeartbeatConfig    `toml:"heartbeat"`
+	AutoRotate                   AutoRotateConfig   `toml:"auto_rotate"`
 	AutoCompress                 AutoCompressConfig `toml:"auto_compress"`
 	// Unset uses the backend default. An explicitly non-positive value disables the cap.
 	MaxToolStepsPerTurn *int `toml:"max_tool_steps_per_turn,omitempty"`

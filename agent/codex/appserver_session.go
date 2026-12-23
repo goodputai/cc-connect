@@ -619,7 +619,11 @@ func (s *appServerSession) SendMidTurn(prompt, messageID string, images []core.I
 	}
 	s.stateMu.Lock()
 	turnID := s.currentTurn
+	unsteerable := s.turnUnsteerable
 	s.stateMu.Unlock()
+	if unsteerable {
+		return fmt.Errorf("codex: turn is not steerable")
+	}
 	if turnID == "" {
 		return fmt.Errorf("codex app-server turn/steer: no active turn to steer")
 	}
@@ -1596,6 +1600,8 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 	}
 
 	switch itemType {
+	case "contextCompaction":
+		s.emit(core.Event{Type: core.EventCompact, SessionID: s.CurrentSessionID()})
 	case "reasoning":
 		text := appServerReasoningText(item)
 		if text != "" {
@@ -1910,13 +1916,15 @@ func (s *appServerSession) completeTurn() {
 	}
 	s.completedTurns[s.currentTurn] = struct{}{}
 	s.lastCompletedTurn = s.currentTurn
+	// Snapshot before the next turn can clear the current window.
+	usage := s.cachedContextUsage()
 	s.currentTurn = ""
 	s.turnCompletions++
 	s.lastTurnCompletedAt = time.Now()
 	s.lastNativeTurnActivity = s.lastTurnCompletedAt
 	s.stateMu.Unlock()
 	s.flushPendingAsText()
-	s.emit(core.Event{Type: core.EventResult, SessionID: s.CurrentSessionID(), Done: true})
+	s.emit(core.Event{Type: core.EventResult, SessionID: s.CurrentSessionID(), Done: true, ContextUsage: usage})
 	// A goal status change that arrived mid-turn must be announced only after
 	// this turn's text has been delivered: codex marks the goal complete a few
 	// seconds before the (check) turn itself completes.

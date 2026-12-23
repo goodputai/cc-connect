@@ -75,6 +75,9 @@ func TestHandleResultCompactionSubtypeIsNotTerminal(t *testing.T) {
 				"session_id": "test-session",
 			})
 
+			if len(cs.events) != 2 || (<-cs.events).Type != core.EventCompact {
+				t.Fatal("missing compact before non-terminal result")
+			}
 			select {
 			case evt := <-cs.events:
 				if evt.Type != core.EventResult {
@@ -87,6 +90,24 @@ func TestHandleResultCompactionSubtypeIsNotTerminal(t *testing.T) {
 				t.Fatal("timeout waiting for EventResult")
 			}
 		})
+	}
+}
+
+func TestEventCompact_BoundaryAndResult(t *testing.T) {
+	cs := &claudeSession{events: make(chan core.Event, 10), ctx: context.Background()}
+	for range 2 {
+		cs.handleSystem(map[string]any{"subtype": "compact_boundary", "session_id": "sid"})
+		cs.handleResult(map[string]any{"subtype": "compact"})
+		cs.handleResult(map[string]any{"subtype": "success"})
+		if len(cs.events) != 3 {
+			t.Fatalf("unexpected events: %d", len(cs.events))
+		}
+		if ev := <-cs.events; ev.Type != core.EventCompact || ev.SessionID != "sid" {
+			t.Fatal(ev)
+		}
+		if (<-cs.events).Done || !(<-cs.events).Done {
+			t.Fatal("changed terminal result semantics")
+		}
 	}
 }
 

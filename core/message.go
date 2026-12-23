@@ -424,6 +424,7 @@ const (
 	EventText              EventType = "text"               // intermediate or final text
 	EventToolUse           EventType = "tool_use"           // tool invocation info
 	EventToolResult        EventType = "tool_result"        // tool execution result
+	EventCompact           EventType = "compact"            // a completed, backend-initiated context compaction
 	EventResult            EventType = "result"             // final aggregated result
 	EventError             EventType = "error"              // error occurred
 	EventPermissionRequest EventType = "permission_request" // agent requests permission via stdio protocol

@@ -322,6 +322,22 @@ level = "info" # debug, info, warn, error
 # max_tokens = 12000     # context token threshold to trigger compression
 # min_gap_mins = 30      # minimum minutes between auto-compress runs (default 30)
 
+# Auto-Rotate / 回合末自动换新
+# 仅在回复确认后切换活跃会话。交接摘要等下次真实输入时发送。
+# Switch active sessions after a confirmed reply. The next real input carries
+# the handoff. Tool steps can also send reminders on steerable backends.
+# [projects.auto_rotate]
+# enabled = false
+# max_tokens = 200000
+# after_compact_max_tokens = 150000
+# max_compacts = 1
+# handoff_timeout_secs = 45
+# handoff_max_bytes = 4096
+# cooldown_mins = 5
+# silent_notice = true
+# mid_turn_warn_tokens = 160000
+# mid_turn_brake_tokens = 200000
+
 # [projects.observe]
 # enabled = true                    # Forward native terminal sessions to Slack
 # channel = "C0AL13PN4BG"           # Slack channel ID to post observations to

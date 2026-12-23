@@ -731,18 +731,7 @@ func main() {
 			engine.SetMaxQueuedMessages(*cfg.Queue.MaxDepth)
 		}
 
-		// Wire auto-compress settings
-		if proj.AutoCompress.Enabled != nil && *proj.AutoCompress.Enabled {
-			minGap := 30 * time.Minute
-			if proj.AutoCompress.MinGapMins != nil {
-				minGap = time.Duration(*proj.AutoCompress.MinGapMins) * time.Minute
-			}
-			maxTokens := derefInt(proj.AutoCompress.MaxTokens)
-			if maxTokens <= 0 {
-				maxTokens = 12000
-			}
-			engine.SetAutoCompressConfig(true, maxTokens, minGap)
-		}
+		configureContextLimits(engine, proj.AutoCompress, proj.AutoRotate)
 		resetIdle, defaulted := resolveResetOnIdle(proj.ResetOnIdleMins)
 		engine.SetResetOnIdle(resetIdle)
 		if defaulted {
@@ -1837,20 +1826,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 	engine.SetShowWorkdirIndicator(showWorkdir)
 	engine.SetReplyFooterEnabled(showFooter)
 
-	// Reload auto-compress settings
-	if proj.AutoCompress.Enabled != nil && *proj.AutoCompress.Enabled {
-		minGap := 30 * time.Minute
-		if proj.AutoCompress.MinGapMins != nil {
-			minGap = time.Duration(*proj.AutoCompress.MinGapMins) * time.Minute
-		}
-		maxTokens := derefInt(proj.AutoCompress.MaxTokens)
-		if maxTokens <= 0 {
-			maxTokens = 12000
-		}
-		engine.SetAutoCompressConfig(true, maxTokens, minGap)
-	} else {
-		engine.SetAutoCompressConfig(false, 0, 0)
-	}
+	configureContextLimits(engine, proj.AutoCompress, proj.AutoRotate)
 	resetIdle, defaulted := resolveResetOnIdle(proj.ResetOnIdleMins)
 	engine.SetResetOnIdle(resetIdle)
 	if defaulted {
@@ -2131,6 +2107,37 @@ func buildHeartbeatConfig(hc config.HeartbeatConfig) core.HeartbeatConfig {
 		cfg.TimeoutMins = *hc.TimeoutMins
 	}
 	return cfg
+}
+
+func configureContextLimits(engine *core.Engine, compress config.AutoCompressConfig, rotate config.AutoRotateConfig) {
+	enabled := compress.Enabled != nil && *compress.Enabled
+	limit := derefInt(compress.MaxTokens)
+	if enabled && limit <= 0 {
+		slog.Warn("auto_compress enabled without a positive max_tokens, using default", "max_tokens", 12000)
+		limit = 12000
+	}
+	engine.SetAutoCompressConfig(enabled, limit, time.Duration(derefInt(compress.MinGapMins))*time.Minute)
+	engine.SetAutoRotateConfig(resolveAutoRotate(rotate))
+}
+
+func resolveAutoRotate(rotate config.AutoRotateConfig) core.AutoRotateConfig {
+	value := func(v *int, fallback int) int {
+		if v == nil || *v < 0 {
+			return fallback
+		}
+		return *v
+	}
+	return core.AutoRotateConfig{
+		Enabled: rotate.Enabled, MaxTokens: value(rotate.MaxTokens, 200000),
+		AfterCompactMaxTokens: value(rotate.AfterCompactMaxTokens, 150000),
+		MaxCompacts:           value(rotate.MaxCompacts, 1),
+		HandoffTimeout:        time.Duration(value(rotate.HandoffTimeoutSecs, 45)) * time.Second,
+		HandoffMaxBytes:       value(rotate.HandoffMaxBytes, 4096),
+		Cooldown:              time.Duration(value(rotate.CooldownMins, 5)) * time.Minute,
+		SilentNotice:          rotate.SilentNotice == nil || *rotate.SilentNotice,
+		MidTurnWarnTokens:     value(rotate.MidTurnWarnTokens, 160000),
+		MidTurnBrakeTokens:    value(rotate.MidTurnBrakeTokens, 200000),
+	}
 }
 
 func derefInt(v *int) int {

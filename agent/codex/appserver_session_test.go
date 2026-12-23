@@ -455,3 +455,39 @@ func waitForWrittenJSONLine(t *testing.T, w *lockedWriteCloser) string {
 		}
 	}
 }
+
+func TestEventCompact_CompletedOnlyAndUnsteerable(t *testing.T) {
+	s := &appServerSession{events: make(chan core.Event, 4), currentTurn: "turn", turnUnsteerable: true}
+	s.alive.Store(true)
+	s.threadID.Store("sid")
+	if err := s.SendMidTurn("reminder", "", nil, nil); err == nil || !strings.Contains(err.Error(), "not steerable") {
+		t.Fatalf("unexpected steer result: %v", err)
+	}
+	item := map[string]any{"type": "contextCompaction"}
+	s.handleItemStarted(item)
+	if len(s.events) != 0 {
+		t.Fatal("counted an unfinished compaction")
+	}
+	s.handleItemCompleted(item)
+	if len(s.events) != 1 {
+		t.Fatal("missing completion")
+	}
+	if event := <-s.events; event.Type != core.EventCompact || event.SessionID != "sid" {
+		t.Fatal(event)
+	}
+}
+
+func TestAutoRotate_ResultUsesCompletedWindow(t *testing.T) {
+	s := &appServerSession{events: make(chan core.Event, 4), currentTurn: "turn"}
+	s.threadID.Store("sid")
+	s.storeContextUsage(&core.ContextUsage{UsedTokens: 210000})
+	s.completeTurn()
+	s.storeContextUsage(nil)
+	if len(s.events) != 1 {
+		t.Fatal("missing turn result")
+	}
+	ev := <-s.events
+	if ev.Type != core.EventResult || ev.ContextUsage == nil || ev.ContextUsage.UsedTokens != 210000 {
+		t.Fatal(ev)
+	}
+}

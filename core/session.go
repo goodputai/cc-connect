@@ -108,6 +108,9 @@ type Session struct {
 	LastUserActivity time.Time `json:"last_user_activity,omitempty"`
 
 	Retired           bool        `json:"retired,omitempty"`
+	CompactCount      int         `json:"compact_count,omitempty"`
+	LastContextTokens int         `json:"last_context_tokens,omitempty"`
+	AutoRotatedFrom   string      `json:"auto_rotated_from,omitempty"`
 	PendingFirstInput *FirstInput `json:"pending_first_input,omitempty"`
 	retirement        *sync.Map
 	mu                sync.Mutex `json:"-"`
@@ -121,6 +124,42 @@ type Session struct {
 	// historyAdded counts AddHistory calls (not persisted). Unlike
 	// len(History) it keeps growing once the entry cap is reached.
 	historyAdded uint64
+}
+
+func (s *Session) GetCompactCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.CompactCount
+}
+
+func (s *Session) IncrementCompactCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.CompactCount++
+	return s.CompactCount
+}
+
+func (s *Session) GetLastContextTokens() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.LastContextTokens
+}
+
+func (s *Session) SetLastContextTokens(tokens int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.LastContextTokens = tokens
+}
+
+func (s *Session) HasAssistantHistory() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, h := range s.History {
+		if h.Role == "assistant" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Session) TryLock() bool {
