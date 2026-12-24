@@ -2815,3 +2815,18 @@ func TestCUJ_C7_PushQueuedMessages(t *testing.T) {
 	}
 	qxIdle(t, e, "test:chat:commander")
 }
+
+func TestCUJ_AutoRotatePrivateHandoff(t *testing.T) {
+	d := newDiet(t, nil)
+	d.rotate()
+	d.send("continue")
+	d.next("private-summary\n\ncontinue").s.result("work resumed", 100)
+	d.idle()
+	d.send("finish")
+	d.next("finish").s.result("work finished", 100)
+	d.idle()
+	replies := d.p.getSent()
+	if len(replies) != 3 || !strings.Contains(replies[0], "A_DONE") || !strings.Contains(replies[1], "work resumed") || !strings.Contains(replies[2], "work finished") || strings.Contains(strings.Join(replies, ""), "private-summary") {
+		t.Fatalf("unexpected visible conversation: %v", replies)
+	}
+}

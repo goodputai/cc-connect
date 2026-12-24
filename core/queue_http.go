@@ -50,6 +50,8 @@ type QueueExecutorConfig struct {
 }
 
 type queueSession struct {
+	ContextTokens int        `json:"context_tokens,omitempty"`
+	CompactCount  int        `json:"compact_count,omitempty"`
 	Instance      string     `json:"instance"`
 	Project       string     `json:"project"`
 	SessionKey    string     `json:"session_key"`
@@ -635,7 +637,7 @@ func (sm *SessionManager) appendQueueSessions(rows map[string]queueSession) {
 			session.mu.Unlock()
 			continue
 		}
-		row := queueSession{State: "idle"}
+		row := queueSession{State: "idle", ContextTokens: session.LastContextTokens, CompactCount: session.CompactCount}
 		if session.busy {
 			row.State = "starting"
 			if !session.queueTurnStart.IsZero() {

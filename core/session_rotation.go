@@ -15,25 +15,27 @@ var (
 	ErrRotationStale    = errors.New("source session or rotation changed")
 )
 
-// FirstInput is an outbox. An interrupted in-flight delivery is never silently
-// replayed: backend acceptance may have occurred before the receipt was saved.
+// FirstInput is an outbox. Manual handoffs require confirmation after an
+// interrupted delivery. An automatic prefix can be retried with real input.
 type FirstInput struct {
-	RequestID string `json:"request_id"`
-	Text      string `json:"text"`
-	State     string `json:"state"`
+	AutoHandoff bool   `json:"auto_handoff,omitempty"`
+	RequestID   string `json:"request_id"`
+	Text        string `json:"text"`
+	State       string `json:"state"`
 }
 
 type RotationOperation struct {
-	RequestID  string    `json:"request_id"`
-	SessionKey string    `json:"session_key"`
-	SourceID   string    `json:"source_id"`
-	TargetID   string    `json:"target_id"`
-	Name       string    `json:"name,omitempty"`
-	Handoff    string    `json:"handoff"`
-	Revision   uint64    `json:"revision"`
-	Status     string    `json:"status"`
-	Error      string    `json:"error,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
+	AutoHandoff bool      `json:"auto_handoff,omitempty"`
+	RequestID   string    `json:"request_id"`
+	SessionKey  string    `json:"session_key"`
+	SourceID    string    `json:"source_id"`
+	TargetID    string    `json:"target_id"`
+	Name        string    `json:"name,omitempty"`
+	Handoff     string    `json:"handoff"`
+	Revision    uint64    `json:"revision"`
+	Status      string    `json:"status"`
+	Error       string    `json:"error,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 func (s *Session) isRetiredID(id string) bool {
@@ -66,7 +68,8 @@ func cloneSession(s *Session) *Session {
 		AgentType: s.AgentType, PastAgentSessionIDs: append([]string(nil), s.PastAgentSessionIDs...),
 		ActiveProvider: s.ActiveProvider, History: append([]HistoryEntry(nil), s.History...),
 		CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt, LastUserActivity: s.LastUserActivity,
-		Retired: s.Retired}
+		Retired: s.Retired, CompactCount: s.CompactCount, LastContextTokens: s.LastContextTokens,
+		AutoRotatedFrom: s.AutoRotatedFrom}
 	if cp.AgentSessionID == ContinueSession {
 		cp.AgentSessionID = ""
 	}
@@ -107,8 +110,7 @@ func (sm *SessionManager) snapshotLocked() sessionSnapshot {
 		if v.Status != "SCHEDULED" && !v.CreatedAt.IsZero() && v.CreatedAt.Before(rotationCutoff) {
 			continue
 		}
-		cp := *v
-		snap.Rotations[k] = &cp
+		snap.Rotations[k] = cloneRotation(v)
 	}
 	for k, v := range sm.retiredAgentIDs {
 		snap.RetiredAgentIDs[k] = v
@@ -131,10 +133,24 @@ func (sm *SessionManager) snapshotLocked() sessionSnapshot {
 // PrepareRotation persists the latest uncommitted request without mutating the
 // active mapping. All methods take manager before session locks.
 func (sm *SessionManager) PrepareRotation(key, expected, request, name, handoff string) (RotationOperation, error) {
+	return sm.prepareRotation(key, expected, request, name, handoff, false)
+}
+
+func cloneRotation(op *RotationOperation) *RotationOperation {
+	cp := *op
+	return &cp
+}
+
+// PrepareAutoRotation never supersedes an operator's scheduled switch.
+func (sm *SessionManager) PrepareAutoRotation(key, expected, request, handoff string) (RotationOperation, error) {
+	return sm.prepareRotation(key, expected, request, "", handoff, true)
+}
+
+func (sm *SessionManager) prepareRotation(key, expected, request, name, handoff string, auto bool) (RotationOperation, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	if op := sm.rotations[request]; op != nil {
-		if op.SessionKey != key || op.SourceID != expected || op.Name != name || op.Handoff != handoff {
+		if op.SessionKey != key || op.SourceID != expected || op.Name != name || op.Handoff != handoff || op.AutoHandoff != auto {
 			return RotationOperation{}, ErrRotationStale
 		}
 		return *op, nil
@@ -156,12 +172,15 @@ func (sm *SessionManager) PrepareRotation(key, expected, request, name, handoff 
 			rev = op.Revision + 1
 		}
 		if op.Status == "SCHEDULED" {
+			if auto {
+				return RotationOperation{}, ErrRotationStale
+			}
 			op.Status = "SUPERSEDED"
 		}
 	}
 	snap.Counter++
 	op := RotationOperation{RequestID: request, SessionKey: key, SourceID: expected, TargetID: fmt.Sprintf("s%d", snap.Counter),
-		Name: name, Handoff: handoff, Revision: rev, Status: "SCHEDULED", CreatedAt: time.Now()}
+		AutoHandoff: auto, Name: name, Handoff: handoff, Revision: rev, Status: "SCHEDULED", CreatedAt: time.Now()}
 	snap.Rotations[request] = &op
 	if err := sm.writeSnapshotLocked(snap); err != nil {
 		return RotationOperation{}, err
@@ -264,7 +283,10 @@ func (sm *SessionManager) CommitRotation(op RotationOperation) (*Session, error)
 	}
 	now := time.Now()
 	fresh := &Session{busy: true, ID: op.TargetID, Name: op.Name, CreatedAt: now, UpdatedAt: now, ActiveProvider: source.ActiveProvider,
-		PendingFirstInput: &FirstInput{RequestID: op.RequestID, Text: op.Handoff, State: "pending"}}
+		PendingFirstInput: &FirstInput{RequestID: op.RequestID, Text: op.Handoff, State: "pending", AutoHandoff: current.AutoHandoff}}
+	if current.AutoHandoff {
+		fresh.AutoRotatedFrom = op.SourceID
+	}
 	snap.Sessions[fresh.ID] = fresh
 	snap.ActiveSession[op.SessionKey] = fresh.ID
 	snap.UserSessions[op.SessionKey] = append(snap.UserSessions[op.SessionKey], fresh.ID)

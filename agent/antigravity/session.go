@@ -48,16 +48,30 @@ type antigravitySession struct {
 const agyDefaultContextWindow = 1048576
 
 type agyTurn struct {
-	files         []string
-	timer         *time.Timer
-	timeout       bool
-	firstText     bool
-	stepUsage     agyUsage
-	contextUsage  *core.ContextUsage
-	hasStepUsage  bool
-	seenStepUsage map[int]struct{}
-	seenToolSteps map[int]struct{}
-	pendingTools  map[string][]*int
+	files                  []string
+	timer                  *time.Timer
+	timeout                bool
+	firstText              bool
+	stepUsage              agyUsage
+	contextUsage           *core.ContextUsage
+	hasStepUsage           bool
+	seenCheckpointSteps    map[int]struct{}
+	emittedNoIdxCheckpoint bool
+	seenStepUsage          map[int]struct{}
+	seenToolSteps          map[int]struct{}
+	pendingTools           map[string][]*int
+}
+
+func (t *agyTurn) firstCheckpoint(index *int) bool {
+	if index == nil {
+		first := !t.emittedNoIdxCheckpoint
+		t.emittedNoIdxCheckpoint = true
+		return first
+	}
+	if t.seenCheckpointSteps == nil {
+		t.seenCheckpointSteps = make(map[int]struct{})
+	}
+	return !seenAgyStep(t.seenCheckpointSteps, *index)
 }
 
 type agyUsage struct {
@@ -397,6 +411,7 @@ func (as *antigravitySession) handleReadLoopLine(line []byte, usage *agyUsage) {
 		if checkpoint || step.Usage != nil {
 			as.mu.Lock()
 			turn := as.turn
+			compact := checkpoint && turn != nil && (as.lastUsage != nil || turn.contextUsage != nil || as.CurrentSessionID() != "") && turn.firstCheckpoint(step.StepIndex)
 			if checkpoint {
 				as.lastUsage = nil
 				if turn != nil {
@@ -429,6 +444,9 @@ func (as *antigravitySession) handleReadLoopLine(line []byte, usage *agyUsage) {
 				}
 			}
 			as.mu.Unlock()
+			if compact {
+				as.emit(core.Event{Type: core.EventCompact, SessionID: as.CurrentSessionID()})
+			}
 		}
 		if step.ToolName != "" || step.ToolInfo != nil {
 			toolName := step.ToolName

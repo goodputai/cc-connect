@@ -50,9 +50,10 @@ type claudeSession struct {
 	activeModel atomic.Value // stores string
 
 	// usageMu guards lastUsage. Populated from the most recent result event.
-	usageMu      sync.Mutex
-	lastUsage    *core.ContextUsage
-	turnHasUsage bool
+	usageMu              sync.Mutex
+	lastUsage            *core.ContextUsage
+	turnHasUsage         bool
+	compactEmittedInTurn bool // guarded by usageMu, like turnHasUsage
 
 	// gracefulStopTimeout is how long Close() waits for a clean exit
 	// (stdin close → Stop hooks → process exit) before escalating to
@@ -613,7 +614,29 @@ func resultSubtype(raw map[string]any) string {
 	return ""
 }
 
+// Some CLI versions report the same compaction as both a system boundary
+// and a non-terminal result. Ordinary assistant output starts a new window.
+func (cs *claudeSession) reportCompact() {
+	cs.usageMu.Lock()
+	seen := cs.compactEmittedInTurn
+	cs.compactEmittedInTurn = true
+	cs.usageMu.Unlock()
+	if !seen {
+		select {
+		case cs.events <- core.Event{Type: core.EventCompact, SessionID: cs.CurrentSessionID()}:
+		case <-cs.ctx.Done():
+		}
+	}
+}
+
 func (cs *claudeSession) handleSystem(raw map[string]any) {
+	if resultSubtype(raw) == "compact_boundary" {
+		if sid, _ := raw["session_id"].(string); sid != "" {
+			cs.sessionID.Store(sid)
+		}
+		cs.reportCompact()
+		return
+	}
 	// CLI arguments can override the configured launch mode. In particular,
 	// --dangerously-skip-permissions may produce bypassPermissions even when
 	// cc-connect supplied auto. Keeping the launch mode here caused background
@@ -662,6 +685,9 @@ func parseClaudeUsage(usage map[string]any) (input, output, cacheCreation, cache
 }
 
 func (cs *claudeSession) handleAssistant(raw map[string]any) {
+	cs.usageMu.Lock()
+	cs.compactEmittedInTurn = false
+	cs.usageMu.Unlock()
 	msg, ok := raw["message"].(map[string]any)
 	if !ok {
 		return
@@ -821,6 +847,7 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 	// early and drop the rest of the turn (issue #481).
 	isCompaction := isCompactionResult(raw)
 	if isCompaction {
+		cs.reportCompact()
 		slog.Info("claudeSession: mid-turn compaction event; continuing turn", "subtype", resultSubtype(raw))
 	}
 
@@ -854,6 +881,9 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 	// A mid-turn compaction changes the window. The next response needs
 	// its own prompt snapshot as well.
 	cs.turnHasUsage = false
+	if !isCompaction {
+		cs.compactEmittedInTurn = false
+	}
 	cs.usageMu.Unlock()
 
 	evt := core.Event{
@@ -970,6 +1000,7 @@ func (cs *claudeSession) SendMidTurn(prompt, messageID string, images []core.Ima
 func (cs *claudeSession) Send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
 	cs.usageMu.Lock()
 	cs.turnHasUsage = false
+	cs.compactEmittedInTurn = false
 	cs.usageMu.Unlock()
 	return cs.send(prompt, messageID, images, files)
 }

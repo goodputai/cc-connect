@@ -497,6 +497,9 @@ const (
 	MsgAliasUsage      MsgKey = "alias_usage"
 
 	MsgNewSessionCreated      MsgKey = "new_session_created"
+	MsgAutoRotateSwitched     MsgKey = "auto_rotate_switched"
+	MsgContextWarning         MsgKey = "context_warning"
+	MsgContextBrake           MsgKey = "context_brake"
 	MsgRotationSwitched       MsgKey = "rotation_switched"
 	MsgAgentHistoryRecovered  MsgKey = "agent_history_recovered"
 	MsgRotationFailed         MsgKey = "rotation_failed"
@@ -3282,6 +3285,27 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "模型無法重播此會話，正在將本輪交接至新會話繼續。",
 		LangJapanese:           "エージェントがこの会話を再生できなかったため、内容を引き継いで新しい会話でこのターンを続けます。",
 		LangSpanish:            "El agente no pudo reproducir esta conversación. Continuará el turno en una nueva conversación con el contexto anterior.",
+	},
+	MsgAutoRotateSwitched: {
+		LangEnglish:            "Switched to session %s at %dk context tokens.",
+		LangChinese:            "上下文已达 %[2]dk，已切换到会话 %[1]s。",
+		LangTraditionalChinese: "上下文已達 %[2]dk，已切換到會話 %[1]s。",
+		LangJapanese:           "コンテキストが %[2]dk に達したためセッション %[1]s に切り替えました。",
+		LangSpanish:            "Se cambió a la sesión %s al alcanzar %dk tokens de contexto.",
+	},
+	MsgContextWarning: {
+		LangEnglish:            "Context is large. Keep tool output short and prepare a handoff.",
+		LangChinese:            "上下文较长，请精简工具输出并准备交接。",
+		LangTraditionalChinese: "上下文較長，請精簡工具輸出並準備交接。",
+		LangJapanese:           "コンテキストが長くなっています。ツール出力を絞り、引き継ぎを準備してください。",
+		LangSpanish:            "El contexto es extenso. Limita la salida de herramientas y prepara el relevo.",
+	},
+	MsgContextBrake: {
+		LangEnglish:            "Context limit reached. Finish the current step safely and summarize remaining work now.",
+		LangChinese:            "已达上下文上限，请安全完成当前步骤，立即总结进展与待办。",
+		LangTraditionalChinese: "已達上下文上限，請安全完成目前步驟，立即總結進展與待辦。",
+		LangJapanese:           "上限に達しました。現在の手順を安全に終え、残りの作業を要約してください。",
+		LangSpanish:            "Contexto al límite. Termina el paso actual de forma segura y resume las tareas pendientes.",
 	},
 	MsgRotationSwitched: {
 		LangEnglish:            "Session switched to %s; processing the handoff.",

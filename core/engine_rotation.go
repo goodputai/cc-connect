@@ -144,7 +144,7 @@ func (e *Engine) ScheduleRotation(req RotateRequest) (RotationOperation, error) 
 		return RotationOperation{}, ErrRotationStale
 	}
 	if prior, err := sm.Rotation(req.RequestID); err == nil {
-		if prior.SessionKey != req.SessionKey || prior.SourceID != req.ExpectedSessionID || prior.Name != req.Name || prior.Handoff != req.Handoff {
+		if prior.AutoHandoff || prior.SessionKey != req.SessionKey || prior.SourceID != req.ExpectedSessionID || prior.Name != req.Name || prior.Handoff != req.Handoff {
 			return RotationOperation{}, ErrRotationStale
 		}
 		return prior, nil
@@ -186,6 +186,14 @@ func (e *Engine) ScheduleRotation(req RotateRequest) (RotationOperation, error) 
 		e.rotationMu.Unlock()
 		return op, err
 	}
+	// A manual registration supersedes even an in-progress automatic summary.
+	e.interactiveMu.Lock()
+	if state := e.interactiveStates[key]; state != nil {
+		state.mu.Lock()
+		state.cancelAutoRotateLocked()
+		state.mu.Unlock()
+	}
+	e.interactiveMu.Unlock()
 	locked := old.TryLock()
 	// Coordinate the native completion worker with relinquishing this reservation.
 	nativeWaiting := locked && e.nativeDeliveryOutstanding(req.SessionKey)
@@ -345,46 +353,11 @@ func (e *Engine) performRotation(state *interactiveState, old *Session, sm *Sess
 		discard()
 		return false, nil
 	} // latest registration wins
-	// Close the quiescent old process before publishing the candidate. The logical
-	// source remains resumable if close/commit fails.
-	if oldAS != nil && oldAS.Alive() {
-		closed := make(chan error, 1)
-		go func() { closed <- oldAS.Close() }()
-		select {
-		case err = <-closed:
-		case <-time.After(rotationCloseWait):
-			err = fmt.Errorf("old session close timed out")
-		case <-e.ctx.Done():
-			err = e.ctx.Err()
-		}
-		// The source turn is complete, so a process that ignores stdin EOF
-		// (background tasks, slow hooks) is force-stopped instead of aborting
-		// the switch while Close keeps killing it in the background anyway.
-		if fs, ok := oldAS.(ForceStopper); ok && err != nil && e.ctx.Err() == nil {
-			slog.Warn("rotation: old session did not exit after stdin close; force stopping", "request_id", op.RequestID, "wait", rotationCloseWait)
-			go func() {
-				if ferr := fs.ForceStop(); ferr != nil {
-					slog.Warn("rotation: force stop", "request_id", op.RequestID, "error", ferr)
-				}
-			}()
-			select {
-			case err = <-closed:
-			case <-time.After(rotationForceWait):
-				err = fmt.Errorf("old session close timed out (also after force stop)")
-			case <-e.ctx.Done():
-				err = e.ctx.Err()
-			}
-		}
-		if err != nil {
-			discard()
-			return fail(fmt.Errorf("close source session: %w", err))
-		}
+	if err = e.closeRotationSource(oldAS, op.RequestID); err != nil {
+		discard()
+		return fail(err)
 	}
-	if oldAS != nil && state.logicalSessionID == old.ID {
-		if latest := oldAS.CurrentSessionID(); latest != "" {
-			old.SetAgentSessionID(latest, agent.Name())
-		}
-	}
+	rememberRotationSource(state, old, oldAS, agent)
 	e.rotationMu.Lock()
 	if e.rotationGeneration[key] != generation {
 		e.rotationMu.Unlock()
@@ -411,6 +384,69 @@ func (e *Engine) performRotation(state *interactiveState, old *Session, sm *Sess
 	fresh.TryLock()
 	newState := &interactiveState{agentSession: candidate, agent: agent, platform: p, replyCtx: rc, workspaceDir: workspace,
 		eventsNeedResync: true, rotationCandidate: true, logicalSessionID: fresh.ID, rotationRouteKey: ccKey}
+	e.publishRotationState(key, state, newState)
+	e.rotationMu.Unlock()
+	if err := p.Send(e.ctx, rc, e.i18n.Tf(MsgRotationSwitched, fresh.ID)); err != nil {
+		slog.Warn("rotation visible notice failed", "request_id", op.RequestID, "error", err)
+	}
+	slog.Info("session rotation committed", "source", old.ID, "target", fresh.ID, "request_id", op.RequestID, "revision", op.Revision)
+	go e.processInteractiveMessageWith(p, &Message{SessionKey: ccKey, Platform: p.Name(), Content: op.Handoff, ReplyCtx: rc, rotationState: newState}, fresh, agent, sm, key, workspace, ccKey)
+	return true, nil
+}
+
+func (e *Engine) closeRotationSource(oldAS AgentSession, requestID string) error {
+	var err error
+	// Close the quiescent old process before publishing the candidate. The logical
+	// source remains resumable if close/commit fails.
+	if oldAS != nil && oldAS.Alive() {
+		closed := make(chan error, 1)
+		go func() { closed <- oldAS.Close() }()
+		select {
+		case err = <-closed:
+		case <-time.After(rotationCloseWait):
+			err = fmt.Errorf("old session close timed out")
+		case <-e.ctx.Done():
+			err = e.ctx.Err()
+		}
+		// The source turn is complete, so a process that ignores stdin EOF
+		// (background tasks, slow hooks) is force-stopped instead of aborting
+		// the switch while Close keeps killing it in the background anyway.
+		if fs, ok := oldAS.(ForceStopper); ok && err != nil && e.ctx.Err() == nil {
+			slog.Warn("rotation: old session did not exit after stdin close; force stopping", "request_id", requestID, "wait", rotationCloseWait)
+			go func() {
+				if ferr := fs.ForceStop(); ferr != nil {
+					slog.Warn("rotation: force stop", "request_id", requestID, "error", ferr)
+				}
+			}()
+			select {
+			case err = <-closed:
+			case <-time.After(rotationForceWait):
+				err = fmt.Errorf("old session close timed out (also after force stop)")
+			case <-e.ctx.Done():
+				err = e.ctx.Err()
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("close source session: %w", err)
+		}
+	}
+	return nil
+}
+
+func rememberRotationSource(state *interactiveState, old *Session, oldAS AgentSession, agent Agent) {
+	state.mu.Lock()
+	same := state.logicalSessionID == old.ID
+	state.mu.Unlock()
+	if oldAS != nil && same && agent != nil {
+		if latest := oldAS.CurrentSessionID(); latest != "" {
+			old.SetAgentSessionID(latest, agent.Name())
+		}
+	}
+}
+
+// Caller holds rotationMu and both logical reservations. Queue arrivals use
+// the same interactiveMu -> state.mu order during publication.
+func (e *Engine) publishRotationState(key string, state, newState *interactiveState) {
 	e.interactiveMu.Lock()
 	state.mu.Lock()
 	newState.goalSeq = state.goalSeq
@@ -426,13 +462,6 @@ func (e *Engine) performRotation(state *interactiveState, old *Session, sm *Sess
 	state.mu.Unlock()
 	e.interactiveStates[key] = newState
 	e.interactiveMu.Unlock()
-	e.rotationMu.Unlock()
-	if err := p.Send(e.ctx, rc, e.i18n.Tf(MsgRotationSwitched, fresh.ID)); err != nil {
-		slog.Warn("rotation visible notice failed", "request_id", op.RequestID, "error", err)
-	}
-	slog.Info("session rotation committed", "source", old.ID, "target", fresh.ID, "request_id", op.RequestID, "revision", op.Revision)
-	go e.processInteractiveMessageWith(p, &Message{SessionKey: ccKey, Platform: p.Name(), Content: op.Handoff, ReplyCtx: rc, rotationState: newState}, fresh, agent, sm, key, workspace, ccKey)
-	return true, nil
 }
 
 // cancelScheduledRotation is the lifecycle gate shared with commit/publication.
@@ -446,6 +475,7 @@ func (e *Engine) cancelScheduledRotation(key, reason string) {
 	e.interactiveMu.Lock()
 	if state := e.interactiveStates[key]; state != nil {
 		state.mu.Lock()
+		state.cancelAutoRotateLocked()
 		if state.rotationRouteKey != "" {
 			route = state.rotationRouteKey
 		}
@@ -485,6 +515,15 @@ func (e *Engine) runLatestRotation(state *interactiveState, old *Session, sm *Se
 // replacement handoff to the source conversation.
 func (e *Engine) processRotationFailureQueue(state *interactiveState, session *Session, sm *SessionManager, key string) bool {
 	e.rotationMu.Lock()
+	if _, pending := sm.PendingRotation(sm.KeyForSession(session.ID), session.ID); pending {
+		e.rotationMu.Unlock()
+		return false // releaseRotationReservation will pick up the new request.
+	}
+	return e.processRotationFailureQueueLocked(state, session, sm, key)
+}
+
+// Takes ownership of rotationMu and releases it before any backend work.
+func (e *Engine) processRotationFailureQueueLocked(state *interactiveState, session *Session, sm *SessionManager, key string) bool {
 	if sm.LookupActive(sm.KeyForSession(session.ID)) != session {
 		e.rotationMu.Unlock()
 		return false

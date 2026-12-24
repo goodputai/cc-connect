@@ -5,6 +5,7 @@ import (
 	"context"
 	"flag"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -433,5 +434,42 @@ func TestParseRootCLIOptionsHelp(t *testing.T) {
 func TestRunTopLevelCommandUnknown(t *testing.T) {
 	if runTopLevelCommand([]string{"bind", "--help"}) {
 		t.Fatal("runTopLevelCommand() handled unknown command")
+	}
+}
+
+func TestAutoRotateDefaultsAndExplicitZero(t *testing.T) {
+	cfg := resolveAutoRotate(config.AutoRotateConfig{})
+	if cfg.Enabled || !cfg.SilentNotice || cfg.MaxTokens != 200000 || cfg.AfterCompactMaxTokens != 150000 ||
+		cfg.MaxCompacts != 1 || cfg.HandoffTimeout != 45*time.Second || cfg.HandoffMaxBytes != 4096 || cfg.Cooldown != 5*time.Minute ||
+		cfg.MidTurnWarnTokens != 160000 || cfg.MidTurnBrakeTokens != 200000 {
+		t.Fatalf("defaults: %+v", cfg)
+	}
+	zero, silent := 0, false
+	cfg = resolveAutoRotate(config.AutoRotateConfig{Enabled: true, MaxTokens: &zero, SilentNotice: &silent, MaxCompacts: &zero, MidTurnBrakeTokens: &zero})
+	if !cfg.Enabled || cfg.MaxTokens != 0 || cfg.MaxCompacts != 0 || cfg.MidTurnBrakeTokens != 0 || cfg.SilentNotice {
+		t.Fatalf("overrides: %+v", cfg)
+	}
+}
+
+type contextLimitProbe struct {
+	enabled bool
+	limit   int
+}
+
+func (p *contextLimitProbe) SetAutoCompressConfig(enabled bool, limit int, _ time.Duration) {
+	p.enabled, p.limit = enabled, limit
+}
+func (*contextLimitProbe) SetAutoRotateConfig(core.AutoRotateConfig) {}
+
+func TestAutoCompress_MissingMaxTokensWarnsAndAppliesDefault(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	enabled := true
+	var probe contextLimitProbe
+	configureContextLimits(&probe, config.AutoCompressConfig{Enabled: &enabled}, config.AutoRotateConfig{})
+	if !probe.enabled || probe.limit != 12000 || !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "max_tokens=12000") {
+		t.Fatalf("applied %+v, log %q", probe, logs.String())
 	}
 }
