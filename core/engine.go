@@ -5726,6 +5726,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					return
 				}
 				slog.Error("failed to send prompt", "error", err, "session_key", sessionKey)
+				stopWatchdog()
 				sp.discard()
 				if stopTyping != nil {
 					stopTyping()
@@ -5735,7 +5736,6 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if turnBackend == nil || !turnBackend.Alive() {
 					e.cleanupInteractiveState(sessionKey, state)
 				}
-				stopWatchdog()
 				e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
 				return
 			}
@@ -7268,6 +7268,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	}
 
 channelClosed:
+	stopWatchdog()
 	state.mu.Lock()
 	preempted := state.directPreempted
 	state.mu.Unlock()

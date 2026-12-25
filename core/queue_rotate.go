@@ -23,7 +23,14 @@ type fleetRotateRequest struct {
 func decodeQueueRotation(w http.ResponseWriter, r *http.Request, req *fleetRotateRequest) bool {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(50 * time.Second))
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, queueBodyLimit))
-	if err != nil || !utf8.Valid(data) || json.Unmarshal(data, req) != nil ||
+	if err != nil || !utf8.Valid(data) {
+		queueHTTPError(w, 400, errors.New("invalid rotation request or handoff (max 64 KiB)"))
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var extra any
+	if dec.Decode(req) != nil || dec.Decode(&extra) != io.EOF ||
 		strings.TrimSpace(req.Project) == "" || strings.TrimSpace(req.SessionKey) == "" ||
 		strings.TrimSpace(req.RequestID) == "" || strings.TrimSpace(req.Handoff) == "" || len(req.Handoff) > 65536 {
 		queueHTTPError(w, 400, errors.New("invalid rotation request or handoff (max 64 KiB)"))
@@ -32,34 +39,47 @@ func decodeQueueRotation(w http.ResponseWriter, r *http.Request, req *fleetRotat
 	return true
 }
 
+func sameQueueRotation(prior RotationOperation, req queueRotateRequest) bool {
+	return prior.SessionKey == req.SessionKey && !prior.AutoHandoff &&
+		prior.Name == req.Name && prior.Handoff == req.Handoff && prior.Lazy == req.Lazy
+}
+
 func (s *APIServer) rotateLocalSession(ctx context.Context, req queueRotateRequest) (RotationOperation, error) {
 	e, err := s.rotationEngine(req.Project)
 	if err != nil {
 		return RotationOperation{}, err
 	}
 	_, sm := e.sessionContextForKey(req.SessionKey)
-	req.ExpectedScope = sm.RotationScope()
-	if req.ExpectedSessionID == "" {
-		prior, err := sm.Rotation(req.RequestID)
-		if err == nil {
-			if prior.SessionKey != req.SessionKey || prior.AutoHandoff || prior.Name != req.Name || prior.Handoff != req.Handoff || prior.Lazy != req.Lazy {
+	omittedExpected := req.ExpectedSessionID == ""
+	scope, prior, hasPrior, activeID := sm.ResolveRotationTarget(req.SessionKey, req.RequestID)
+	if req.ExpectedScope != "" && req.ExpectedScope != scope {
+		return RotationOperation{}, ErrRotationStale
+	}
+	if req.ExpectedScope == "" {
+		req.ExpectedScope = scope
+	}
+	if omittedExpected {
+		if hasPrior {
+			if !sameQueueRotation(prior, req) {
 				return RotationOperation{}, ErrRotationStale
 			}
 			return prior, nil
 		}
-		if !errors.Is(err, ErrRotationNotFound) {
-			return RotationOperation{}, err
-		}
-		active := sm.LookupActive(req.SessionKey)
-		if active == nil {
+		if activeID == "" {
 			return RotationOperation{}, ErrRotationNotFound
 		}
-		req.ExpectedSessionID = active.ID
+		req.ExpectedSessionID = activeID
 	}
 	if err := ctx.Err(); err != nil {
 		return RotationOperation{}, err
 	}
-	return e.ScheduleRotation(req)
+	op, err := e.ScheduleRotation(req)
+	if omittedExpected && errors.Is(err, ErrRotationStale) {
+		if prior, lookupErr := sm.Rotation(req.RequestID); lookupErr == nil && sameQueueRotation(prior, req) {
+			return prior, nil
+		}
+	}
+	return op, err
 }
 
 func (s *APIServer) handleLocalQueueRotate(w http.ResponseWriter, r *http.Request) {
@@ -111,7 +131,9 @@ func (s *APIServer) registerFleetRotate(mux *http.ServeMux, c *queueCenter, loca
 			return
 		}
 		if req.Instance == local {
-			s.serveLocalRotation(w, r, req.queueRotateRequest)
+			ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+			defer cancel()
+			s.serveLocalRotation(w, r.WithContext(ctx), req.queueRotateRequest)
 			return
 		}
 		peer := remotes[req.Instance]
@@ -132,7 +154,9 @@ func (s *APIServer) registerFleetRotate(mux *http.ServeMux, c *queueCenter, loca
 			queueHTTPError(w, 503, err)
 			return
 		}
-		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+		if ct := resp.Header.Get("Content-Type"); ct != "" {
+			w.Header().Set("Content-Type", ct)
+		}
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(body)
 	})
@@ -167,6 +191,11 @@ func (s *APIServer) registerFleetRotate(mux *http.ServeMux, c *queueCenter, loca
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != 200 && resp.StatusCode != 202 {
+			msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, queueBodyLimit))
+			if text := strings.TrimSpace(string(msg)); text != "" {
+				return op, resp.StatusCode, fmt.Errorf("rotate HTTP %d: %s", resp.StatusCode, text)
+			}
 			return op, resp.StatusCode, fmt.Errorf("rotate HTTP %d", resp.StatusCode)
 		}
 		err = json.NewDecoder(io.LimitReader(resp.Body, queueBodyLimit)).Decode(&op)

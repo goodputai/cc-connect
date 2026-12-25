@@ -254,3 +254,40 @@ func TestRotationHandoffWorkingNotice_QueuedTurn2NoLeakAndPostReplyOrder(t *test
 		t.Fatal(got)
 	}
 }
+
+func TestRotationHandoffWorkingNotice_ChannelClosedStopsWatchdog(t *testing.T) {
+	// Case 1: channelClosed races with an in-flight watchdog Send; watchdog must be
+	// cancelled and awaited synchronously BEFORE partial assistant text is emitted.
+	_, p, as, s := watchRelay(t, true)
+	as.events <- Event{Type: EventText, Content: "partial-body"}
+	select {
+	case <-p.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("notice not started")
+	}
+	close(as.events)
+	select {
+	case <-p.cancelled:
+	case <-time.After(3 * time.Second):
+		close(p.block)
+		t.Fatal("channelClosed did not cancel watchdog before emitting partial output")
+	}
+	time.Sleep(20 * time.Millisecond)
+	early := rotSentContains(&p.rotPlatform, "partial-body")
+	close(p.block)
+	rotWait(t, func() bool { return !s.Busy() })
+	got := strings.Join(p.getSent(), "|")
+	if early || strings.Count(got, "still processing") != 1 || strings.Index(got, "partial-body") < strings.Index(got, "still processing") {
+		t.Fatalf("unexpected send order on channelClosed: early=%v sent=%q", early, got)
+	}
+
+	// Case 2: channelClosed before watchdog delay elapses suppresses any late notice.
+	_, p, as, s = watchRelay(t, false)
+	as.events <- Event{Type: EventText, Content: "early-partial"}
+	close(as.events)
+	rotWait(t, func() bool { return !s.Busy() })
+	time.Sleep(120 * time.Millisecond)
+	if rotSentContains(&p.rotPlatform, "still processing") || !rotSentContains(&p.rotPlatform, "early-partial") {
+		t.Fatalf("late watchdog notice leaked after channelClosed: %v", p.getSent())
+	}
+}

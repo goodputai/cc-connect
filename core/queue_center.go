@@ -1521,6 +1521,14 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 		// A replayed running receipt bypasses the queued lane halt check.
 		if halted, err := c.halt(snapshot.SessionKey); err != nil || halted {
 			c.mu.Lock()
+			if it := c.items[snapshot.ID]; it != nil && it.Status == queueStatusRunning && it.StartedAt == nil && it.Attempt == snapshot.Attempt {
+				next, now := it.clone(), c.now()
+				next.Status, next.DispatchedAt, next.CoalescedCompletions = queueStatusQueued, nil, nil
+				next.note(now, queueStatusQueued, "wake rotate halted")
+				if err := c.commitLocked("wake rotate halted", next); err != nil {
+					slog.Error("queue wake rotate requeue not persisted", "item_id", it.ID, "error", err)
+				}
+			}
 			delete(c.inflight, snapshot.ID)
 			c.mu.Unlock()
 			return
@@ -1531,7 +1539,7 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 			rotCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			op, status, err := c.rotateTarget(rotCtx, target, "wake-rot-"+snapshot.ID, snapshot.Prompt)
 			cancel()
-			if err == nil && (status == 200 || status == 202) {
+			if err == nil && ((status == http.StatusOK && op.Status == "SWITCHED") || (status == http.StatusAccepted && op.Status == "SCHEDULED")) {
 				c.mu.Lock()
 				delete(c.inflight, snapshot.ID)
 				if it := c.items[snapshot.ID]; it != nil && it.Status == queueStatusRunning && it.Attempt == snapshot.Attempt {
@@ -1548,9 +1556,15 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 				c.signal()
 				return
 			}
-			reason = fmt.Sprintf("HTTP %d", status)
 			if err != nil {
 				reason = strings.Join(strings.Fields(err.Error()), " ")
+			} else if status == http.StatusOK || status == http.StatusAccepted {
+				reason = fmt.Sprintf("HTTP %d status=%s", status, op.Status)
+				if msg := strings.Join(strings.Fields(op.Error), " "); msg != "" {
+					reason += " " + msg
+				}
+			} else {
+				reason = fmt.Sprintf("HTTP %d", status)
 			}
 		}
 		header := fmt.Sprintf("【远程轮换已降级为当前会话回醒｜原因：%s】\n\n", reason)

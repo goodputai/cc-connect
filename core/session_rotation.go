@@ -383,6 +383,21 @@ func (sm *SessionManager) KeyForSession(id string) string {
 	return ""
 }
 
+// ResolveRotationTarget atomically reads scope, any prior operation for request,
+// and the current active session ID under a single read lock.
+func (sm *SessionManager) ResolveRotationTarget(key, request string) (scope string, prior RotationOperation, hasPrior bool, activeID string) {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	scope = sm.RotationScope()
+	if op := sm.rotations[request]; op != nil {
+		return scope, *op, true, ""
+	}
+	if s := sm.sessions[sm.activeSession[key]]; s != nil && !s.Retired {
+		activeID = s.ID
+	}
+	return scope, RotationOperation{}, false, activeID
+}
+
 // RotationScope prevents equal local IDs in two workspace stores from matching.
 func (sm *SessionManager) RotationScope() string {
 	material := sm.storePath

@@ -9,7 +9,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -152,6 +154,8 @@ func TestFleetRotate_ErrorPropagation(t *testing.T) {
 		{404, func(r *fleetRotateRequest) { r.Project = "unknown" }},
 		{404, func(r *fleetRotateRequest) { r.SessionKey = "unknown" }},
 		{409, func(r *fleetRotateRequest) { r.ExpectedSessionID = "wrong" }},
+		{409, func(r *fleetRotateRequest) { r.ExpectedScope = "stale-scope" }},
+		{409, func(r *fleetRotateRequest) { r.ExpectedSessionID = e.sessions.LookupActive(relayKey).ID; r.ExpectedScope = "stale-scope" }},
 		{400, func(r *fleetRotateRequest) { r.Handoff = " " }},
 		{400, func(r *fleetRotateRequest) { r.Handoff = strings.Repeat("a", 65537) }},
 		{400, func(r *fleetRotateRequest) { r.RequestID = "" }},
@@ -162,8 +166,130 @@ func TestFleetRotate_ErrorPropagation(t *testing.T) {
 		postRotation(t, url+"/v1/fleet/rotate", req, tc.status)
 	}
 	postRotation(t, url+"/v1/queue/items", queueEnqueueRequest{IdempotencyKey: "invalid", WakeSourceRotate: true, Instance: "local", Project: "rotation", SessionKey: relayKey, Prompt: "work"}, 400)
+	// Explicit matching expected_scope succeeds.
+	validScopeReq := fleetRequest("remote")
+	validScopeReq.RequestID = "valid-scope"
+	validScopeReq.ExpectedScope = e.sessions.RotationScope()
+	if op := postRotation(t, url+"/v1/fleet/rotate", validScopeReq, 200); op.Status != "SWITCHED" {
+		t.Fatal(op)
+	}
+	// Unknown fields and trailing JSON must be rejected with 400.
+	baseRaw, err := json.Marshal(fleetRequest("remote"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{
+		`{"unknown_field":true,` + string(baseRaw[1:]),
+		string(baseRaw) + `{"extra":1}`,
+		string(baseRaw) + ` 123`,
+	} {
+		resp, err := http.Post(url+"/v1/fleet/rotate", "application/json", strings.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 400 {
+			t.Fatalf("expected 400 for payload %q, got %d", raw, resp.StatusCode)
+		}
+	}
 	node.Stop()
 	postRotation(t, url+"/v1/fleet/rotate", fleetRequest("remote"), 503)
+}
+
+func TestFleetRotate_ConcurrentOmittedExpectedID_NoSpurious409(t *testing.T) {
+	e, _, _ := relayEngine(t, "")
+	url, _, _ := relayFleet(t, e, e)
+	endpoint := url + "/v1/fleet/rotate"
+	for round := 0; round < 10; round++ {
+		req := fleetRequest("local")
+		req.RequestID = fmt.Sprintf("concurrent-omit-%d", round)
+		req.ExpectedSessionID = ""
+		body, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		type outcome struct {
+			status int
+			op     RotationOperation
+			body   string
+			err    error
+		}
+		results := make([]outcome, 2)
+		var wg sync.WaitGroup
+		for i := range results {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				resp, err := http.Post(endpoint, "application/json", bytes.NewReader(body))
+				if err != nil {
+					results[idx].err = err
+					return
+				}
+				defer resp.Body.Close()
+				raw, _ := io.ReadAll(resp.Body)
+				results[idx].status = resp.StatusCode
+				results[idx].body = string(raw)
+				_ = json.Unmarshal(raw, &results[idx].op)
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		for i, res := range results {
+			if res.err != nil || (res.status != 200 && res.status != 202) || res.op.TargetID == "" {
+				t.Fatalf("round %d goroutine %d failed: %+v", round, i, res)
+			}
+		}
+		if results[0].op.TargetID != results[1].op.TargetID {
+			t.Fatalf("round %d mismatched targets: %q vs %q", round, results[0].op.TargetID, results[1].op.TargetID)
+		}
+		rotWait(t, func() bool {
+			s := e.sessions.LookupActive(relayKey)
+			return s != nil && s.ID == results[0].op.TargetID && !s.Busy()
+		})
+	}
+}
+
+func TestQueueWakeSourceRotate_Remote409ErrorBodyPropagatesToFallbackHeader(t *testing.T) {
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/x/sessions/rotate" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"error":"source session or rotation changed"}`))
+	}))
+	defer remote.Close()
+	local, _, _ := relayEngine(t, "")
+	center := &APIServer{engines: map[string]*Engine{"rotation": local}}
+	addr := relayAddress(t)
+	if err := center.StartQueueCenter(QueueCenterConfig{
+		Address:  addr,
+		Instance: "local",
+		Peers:    []QueuePeerConfig{{Name: "remote", URL: remote.URL}},
+	}, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(center.Stop)
+
+	e, wake := relayReceipt(t, t.TempDir())
+	e.c.rotateTarget = func(ctx context.Context, _ queueSource, id, prompt string) (RotationOperation, int, error) {
+		return center.queueCenter.rotateTarget(ctx, queueSource{Instance: "remote", Project: "rotation", SessionKey: relayKey}, id, prompt)
+	}
+	e.c.step(t.Context())
+	if len(e.sent) != 2 {
+		t.Fatalf("expected fallback startTurn, got %d turns", len(e.sent))
+	}
+	firstLine, _, _ := strings.Cut(e.sent[1].Prompt, "\n")
+	if !strings.HasPrefix(firstLine, "【远程轮换已降级为当前会话回醒｜原因：") || !strings.Contains(firstLine, "source session or rotation changed") {
+		t.Fatalf("fallback header missing remote 409 error text: %q", firstLine)
+	}
+	if !strings.HasSuffix(e.sent[1].Prompt, wake.Prompt) {
+		t.Fatalf("fallback prompt lost original body: %q", e.sent[1].Prompt)
+	}
 }
 
 func withRotateWake(req *queueEnqueueRequest) { withWake(req); req.WakeSourceRotate = true }
@@ -198,7 +324,11 @@ func TestQueueWakeSourceRotate_SuccessFallbackCrashHaltAndMultiAttempt(t *testin
 					if status == 0 {
 						return RotationOperation{}, 0, context.DeadlineExceeded
 					}
-					return RotationOperation{RequestID: id, TargetID: "fresh", Status: "SWITCHED"}, status, nil
+					opStatus := "SWITCHED"
+					if status == 202 {
+						opStatus = "SCHEDULED"
+					}
+					return RotationOperation{RequestID: id, TargetID: "fresh", Status: opStatus}, status, nil
 				}
 			}
 			e.c.step(t.Context())
@@ -212,6 +342,73 @@ func TestQueueWakeSourceRotate_SuccessFallbackCrashHaltAndMultiAttempt(t *testin
 			}
 		})
 	}
+	t.Run("non-success status on 200 or 202 falls back", func(t *testing.T) {
+		for _, tc := range []struct {
+			httpStatus int
+			opStatus   string
+			opErr      string
+		}{
+			{200, "FAILED", "prepare fresh session: boom"},
+			{200, "CANCELLED", "process restarted"},
+			{200, "SUPERSEDED", ""},
+			{200, "", ""},
+			{200, "SCHEDULED", ""},
+			{202, "SWITCHED", ""},
+			{202, "FAILED", "async fail"},
+		} {
+			e, wake := relayReceipt(t, t.TempDir())
+			e.c.rotateTarget = func(_ context.Context, _ queueSource, id, _ string) (RotationOperation, int, error) {
+				return RotationOperation{RequestID: id, TargetID: "fresh", Status: tc.opStatus, Error: tc.opErr}, tc.httpStatus, nil
+			}
+			e.c.step(t.Context())
+			got := e.c.lookup(wake.ID)
+			if got.Status == queueStatusDone || got.Result == queueResultDelivered {
+				t.Fatalf("case %+v wrongly marked delivered: %+v", tc, got)
+			}
+			if len(e.sent) != 2 {
+				t.Fatalf("case %+v did not fall back to startTurn: %+v", tc, e.sent)
+			}
+			firstLine, _, _ := strings.Cut(e.sent[1].Prompt, "\n")
+			if !strings.HasPrefix(firstLine, "【远程轮换已降级为当前会话回醒｜原因：") ||
+				(tc.opStatus != "" && !strings.Contains(firstLine, tc.opStatus)) ||
+				(tc.opErr != "" && !strings.Contains(firstLine, tc.opErr)) {
+				t.Fatalf("case %+v bad fallback header: %q", tc, firstLine)
+			}
+		}
+	})
+	t.Run("replayed running wake rotate halted requeues past dispatch timeout", func(t *testing.T) {
+		dir := t.TempDir()
+		e, wake := relayReceipt(t, dir)
+		e.c.spawn = func(func()) {} // crash after running record, before dispatch completes
+		e.c.step(t.Context())
+		if e.status(wake.ID) != queueStatusRunning {
+			t.Fatal("expected running after crash")
+		}
+		r := newQCEnv(t, dir)
+		r.halted[qcSrcKey] = true
+		r.c.step(t.Context())
+		got := r.c.lookup(wake.ID)
+		if got.Status != queueStatusQueued || got.DispatchedAt != nil || got.Executor == nil || r.c.inflight[wake.ID] || len(r.sent) != 0 {
+			t.Fatalf("halted replayed wake rotate must requeue cleanly: %+v", got)
+		}
+		// Advance past 5m queueDispatchTimeout while still halted: must NOT fail as dispatch_failed.
+		r.advance(queueDispatchTimeout + time.Minute)
+		r.c.step(t.Context())
+		got = r.c.lookup(wake.ID)
+		if got.Status != queueStatusQueued || got.Executor == nil || got.LastError != "" {
+			t.Fatalf("halted wake rotate failed after dispatch timeout: %+v", got)
+		}
+		// Unhalt and verify normal delivery succeeds.
+		r.halted[qcSrcKey] = false
+		r.c.rotateTarget = func(_ context.Context, _ queueSource, id, _ string) (RotationOperation, int, error) {
+			return RotationOperation{RequestID: id, TargetID: "fresh", Status: "SWITCHED"}, 200, nil
+		}
+		r.c.step(t.Context())
+		got = r.c.lookup(wake.ID)
+		if got.Status != queueStatusDone || got.Result != queueResultDelivered {
+			t.Fatalf("unhalted wake rotate failed to deliver: %+v", got)
+		}
+	})
 	t.Run("crash replay and halt", func(t *testing.T) {
 		dir := t.TempDir()
 		e, wake := relayReceipt(t, dir)
@@ -277,7 +474,7 @@ func TestQueueWakeSourceRotate_SuccessFallbackCrashHaltAndMultiAttempt(t *testin
 		var ids []string
 		e.c.rotateTarget = func(_ context.Context, _ queueSource, id, _ string) (RotationOperation, int, error) {
 			ids = append(ids, id)
-			return RotationOperation{RequestID: id}, 200, nil
+			return RotationOperation{RequestID: id, Status: "SWITCHED"}, 200, nil
 		}
 		e.c.step(t.Context())
 		e.c.step(t.Context())
@@ -291,7 +488,7 @@ func TestQueueWakeSourceRotate_SuccessFallbackCrashHaltAndMultiAttempt(t *testin
 			if _, _, err := e.c.cancel(wake.ID, "cancel"); err != nil {
 				t.Fatal(err)
 			}
-			return RotationOperation{RequestID: id}, 200, nil
+			return RotationOperation{RequestID: id, Status: "SWITCHED"}, 200, nil
 		}
 		e.c.step(t.Context())
 		if e.status(wake.ID) != queueStatusCancelled || e.c.inflight[wake.ID] {
