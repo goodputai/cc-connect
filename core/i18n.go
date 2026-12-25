@@ -500,6 +500,8 @@ const (
 	MsgAutoRotateSwitched     MsgKey = "auto_rotate_switched"
 	MsgContextWarning         MsgKey = "context_warning"
 	MsgContextBrake           MsgKey = "context_brake"
+	MsgRotationSwitchedLazy   MsgKey = "rotation_switched_lazy"
+	MsgRotationHandoffWorking MsgKey = "rotation_handoff_working"
 	MsgRotationSwitched       MsgKey = "rotation_switched"
 	MsgAgentHistoryRecovered  MsgKey = "agent_history_recovered"
 	MsgRotationFailed         MsgKey = "rotation_failed"
@@ -3306,6 +3308,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "已達上下文上限，請安全完成目前步驟，立即總結進展與待辦。",
 		LangJapanese:           "上限に達しました。現在の手順を安全に終え、残りの作業を要約してください。",
 		LangSpanish:            "Contexto al límite. Termina el paso actual de forma segura y resume las tareas pendientes.",
+	},
+	MsgRotationSwitchedLazy: {
+		LangEnglish:            "Session switched to %s. The handoff will be included with your next message.",
+		LangChinese:            "已切换到新会话 %s，下一条消息将带上交接内容。",
+		LangTraditionalChinese: "已切換到新會話 %s，下一則訊息將帶上交接內容。",
+		LangJapanese:           "セッションを %s に切り替えました。次のメッセージに引き継ぎ内容を添えます。",
+		LangSpanish:            "Sesión cambiada a %s. El traspaso se incluirá con tu próximo mensaje.",
+	},
+	MsgRotationHandoffWorking: {
+		LangEnglish:            "Session %s is still processing the handoff.",
+		LangChinese:            "新会话 %s 仍在处理交接，请稍候。",
+		LangTraditionalChinese: "新會話 %s 仍在處理交接，請稍候。",
+		LangJapanese:           "セッション %s は引き継ぎを処理中です。",
+		LangSpanish:            "La sesión %s sigue procesando el traspaso.",
 	},
 	MsgRotationSwitched: {
 		LangEnglish:            "Session switched to %s; processing the handoff.",

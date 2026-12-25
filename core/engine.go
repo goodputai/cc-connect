@@ -359,6 +359,7 @@ type Engine struct {
 
 	rotationLifecycle     map[string]int
 	rotationGeneration    map[string]uint64
+	handoffWorkingDelayNs atomic.Int64
 	rotationMu            sync.Mutex
 	rotationWorkers       map[string]bool
 	rotationAlert         func(sessionKey, text string)
@@ -815,6 +816,7 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 		pendingRestartTimeout: defaultPendingRestartTimeout,
 	}
 
+	e.handoffWorkingDelayNs.Store(int64(45 * time.Second))
 	if ag != nil {
 		e.sessions.InvalidateForAgent(ag.Name())
 	}
@@ -3988,7 +3990,7 @@ func (e *Engine) processInteractiveMessageWithOutcome(p Platform, msg *Message, 
 	}
 	session.setQueueTurn(turnStart, msg.UserID, msg.queueItemID, stallAfter)
 	first := session.FirstInput()
-	if first != nil && first.AutoHandoff && first.State == "in_flight" {
+	if first.isPrefixHandoff() && first.State == "in_flight" {
 		// Startup may already have persisted the backend ID before Send.
 		first.State = "pending"
 		if session.HasAssistantHistory() {
@@ -4000,8 +4002,8 @@ func (e *Engine) processInteractiveMessageWithOutcome(p Platform, msg *Message, 
 		}
 	}
 	// Goals are persisted and may be echoed by status or resume notices.
-	// Leave an automatic prefix pending for the next ordinary input.
-	if msg.goalObjective && first != nil && first.AutoHandoff {
+	// Leave a lazy or automatic prefix pending for the next ordinary input.
+	if msg.goalObjective && first.isPrefixHandoff() {
 		first = nil
 	}
 	if first != nil && first.State != "accepted" {
@@ -4009,7 +4011,7 @@ func (e *Engine) processInteractiveMessageWithOutcome(p Platform, msg *Message, 
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRotationUncertain))
 			return
 		}
-		if !first.AutoHandoff && msg.rotationState == nil {
+		if !first.isPrefixHandoff() && msg.rotationState == nil {
 			cp := *msg
 			cp.Content = first.Text + "\n\n" + msg.Content
 			msg = &cp
@@ -4153,7 +4155,7 @@ func (e *Engine) processInteractiveMessageWithOutcome(p Platform, msg *Message, 
 
 	promptContent := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
 	claimFirst := first != nil && first.State == "pending"
-	if claimFirst && first.AutoHandoff {
+	if claimFirst && first.isPrefixHandoff() {
 		promptContent = first.Text + "\n\n" + promptContent
 	}
 
@@ -4222,7 +4224,7 @@ func (e *Engine) processInteractiveMessageWithOutcome(p Platform, msg *Message, 
 
 	marker := restartMarker
 	restartMarker = ""
-	turnErr = e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, interactiveTurnTracking{queueTurn: msg.queueTurn, restartMarker: marker, recoveryInput: newHistoryRecoveryInput(msg.goalObjective, promptContent, msg.Images, msg.Files), firstTurnSucceeded: &firstTurnSucceeded})
+	turnErr = e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, interactiveTurnTracking{rotationHandoff: msg.rotationState != nil, queueTurn: msg.queueTurn, restartMarker: marker, recoveryInput: newHistoryRecoveryInput(msg.goalObjective, promptContent, msg.Images, msg.Files), firstTurnSucceeded: &firstTurnSucceeded})
 	if elapsed := time.Since(sendStart); elapsed >= slowAgentSend {
 		slog.Warn("slow agent send", "elapsed", elapsed, "session", msg.SessionKey, "content_len", len(msg.Content))
 	}
@@ -5341,7 +5343,47 @@ var agentErrorHandlers = []agentErrorHandler{
 	{"Session not found", MsgSessionNotFound},
 }
 
+func (e *Engine) SetHandoffWorkingDelayForTest(d time.Duration) {
+	e.handoffWorkingDelayNs.Store(int64(d))
+}
+
+func (e *Engine) handoffWorkingDelay() time.Duration {
+	return time.Duration(e.handoffWorkingDelayNs.Load())
+}
+
+// Join any in-flight notice before publishing output or reusing this loop for queued input.
+func (e *Engine) watchHandoff(initialPlatform Platform, initialReply any, initialSessionID string) func() {
+	delay := e.handoffWorkingDelay()
+	if delay <= 0 || initialPlatform == nil {
+		return func() {}
+	}
+	watchCtx, watchCancel := context.WithCancel(e.ctx)
+	done := make(chan struct{})
+	var visibleSent atomic.Bool
+	var stopOnce sync.Once
+	go func() {
+		defer close(done)
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-watchCtx.Done():
+			return
+		case <-timer.C:
+			if watchCtx.Err() != nil || !visibleSent.CompareAndSwap(false, true) {
+				return
+			}
+			sendCtx, sendCancel := context.WithTimeout(watchCtx, 10*time.Second)
+			defer sendCancel()
+			if err := initialPlatform.Send(sendCtx, initialReply, e.i18n.Tf(MsgRotationHandoffWorking, initialSessionID)); err != nil {
+				slog.Warn("rotation handoff working notice failed", "session", initialSessionID, "error", err)
+			}
+		}
+	}()
+	return func() { stopOnce.Do(func() { visibleSent.Store(true); watchCancel(); <-done }) }
+}
+
 type interactiveTurnTracking struct {
+	rotationHandoff    bool
 	queueTurn          *queueTurnObservation
 	restartMarker      string
 	recoveryInput      *historyRecoveryInput
@@ -5446,6 +5488,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		replyAgent = e.agent
 	}
 	initialPlatform, initialReply := state.platform, state.replyCtx
+	state.mu.Unlock()
+	stopWatchdog := func() {}
+	if turn.rotationHandoff {
+		stopWatchdog = e.watchHandoff(initialPlatform, initialReply, session.ID)
+		defer stopWatchdog()
+	}
 	cardPlatform := initialPlatform
 	workspaceRenderer := func(content string) string {
 		return e.renderOutgoingContentForWorkspace(initialPlatform, content, workspaceDir)
@@ -5469,11 +5517,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	}()
 	unconfirmedPreviewSegment := false
 	sendWorkspace := func(p Platform, replyCtx any, content string) {
+		stopWatchdog()
 		if err := e.sendWithErrorForWorkspace(p, replyCtx, content, workspaceDir); err != nil {
 			recordTurnSendErr(err)
 		}
 	}
 	sendWorkspaceWithError := func(p Platform, replyCtx any, content string) error {
+		stopWatchdog()
 		err := e.sendWithErrorForWorkspace(p, replyCtx, content, workspaceDir)
 		recordTurnSendErr(err)
 		return err
@@ -5495,7 +5545,6 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	}
 	sp := newStreamPreview(e.streamPreview, initialPlatform, initialReply, e.ctx, workspaceRenderer)
 	cp := newCompactProgressWriter(e.ctx, initialPlatform, initialReply, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
-	state.mu.Unlock()
 
 	// A queued turn or a recovered attempt starts with fresh display state.
 	// The caller owns the logical turn and its tool-step budget.
@@ -5539,6 +5588,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		if replyContent == "" {
 			replyContent = e.i18n.T(MsgStarting)
 		}
+		stopWatchdog()
 		e.send(initialPlatform, initialReply, replyContent)
 	}
 
@@ -5585,10 +5635,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				mailbox: pushes, backend: turnBackend, session: session, sessions: sessions,
 				agentName: replyAgent.Name(), resumeID: turnBackend.CurrentSessionID(),
 			}) {
+				stopWatchdog()
 				e.reply(req.platform, req.replyCtx, e.i18n.T(MsgPushUnavailable))
 				continue
 			}
 			defer e.topicDeliveryFinished(state)
+			stopWatchdog()
 			cp.Finalize(ProgressCardStateFailed)
 			sp.discard()
 			notice := e.i18n.T(MsgExecutionStopped)
@@ -5627,6 +5679,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 			slog.Error("foreground turn stalled with a pending session switch; ending turn so the switch can converge",
 				"session_key", sessionKey, "stall_timeout", stallTimeout, "elapsed", time.Since(turnStart))
+			stopWatchdog()
 			cp.Finalize(ProgressCardStateFailed)
 			sp.discard()
 			state.mu.Lock()
@@ -5651,6 +5704,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.mu.Lock()
 				p := state.platform
 				state.mu.Unlock()
+				stopWatchdog()
 				e.reply(p, replyCtx, "没能开始，请重发。")
 				return
 			}
@@ -5681,6 +5735,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if turnBackend == nil || !turnBackend.Alive() {
 					e.cleanupInteractiveState(sessionKey, state)
 				}
+				stopWatchdog()
 				e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
 				return
 			}
@@ -5693,6 +5748,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		case <-idleCh:
 			slog.Error("agent session idle timeout: no events for too long, killing session",
 				"session_key", sessionKey, "timeout", e.eventIdleTimeout, "elapsed", time.Since(turnStart))
+			stopWatchdog()
 			cp.Finalize(ProgressCardStateFailed)
 			sp.discard()
 			state.mu.Lock()
@@ -5706,6 +5762,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			elapsed := time.Since(turnStart)
 			slog.Warn("agent turn exceeded max_turn_time: sending stop signal, will force-kill if needed",
 				"session_key", sessionKey, "max_turn_time", e.maxTurnTime, "elapsed", elapsed)
+			stopWatchdog()
 			cp.Finalize(ProgressCardStateFailed)
 			sp.discard()
 			state.mu.Lock()
@@ -5817,6 +5874,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Goal lifecycle notices are their own short message; they never
 			// belong to the turn's reply text and do not end the turn.
 			if strings.TrimSpace(event.Content) != "" {
+				stopWatchdog()
 				e.send(p, replyCtx, event.Content)
 			}
 		case EventThinking:
@@ -5839,6 +5897,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if cardMessageID == nil {
 					card := buildResolvedRichCard(CardStatusThinking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 					if starter, ok := p.(PreviewStarter); ok {
+						stopWatchdog()
 						handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 						if err != nil {
 							slog.Debug("rich card: failed to create initial thinking card", "platform", p.Name(), "error", err)
@@ -5848,6 +5907,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 				} else if updater, ok := p.(MessageUpdater); ok {
 					card := buildResolvedRichCard(CardStatusThinking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
+					stopWatchdog()
 					if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 						slog.Debug("rich card: failed to update thinking card", "platform", p.Name(), "error", err)
 					}
@@ -5885,6 +5945,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// --- StreamingCard path ---
 				if streamCard != nil && !streamCard.Failed() {
 					cardThinkingText = truncateIf(event.Content, e.display.ThinkingMaxLen)
+					stopWatchdog()
 					_ = streamCard.Update(e.ctx, buildCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
 					continue // skip original independent message sending
 				}
@@ -5913,6 +5974,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				preview := truncateIf(event.Content, e.display.ThinkingMaxLen)
 				thinkingMsg := fmt.Sprintf(e.i18n.T(MsgThinking), preview)
+				if cp.enabled && !cp.failed {
+					stopWatchdog()
+				}
 				if !cp.AppendEvent(ProgressEntryThinking, preview, "", thinkingMsg) {
 					sendWorkspace(p, replyCtx, thinkingMsg)
 				}
@@ -5928,6 +5992,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// The first N calls are allowed. The N+1 event stops the turn
 			// before any platform updates for that tool.
 			if toolLimit > 0 && toolCount > toolLimit {
+				stopWatchdog()
 				slog.Warn("agent turn exceeded tool step limit", "project", e.name, "session_key", sessionKey,
 					"tool_steps", toolCount, "limit", toolLimit, "turn_id", turnEvent.id)
 				resumeID := event.SessionID
@@ -5989,6 +6054,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if cardMessageID == nil {
 					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 					if starter, ok := p.(PreviewStarter); ok {
+						stopWatchdog()
 						handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 						if err != nil {
 							slog.Debug("rich card: failed to create initial tool card", "platform", p.Name(), "error", err)
@@ -5998,6 +6064,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 				} else if updater, ok := p.(MessageUpdater); ok {
 					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
+					stopWatchdog()
 					if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 						slog.Debug("rich card: failed to update tool card", "platform", p.Name(), "error", err)
 					}
@@ -6056,6 +6123,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						Name:  event.ToolName,
 						Input: formattedInput,
 					})
+					stopWatchdog()
 					_ = streamCard.Update(e.ctx, buildCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
 					continue // skip original independent message sending
 				}
@@ -6104,6 +6172,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// tool_max_len applies uniformly to progress_style=card, matching
 				// the rich-card path. event.ToolInput itself is left untouched.
 				cardToolInput := truncateIf(toolInput, e.display.ToolMaxLen)
+				if cp.enabled && !cp.failed {
+					stopWatchdog()
+				}
 				if !cp.AppendEvent(ProgressEntryToolUse, cardToolInput, event.ToolName, toolMsg) {
 					for _, chunk := range SplitMessageCodeFenceAware(toolMsg, maxPlatformMessageLen) {
 						sendWorkspace(p, replyCtx, chunk)
@@ -6126,6 +6197,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						if cardMessageID == nil {
 							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 							if starter, ok := p.(PreviewStarter); ok {
+								stopWatchdog()
 								handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 								if err != nil {
 									slog.Debug("rich card: failed to create tool-result card", "platform", p.Name(), "error", err)
@@ -6135,6 +6207,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							}
 						} else if updater, ok := p.(MessageUpdater); ok {
 							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
+							stopWatchdog()
 							if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 								slog.Debug("rich card: failed to update tool-result card", "platform", p.Name(), "error", err)
 							}
@@ -6150,8 +6223,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						ExitCode: event.ToolExitCode,
 						Success:  event.ToolSuccess,
 					}
+					if cp.enabled && !cp.failed {
+						stopWatchdog()
+					}
 					if !cp.AppendStructured(entry, resultMsg) {
 						if !SuppressStandaloneToolResultEvent(p) {
+							stopWatchdog()
 							e.sendRaw(p, replyCtx, resultMsg)
 						}
 					}
@@ -6185,6 +6262,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						} else {
 							cardAnswerText.WriteString(content)
 						}
+						stopWatchdog()
 						_ = streamCard.Update(e.ctx, buildCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
 					}
 					handledByStreamCard = true
@@ -6195,6 +6273,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							if cardMessageID == nil && !silentHold {
 								card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 								if starter, ok := p.(PreviewStarter); ok {
+									stopWatchdog()
 									handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 									if err != nil {
 										slog.Debug("rich card: failed to create initial text card", "platform", p.Name(), "error", err)
@@ -6219,6 +6298,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							if cardMessageID == nil {
 								card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 								if starter, ok := p.(PreviewStarter); ok {
+									stopWatchdog()
 									handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 									if err != nil {
 										slog.Debug("rich card: failed to create deferred text card", "platform", p.Name(), "error", err)
@@ -6243,6 +6323,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 								streamed := false
 								if hasStreamer {
 									streamBody := resolveRichCardMarkdown(partialText, false)
+									stopWatchdog()
 									if err := streamer.StreamRichCardText(e.ctx, cardMessageID, streamBody); err == nil {
 										lastRichCardUpdate = time.Now()
 										lastRichCardLen = len(partialText)
@@ -6254,6 +6335,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 								if !streamed {
 									card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, turnBackend, state.workspaceDir))
 									if updater, ok := p.(MessageUpdater); ok {
+										stopWatchdog()
 										if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err == nil {
 											lastRichCardUpdate = time.Now()
 											lastRichCardLen = len(partialText)
@@ -6266,6 +6348,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						}
 					} else {
 						if !silentHold && sp.canPreview() {
+							stopWatchdog()
 							if releasedNow {
 								sp.appendText(peekSegment) // flush all held chunks at once
 							} else {
@@ -6356,6 +6439,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			default:
 			}
 			state.mu.Unlock()
+			stopWatchdog()
 			if rejected.platform != nil {
 				e.reply(rejected.platform, rejected.replyCtx, e.i18n.T(MsgPushUnavailable))
 			}
@@ -6419,6 +6503,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				)
 				continue
 			}
+			stopWatchdog()
 			monitor.cancel()
 			defer e.topicDeliveryFinished(state)
 			state.mu.Lock()
@@ -7075,6 +7160,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						"session_key", sessionKey, "session", session.ID, "error", event.Error)
 					prompt := input.handoff(session.GetHistory(historyRecoveryEntries+1), strings.Join(textParts, ""))
 					notice := e.i18n.T(MsgAgentHistoryRecovered)
+					stopWatchdog()
 					cp.Finalize(ProgressCardStateFailed)
 					sp.discard()
 					if hasRichCard && cardMessageID != nil {
@@ -7126,6 +7212,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					slog.Warn("failed to replace rejected agent history", "session_key", sessionKey, "error", err)
 				}
 			}
+			stopWatchdog()
 			cp.Finalize(ProgressCardStateFailed)
 			sp.discard()
 			state.mu.Lock()

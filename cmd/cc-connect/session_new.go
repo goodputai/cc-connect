@@ -27,15 +27,30 @@ type sessionNewOptions struct {
 }
 
 func parseSessionNew(args []string) (sessionNewOptions, error) {
+	return parseRotationArgs(args, nil)
+}
+
+func parseRotationArgs(args []string, fleet *queueRotateOptions) (sessionNewOptions, error) {
 	var opts sessionNewOptions
+	project, session := os.Getenv("CC_PROJECT"), os.Getenv("CC_SESSION_KEY")
 	fs := flag.NewFlagSet("session new", flag.ContinueOnError)
+	if fleet != nil {
+		project, session = "", ""
+		fs = flag.NewFlagSet("queue rotate", flag.ContinueOnError)
+		fs.StringVar(&fleet.center, "center", os.Getenv("CCQ_CENTER"), "queue center HTTP(S) origin")
+		fs.StringVar(&fleet.instance, "instance", "", "target instance")
+		fs.StringVar(&opts.Request.ExpectedSessionID, "expected-session-id", "", "expected session ID")
+		fs.StringVar(&opts.Request.RequestID, "request-id", "", "idempotency key")
+	} else {
+		fs.StringVar(&opts.DataDir, "data-dir", "", "data directory")
+	}
+	fs.BoolVar(&opts.Request.Lazy, "lazy", false, "wait for the next input before starting the handoff")
 	fs.SetOutput(io.Discard)
 	var file, prompt string
-	fs.StringVar(&opts.Request.Project, "p", os.Getenv("CC_PROJECT"), "project")
-	fs.StringVar(&opts.Request.Project, "project", os.Getenv("CC_PROJECT"), "project")
-	fs.StringVar(&opts.Request.SessionKey, "s", os.Getenv("CC_SESSION_KEY"), "session key")
-	fs.StringVar(&opts.Request.SessionKey, "session", os.Getenv("CC_SESSION_KEY"), "session key")
-	fs.StringVar(&opts.DataDir, "data-dir", "", "data directory")
+	fs.StringVar(&opts.Request.Project, "p", project, "project")
+	fs.StringVar(&opts.Request.Project, "project", project, "project")
+	fs.StringVar(&opts.Request.SessionKey, "s", session, "session key")
+	fs.StringVar(&opts.Request.SessionKey, "session", session, "session key")
 	fs.StringVar(&opts.Request.Name, "name", "", "new session name")
 	fs.StringVar(&file, "handoff", "", "UTF-8 handoff file")
 	fs.StringVar(&prompt, "prompt", "", "first input")
@@ -77,13 +92,19 @@ func parseSessionNew(args []string) (sessionNewOptions, error) {
 	if strings.TrimSpace(prompt) == "" || len(prompt) > 65536 || !utf8.ValidString(prompt) {
 		return opts, fmt.Errorf("handoff must be nonempty UTF-8, at most 64 KiB")
 	}
+	if fleet != nil && (strings.TrimSpace(fleet.instance) == "" || strings.TrimSpace(opts.Request.Project) == "" || strings.TrimSpace(opts.Request.SessionKey) == "") {
+		return opts, fmt.Errorf("--instance, --project and --session required")
+	}
 	if opts.Request.SessionKey == "" {
 		return opts, fmt.Errorf("session key required (-s or CC_SESSION_KEY)")
 	}
 	opts.Request.Handoff = prompt
-	if opts.Request.Project == os.Getenv("CC_PROJECT") && opts.Request.SessionKey == os.Getenv("CC_SESSION_KEY") && resolveSocketPath(opts.DataDir) == resolveSocketPath("") {
+	if fleet == nil && opts.Request.Project == os.Getenv("CC_PROJECT") && opts.Request.SessionKey == os.Getenv("CC_SESSION_KEY") && resolveSocketPath(opts.DataDir) == resolveSocketPath("") {
 		opts.Request.ExpectedSessionID = os.Getenv("CC_SESSION_ID")
 		opts.Request.ExpectedScope = os.Getenv("CC_SESSION_SCOPE")
+	}
+	if opts.Request.RequestID != "" {
+		return opts, nil
 	}
 	id := make([]byte, 16)
 	if _, err := rand.Read(id); err != nil {
@@ -153,7 +174,7 @@ func requestSessionNew(opts sessionNewOptions) (core.RotationOperation, error) {
 
 func runSession(args []string) {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		fmt.Println("Usage: cc-connect session new (--handoff FILE | --prompt TEXT) [-p PROJECT] [-s KEY] [--data-dir DIR] [--name NAME] [--json]")
+		fmt.Println("Usage: cc-connect session new (--handoff FILE | --prompt TEXT) [-p PROJECT] [-s KEY] [--data-dir DIR] [--name NAME] [--lazy] [--json]")
 		return
 	}
 	if args[0] != "new" {

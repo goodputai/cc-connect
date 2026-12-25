@@ -68,6 +68,10 @@ func newQueueCommandClient(center string) (*queueCommandClient, error) {
 }
 
 func (c *queueCommandClient) call(method, path string, payload any) (json.RawMessage, error) {
+	return c.callPath(method, "/v1/queue/"+path, payload)
+}
+
+func (c *queueCommandClient) callPath(method, path string, payload any) (json.RawMessage, error) {
 	var data []byte
 	var err error
 	if payload != nil {
@@ -75,7 +79,7 @@ func (c *queueCommandClient) call(method, path string, payload any) (json.RawMes
 			return nil, err
 		}
 	}
-	req, err := http.NewRequest(method, c.origin+"/v1/queue/"+path, bytes.NewReader(data))
+	req, err := http.NewRequest(method, c.origin+path, bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
@@ -120,13 +124,57 @@ func runQueue(args []string) {
 	}
 }
 
+type queueRotateOptions struct{ center, instance string }
+
+func newQueueRotateClient(center string) (*queueCommandClient, error) {
+	c, err := newQueueCommandClient(center)
+	if err != nil {
+		return nil, err
+	}
+	c.http.Timeout = 50 * time.Second
+	return c, nil
+}
+
+func queueRotateCommand(args []string, out io.Writer) error {
+	var fleet queueRotateOptions
+	opts, err := parseRotationArgs(args, &fleet)
+	if err != nil {
+		return err
+	}
+	client, err := newQueueRotateClient(fleet.center)
+	if err != nil {
+		return err
+	}
+	payload := struct {
+		Instance string `json:"instance"`
+		core.RotateRequest
+	}{fleet.instance, opts.Request}
+	raw, err := client.callPath(http.MethodPost, "/v1/fleet/rotate", payload)
+	if err != nil {
+		return err
+	}
+	if opts.JSON {
+		_, err = fmt.Fprintln(out, string(raw))
+		return err
+	}
+	var op core.RotationOperation
+	if err = json.Unmarshal(raw, &op); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(out, "%s target=%s request_id=%s\n", op.Status, op.TargetID, op.RequestID)
+	return err
+}
+
 func queueCommand(args []string, out io.Writer) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(out, "Usage: cc-connect queue add|move|cancel|due|list|bottleneck|dag|trains|precheck [flags]")
+		fmt.Fprintln(out, "Usage: cc-connect queue rotate|add|move|cancel|due|list|bottleneck|dag|trains|precheck [flags]")
 		fmt.Fprintln(out, "       cc-connect queue cancel <q_ID> --reason <reason> [--center URL] [--board BOARD]")
 		return nil
 	}
 	cmd := args[0]
+	if cmd == "rotate" {
+		return queueRotateCommand(args[1:], out)
+	}
 	f := flag.NewFlagSet("cc-connect queue "+cmd, flag.ContinueOnError)
 	board := f.String("board", "", "board name (A, B or DH)")
 	center := f.String("center", os.Getenv("CCQ_CENTER"), "queue center HTTP(S) origin")
