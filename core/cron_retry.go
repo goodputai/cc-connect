@@ -57,12 +57,44 @@ func parseCronRetry(backoff, window string) (cronRetryPolicy, error) {
 }
 
 // Immutable once committed. A zero NextAt releases the item to the normal
-// scheduler but retains the budget if connectivity flaps before dispatch.
+// scheduler and pauses the offline retry budget clock so healthy lane wait
+// time is not charged against cron_retry_window if connectivity flaps again
+// before dispatch.
 type cronRetryState struct {
-	StartedAt time.Time `json:"started_at"`
-	Deadline  time.Time `json:"deadline"`
-	NextAt    time.Time `json:"next_at"`
-	Attempts  int       `json:"attempts"`
+	StartedAt        time.Time     `json:"started_at"`
+	EpisodeStartedAt time.Time     `json:"episode_started_at,omitempty"`
+	Deadline         time.Time     `json:"deadline"`
+	NextAt           time.Time     `json:"next_at"`
+	Attempts         int           `json:"attempts"`
+	EpisodeAttempts  int           `json:"episode_attempts,omitempty"`
+	OfflineSpent     time.Duration `json:"offline_spent,omitempty"`
+}
+
+// normalizedActive returns a value copy with legacy active JSON fields
+// (written by older binaries without EpisodeStartedAt/EpisodeAttempts)
+// normalized. Never mutates a committed *cronRetryState in place.
+func (s cronRetryState) normalizedActive() cronRetryState {
+	if s.OfflineSpent < 0 {
+		s.OfflineSpent = 0
+	}
+	if s.EpisodeStartedAt.IsZero() {
+		s.EpisodeStartedAt = s.StartedAt
+		s.EpisodeAttempts = s.Attempts
+	}
+	return s
+}
+
+func (s cronRetryState) totalOffline(now time.Time) time.Duration {
+	norm := s.normalizedActive()
+	elapsed := now.Sub(norm.EpisodeStartedAt)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	return norm.OfflineSpent + elapsed
+}
+
+func (c *queueCenter) maxTotalCronAttempts() int {
+	return len(c.cronRetry.backoff) * 2
 }
 
 func (it *queueItem) waitingForProbe() bool {
@@ -96,14 +128,44 @@ func (c *queueCenter) deferOfflineCron(it *queueItem, views map[string]queueView
 		}
 	}
 	now := c.now()
-	state := cronRetryState{StartedAt: now, Deadline: now.Add(c.cronRetry.window)}
-	if it.CronRetry != nil {
+	maxTotal := c.maxTotalCronAttempts()
+	firstDelay := c.cronRetry.backoff[0]
+	var state cronRetryState
+	var remaining time.Duration
+	if it.CronRetry == nil {
+		state = cronRetryState{StartedAt: now, EpisodeStartedAt: now, Deadline: now.Add(c.cronRetry.window)}
+		remaining = c.cronRetry.window
+	} else {
 		state = *it.CronRetry
+		if !state.NextAt.IsZero() {
+			return false
+		}
+		if state.OfflineSpent < 0 {
+			state.OfflineSpent = 0
+		}
+		if !state.Deadline.IsZero() {
+			remaining = state.Deadline.Sub(now)
+			if remaining > c.cronRetry.window {
+				remaining = c.cronRetry.window
+			}
+			if remaining > 0 {
+				state.OfflineSpent = c.cronRetry.window - remaining
+			}
+		} else {
+			remaining = c.cronRetry.window - state.OfflineSpent
+		}
+		state.EpisodeStartedAt = now
+		state.EpisodeAttempts = 0
+		state.Deadline = now.Add(remaining)
 	}
-	if state.Attempts >= len(c.cronRetry.backoff) || !now.Before(state.Deadline) {
+	if state.Attempts >= maxTotal || remaining <= firstDelay {
+		if it.CronRetry != nil {
+			it.note(now, it.Status, fmt.Sprintf("cron retry budget exhausted: attempts=%d/%d offline_spent=%s remaining=%s",
+				state.Attempts, maxTotal, state.OfflineSpent.Round(time.Millisecond), max(remaining, 0).Round(time.Millisecond)))
+		}
 		return false
 	}
-	state.NextAt = now.Add(c.cronRetry.backoff[state.Attempts])
+	state.NextAt = now.Add(firstDelay)
 	it.CronRetry = &state
 	return true
 }
@@ -113,6 +175,7 @@ func (c *queueCenter) deferOfflineCron(it *queueItem, views map[string]queueView
 // enqueue request (whose context ends as soon as the HTTP response is sent).
 func (c *queueCenter) claimCronProbeLocked(ctx context.Context, it *queueItem, now time.Time) func() {
 	state := it.CronRetry
+	norm := state.normalizedActive()
 	if ctx.Err() != nil || c.cronProbes[it.ID] != nil ||
 		(now.Before(state.NextAt) && now.Before(state.Deadline)) {
 		return nil
@@ -127,7 +190,7 @@ func (c *queueCenter) claimCronProbeLocked(ctx context.Context, it *queueItem, n
 		halted, haltErr := c.isItemGroupHalted(it)
 		remaining := state.Deadline.Sub(c.now())
 		if ctx.Err() == nil && !halted && haltErr == nil && remaining > 0 &&
-			state.Attempts < len(c.cronRetry.backoff) && c.probeCron != nil {
+			norm.Attempts < c.maxTotalCronAttempts() && norm.EpisodeAttempts < len(c.cronRetry.backoff) && c.probeCron != nil {
 			if remaining > queueHTTPTimeout {
 				remaining = queueHTTPTimeout
 			}
@@ -176,8 +239,9 @@ func cronProbeSummary(targets []queueSource, views map[string]queueView) string 
 
 func (c *queueCenter) applyCronProbeLocked(it *queueItem, views map[string]queueView, halted bool, haltErr error) error {
 	next := it.clone()
-	state := *it.CronRetry
+	state := it.CronRetry.normalizedActive()
 	now := c.now()
+	totalOffline := state.totalOffline(now)
 	targets := it.fallbackCandidates()
 	// failedItem clears Executor. Preserve the original route even if the
 	// very first probe aborts or all targets remain offline.
@@ -200,17 +264,23 @@ func (c *queueCenter) applyCronProbeLocked(it *queueItem, views map[string]queue
 	var events []queueFallbackEvent
 	if views != nil {
 		state.Attempts++
+		state.EpisodeAttempts++
 		// All I/O is complete. Re-check stop markers and prefer the primary
 		// regardless of which peer replied first.
 		idx, skipped, _, _, err := c.selectFallbackTarget(it, views, false)
 		events = skipped
-		next.note(now, next.Status, fmt.Sprintf("cron probe #%d elapsed=%s %s", state.Attempts, now.Sub(state.StartedAt).Round(time.Millisecond), cronProbeSummary(targets, views)))
+		next.note(now, next.Status, fmt.Sprintf("cron probe #%d elapsed=%s %s", state.Attempts, totalOffline.Round(time.Millisecond), cronProbeSummary(targets, views)))
 		switch {
 		case err != nil:
 			return abort(err.Error())
 		case idx >= 0:
 			target := targets[idx]
+			alreadyFallback := idx > 0 && it.FallbackIndex == idx && it.Executor != nil && *it.Executor == target && it.FallbackAlert != ""
+			state.OfflineSpent = totalOffline
 			state.NextAt = time.Time{}
+			state.Deadline = time.Time{}
+			state.EpisodeStartedAt = time.Time{}
+			state.EpisodeAttempts = 0
 			next.CronRetry = &state
 			next.assign(&target)
 			if next.lane() != it.lane() {
@@ -220,21 +290,22 @@ func (c *queueCenter) applyCronProbeLocked(it *queueItem, views map[string]queue
 			// All prior skips are pre-dispatch offline observations. Replace
 			// them with this round's route, retaining probe details in History.
 			next.FallbackHistory = skipped
-			next.FallbackAlert = ""
-			if idx > 0 {
+			if idx == 0 {
+				next.FallbackAlert = ""
+			} else if !alreadyFallback {
 				next.FallbackAlert = formatFallbackSwitchHistoryAlert(next, skipped, target)
 			}
 			if err := c.commitLocked("cron probe recovered", next); err != nil {
 				return err
 			}
-			if idx > 0 {
+			if idx > 0 && !alreadyFallback {
 				c.emitFallbackAlertLocked(next, next.FallbackAlert, []queueSource{target}, next.Visible != nil && next.Visible.Mute)
 			}
 			c.cronRecoveredAt = time.Now()
 			c.signal()
 			return nil
-		case allCronTargetsOffline(targets, views) && state.Attempts < len(c.cronRetry.backoff) && now.Before(state.Deadline):
-			state.NextAt = now.Add(c.cronRetry.backoff[state.Attempts])
+		case allCronTargetsOffline(targets, views) && state.Attempts < c.maxTotalCronAttempts() && state.EpisodeAttempts < len(c.cronRetry.backoff) && now.Before(state.Deadline):
+			state.NextAt = now.Add(c.cronRetry.backoff[state.EpisodeAttempts])
 			next.CronRetry = &state
 			return c.commitLocked("cron probe offline", next)
 		}
@@ -246,7 +317,7 @@ func (c *queueCenter) applyCronProbeLocked(it *queueItem, views map[string]queue
 	}
 	next.FallbackHistory = events
 	reason := formatFallbackExhaustedAlert(next, next.FallbackHistory)
-	alert := fmt.Sprintf("%s (cron probes=%d elapsed=%s)", reason, state.Attempts, now.Sub(state.StartedAt).Round(time.Millisecond))
+	alert := fmt.Sprintf("%s (cron probes=%d elapsed=%s)", reason, state.Attempts, totalOffline.Round(time.Millisecond))
 	next.FallbackAlert = alert
 	next = c.failedItem(next, alert)
 	if err := c.finishLocked(next, alert); err != nil {
