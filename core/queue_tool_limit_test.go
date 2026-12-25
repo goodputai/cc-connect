@@ -69,7 +69,8 @@ func TestQueueToolStepLimitEndsOnlyActiveOrder(t *testing.T) {
 	}
 	report := awaitReport(head, "finished")
 	if report.Status != queueReportDone || report.Reason != queueReasonToolStepLimit ||
-		report.QueueReceipt != nil || !strings.Contains(report.Tail, "超步数，请把剩余执行写成令派给 codex") || turn.s.Alive() {
+		report.QueueReceipt != nil || !strings.Contains(report.Tail, "This turn stopped after exceeding 2 tool calls.") ||
+		strings.Contains(strings.ToLower(report.Tail), "codex") || turn.s.Alive() {
 		t.Fatalf("guard did not close backend and report a terminal handoff: %+v", report)
 	}
 	if item := board.c.lookup(head); item.Status != queueStatusDone || item.Result != queueResultDelivered ||
@@ -118,7 +119,7 @@ func TestIndependentReview_UnreadAppendCannotBeDelivered(t *testing.T) {
 	current := board.c.lookup(id)
 	body := queueTurnReport{
 		Status: queueReportDone, Reason: queueReasonToolStepLimit, Attempt: current.Attempt,
-		Tail:         "超步数，请把剩余执行写成令派给 codex",
+		Tail:         "This turn stopped after exceeding 2 tool calls.",
 		QueueReceipt: &queueTurnReceipt{ReadThrough: 1},
 	}
 	if code, err := board.c.report(id, "finished", body); code != http.StatusOK || err != nil {
@@ -192,15 +193,20 @@ func TestToolStepLimitScheduledOutcome(t *testing.T) {
 					}
 					select {
 					case err := <-done:
-						if !errors.Is(err, ErrToolStepLimit) || !strings.Contains(err.Error(), "超步数，请把剩余执行写成令派给 codex") {
-							t.Fatalf("scheduled turn result = %v, want explicit tool limit error", err)
+						if !errors.Is(err, ErrToolStepLimit) || !strings.Contains(err.Error(), "This turn stopped after exceeding 1 tool calls.") ||
+							strings.Contains(strings.ToLower(err.Error()), "codex") {
+							t.Fatalf("scheduled turn result = %v, want explicit tool limit error without codex handoff", err)
 						}
 					case <-time.After(5 * time.Second):
 						t.Fatal("scheduled turn did not release")
 					}
-					got := strings.Contains(strings.Join(platform.getSent(), "\n"), "超步数，请把剩余执行写成令派给 codex")
+					sent := strings.Join(platform.getSent(), "\n")
+					got := strings.Contains(sent, "This turn stopped after exceeding 1 tool calls.")
 					if got == mute {
 						t.Fatalf("chat handoff sent=%t; mute=%t", got, mute)
+					}
+					if got && strings.Contains(strings.ToLower(sent), "codex") {
+						t.Fatalf("chat handoff still references codex: %s", sent)
 					}
 				})
 			}

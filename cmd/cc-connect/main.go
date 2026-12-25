@@ -75,9 +75,6 @@ func resolveMaxToolStepsPerTurn(proj config.ProjectConfig) int {
 	if proj.MaxToolStepsPerTurn != nil {
 		return max(0, *proj.MaxToolStepsPerTurn)
 	}
-	if proj.Agent.Type == "antigravity" {
-		return 20
-	}
 	return 0
 }
 

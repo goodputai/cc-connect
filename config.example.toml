@@ -762,8 +762,8 @@ level = "info" # debug, info, warn, error
 
 [[projects]]
 name = "my-backend"
-# max_tool_steps_per_turn = 0  # Antigravity defaults to 20, others unlimited. Explicit 0 disables.
-#                               # 单回合工具调用上限：Antigravity 默认 20，其他不限，显式 0 关闭。
+# max_tool_steps_per_turn = 0  # Default 0 = unlimited for all backends; set a positive integer to limit.
+#                               # 单回合工具调用上限：所有后端默认 0（不限），显式设置正整数时生效。
 # reply_footer = false             # Master toggle for the per-turn reply footer (default: true / show)
 #                                   # 每条助手回复底部状态 footer 总开关（默认 true 显示）
 # show_context_indicator = false   # Hide the footer's first line: model · [effort ·] out/in/cw/cr · ctx % (default: true)
