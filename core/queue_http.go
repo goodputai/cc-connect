@@ -22,9 +22,13 @@ import (
 )
 
 const (
-	queuePollInterval = 2 * time.Second
-	queueHTTPTimeout  = 5 * time.Second
-	queueBodyLimit    = 1 << 20
+	queuePollInterval          = 2 * time.Second
+	queueHTTPDialTimeout       = 5 * time.Second
+	queueHTTPReadHeaderTimeout = 10 * time.Second
+	queueHTTPTimeout           = 15 * time.Second
+	queueHTTPReadTimeout       = 20 * time.Second
+	queueHTTPWriteTimeout      = 30 * time.Second
+	queueBodyLimit             = 1 << 20
 )
 
 // QueuePeerConfig identifies an executor as seen by the center.
@@ -82,6 +86,18 @@ type queueRemote struct {
 	client    *http.Client
 }
 
+func newQueueDialer() *net.Dialer {
+	return &net.Dialer{Timeout: queueHTTPDialTimeout, KeepAlive: 30 * time.Second}
+}
+
+func wrapQueueDialContext(base func(context.Context, string, string) (net.Conn, error), timeout time.Duration) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return base(dialCtx, network, addr)
+	}
+}
+
 func newQueueRemote(cfg QueuePeerConfig) (*queueRemote, error) {
 	target, err := url.Parse(cfg.URL)
 	if err != nil || target.Host == "" || (target.Scheme != "http" && target.Scheme != "https") ||
@@ -92,6 +108,8 @@ func newQueueRemote(cfg QueuePeerConfig) (*queueRemote, error) {
 	// Queue peers talk directly over the private network.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	dialer := newQueueDialer()
+	transport.DialContext = wrapQueueDialContext(dialer.DialContext, dialer.Timeout)
 	client := &http.Client{Transport: transport, Timeout: queueHTTPTimeout, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
@@ -156,13 +174,32 @@ func validateQueueListenAddress(address string) error {
 	return fmt.Errorf("queue listener IP %q is outside the permitted networks", host)
 }
 
+type queueHTTPTimeouts struct {
+	readHeader time.Duration
+	read       time.Duration
+	write      time.Duration
+	idle       time.Duration
+}
+
+var defaultQueueHTTPTimeouts = queueHTTPTimeouts{
+	readHeader: queueHTTPReadHeaderTimeout,
+	read:       queueHTTPReadTimeout,
+	write:      queueHTTPWriteTimeout,
+	idle:       time.Minute,
+}
+
 func (s *APIServer) startQueueHTTP(address string, handler http.Handler, setup func(context.Context)) (context.Context, error) {
+	ctx, _, err := s.startQueueHTTPWithTimeouts(address, handler, setup, defaultQueueHTTPTimeouts)
+	return ctx, err
+}
+
+func (s *APIServer) startQueueHTTPWithTimeouts(address string, handler http.Handler, setup func(context.Context), timeouts queueHTTPTimeouts) (context.Context, string, error) {
 	if err := validateQueueListenAddress(address); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
-		return nil, fmt.Errorf("listen on queue address: %w", err)
+		return nil, "", fmt.Errorf("listen on queue address: %w", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	server := &http.Server{
@@ -170,10 +207,10 @@ func (s *APIServer) startQueueHTTP(address string, handler http.Handler, setup f
 			w.Header().Set("Cache-Control", "no-store")
 			handler.ServeHTTP(w, r)
 		}),
-		ReadHeaderTimeout: queueHTTPTimeout,
-		ReadTimeout:       queueHTTPTimeout,
-		WriteTimeout:      2 * queueHTTPTimeout,
-		IdleTimeout:       time.Minute,
+		ReadHeaderTimeout: timeouts.readHeader,
+		ReadTimeout:       timeouts.read,
+		WriteTimeout:      timeouts.write,
+		IdleTimeout:       timeouts.idle,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 	s.queueHTTP, s.queueCancel = server, cancel
@@ -185,8 +222,9 @@ func (s *APIServer) startQueueHTTP(address string, handler http.Handler, setup f
 			slog.Error("queue HTTP server failed", "error", err)
 		}
 	}()
-	slog.Info("queue HTTP server started", "address", listener.Addr().String())
-	return ctx, nil
+	addr := listener.Addr().String()
+	slog.Info("queue HTTP server started", "address", addr)
+	return ctx, addr, nil
 }
 
 type queueFleet struct {
@@ -478,13 +516,7 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 		s.setCronQueue(&cronQueueDispatch{instance: cfg.Instance, enqueue: func(_ context.Context, req queueEnqueueRequest) (queueEnqueueResponse, int, error) {
 			return center.enqueue(req)
 		}})
-		s.queueTurns = newQueueExecutor(s, ctx, func(_ context.Context, itemID, event string, body queueTurnReport) error {
-			status, err := center.report(itemID, event, body)
-			if err != nil && status < http.StatusInternalServerError {
-				return queueReportGone{status}
-			}
-			return err
-		})
+		s.queueTurns = newQueueExecutor(s, ctx, wrapLocalQueueReport(center.report))
 	})
 	if err != nil {
 		return err
@@ -493,6 +525,16 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 	s.queueWG.Go(func() { fleet.run(ctx, center.signal) })
 	s.queueWG.Go(func() { center.run(ctx) })
 	return nil
+}
+
+func wrapLocalQueueReport(report func(itemID, event string, body queueTurnReport) (int, error)) queueTurnReporter {
+	return func(_ context.Context, itemID, event string, body queueTurnReport) error {
+		status, err := report(itemID, event, body)
+		if err != nil && isQueueReportGoneStatus(status) {
+			return queueReportGone{status}
+		}
+		return err
+	}
 }
 
 // queueNotify posts a plain notice into a local session's chat.
@@ -743,11 +785,11 @@ func (c *queueCenter) register(mux *http.ServeMux) {
 		queueJSONMaybeGzip(w, r, trains)
 	})
 	mux.HandleFunc("POST /v1/queue/dag/precheck", func(w http.ResponseWriter, r *http.Request) {
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(queuePrecheckTimeout + 5*time.Second))
 		var req queueDAGPrecheckRequest
 		if !decodeQueueJSON(w, r, &req) {
 			return
 		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(queuePrecheckTimeout + 5*time.Second))
 		report, status, err := c.dagPrecheck(r.Context(), req)
 		if err != nil {
 			fail(w, status, err)
