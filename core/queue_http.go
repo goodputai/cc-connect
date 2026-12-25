@@ -461,6 +461,7 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 		return peer.postSessionNotice(ctx, target, text)
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /x/sessions/rotate", s.handleLocalQueueRotate)
 	mux.HandleFunc("GET /v1/fleet", func(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
 		local := queueFleetNode{Instance: cfg.Instance, Reachable: true, FetchedAt: &now, Sessions: s.queueSessions(cfg.Instance)}
@@ -468,6 +469,7 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 		center.applyDepth(nodes)
 		serveQueueFleet(w, r, nodes)
 	})
+	s.registerFleetRotate(mux, center, cfg.Instance, remotes)
 	center.register(mux)
 	ctx, err := s.startQueueHTTP(cfg.Address, mux, func(ctx context.Context) {
 		// Local sessions use the same executor path as remote ones; their
@@ -527,6 +529,7 @@ func (s *APIServer) StartQueueExecutor(cfg QueueExecutorConfig) error {
 		return fmt.Errorf("queue center: %w", err)
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /x/sessions/rotate", s.handleLocalQueueRotate)
 	mux.HandleFunc("GET /x/sessions", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(queueProcessStartedHeader, processStartedAt.Format(time.RFC3339Nano))
 		queueJSONMaybeGzip(w, r, s.queueSessions(cfg.Instance))

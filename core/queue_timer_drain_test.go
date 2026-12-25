@@ -403,8 +403,14 @@ func TestQueueMinNewSessionRouteSwitch(t *testing.T) {
 	entry := qminEntry(t, x, req.ItemID)
 	side := tfNext(t, a, "PATROL")
 
-	switched := e.sessions.NewSession(key, "switched")
-	if e.sessions.LookupActive(key) != switched || switched == active {
+	// Use the real /new lifecycle. Changing only the mapping leaves the live
+	// primary backend attached to the busy owner and triggers errPushConflict.
+	e.cmdNew(p, &Message{Platform: "test", SessionKey: key, UserID: "commander", ReplyCtx: tfContext{"chat", "", "root"}}, []string{"switched"})
+	switched := e.sessions.LookupActive(key)
+	if !active.Busy() {
+		t.Fatal("switch released the side turn's primary reservation")
+	}
+	if switched == nil || switched.GetName() != "switched" || switched == active {
 		t.Fatal("active session did not switch")
 	}
 	e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: key, MessageID: "B-FIRST", Content: "B-FIRST",

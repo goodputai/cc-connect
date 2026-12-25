@@ -15,16 +15,20 @@ var (
 	ErrRotationStale    = errors.New("source session or rotation changed")
 )
 
-// FirstInput is an outbox. Manual handoffs require confirmation after an
-// interrupted delivery. An automatic prefix can be retried with real input.
+// FirstInput is an outbox. Eager handoffs require confirmation after an
+// interrupted delivery. A lazy or automatic prefix can be retried with real input.
 type FirstInput struct {
+	Lazy        bool   `json:"lazy,omitempty"`
 	AutoHandoff bool   `json:"auto_handoff,omitempty"`
 	RequestID   string `json:"request_id"`
 	Text        string `json:"text"`
 	State       string `json:"state"`
 }
 
+func (f *FirstInput) isPrefixHandoff() bool { return f != nil && (f.AutoHandoff || f.Lazy) }
+
 type RotationOperation struct {
+	Lazy        bool      `json:"lazy,omitempty"`
 	AutoHandoff bool      `json:"auto_handoff,omitempty"`
 	RequestID   string    `json:"request_id"`
 	SessionKey  string    `json:"session_key"`
@@ -133,7 +137,11 @@ func (sm *SessionManager) snapshotLocked() sessionSnapshot {
 // PrepareRotation persists the latest uncommitted request without mutating the
 // active mapping. All methods take manager before session locks.
 func (sm *SessionManager) PrepareRotation(key, expected, request, name, handoff string) (RotationOperation, error) {
-	return sm.prepareRotation(key, expected, request, name, handoff, false)
+	return sm.PrepareRotationWithLazy(key, expected, request, name, handoff, false)
+}
+
+func (sm *SessionManager) PrepareRotationWithLazy(key, expected, request, name, handoff string, lazy bool) (RotationOperation, error) {
+	return sm.prepareRotation(key, expected, request, name, handoff, false, lazy)
 }
 
 func cloneRotation(op *RotationOperation) *RotationOperation {
@@ -143,14 +151,14 @@ func cloneRotation(op *RotationOperation) *RotationOperation {
 
 // PrepareAutoRotation never supersedes an operator's scheduled switch.
 func (sm *SessionManager) PrepareAutoRotation(key, expected, request, handoff string) (RotationOperation, error) {
-	return sm.prepareRotation(key, expected, request, "", handoff, true)
+	return sm.prepareRotation(key, expected, request, "", handoff, true, false)
 }
 
-func (sm *SessionManager) prepareRotation(key, expected, request, name, handoff string, auto bool) (RotationOperation, error) {
+func (sm *SessionManager) prepareRotation(key, expected, request, name, handoff string, auto, lazy bool) (RotationOperation, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	if op := sm.rotations[request]; op != nil {
-		if op.SessionKey != key || op.SourceID != expected || op.Name != name || op.Handoff != handoff || op.AutoHandoff != auto {
+		if op.SessionKey != key || op.SourceID != expected || op.Name != name || op.Handoff != handoff || op.AutoHandoff != auto || op.Lazy != lazy {
 			return RotationOperation{}, ErrRotationStale
 		}
 		return *op, nil
@@ -180,7 +188,7 @@ func (sm *SessionManager) prepareRotation(key, expected, request, name, handoff 
 	}
 	snap.Counter++
 	op := RotationOperation{RequestID: request, SessionKey: key, SourceID: expected, TargetID: fmt.Sprintf("s%d", snap.Counter),
-		AutoHandoff: auto, Name: name, Handoff: handoff, Revision: rev, Status: "SCHEDULED", CreatedAt: time.Now()}
+		Lazy: lazy, AutoHandoff: auto, Name: name, Handoff: handoff, Revision: rev, Status: "SCHEDULED", CreatedAt: time.Now()}
 	snap.Rotations[request] = &op
 	if err := sm.writeSnapshotLocked(snap); err != nil {
 		return RotationOperation{}, err
@@ -283,7 +291,7 @@ func (sm *SessionManager) CommitRotation(op RotationOperation) (*Session, error)
 	}
 	now := time.Now()
 	fresh := &Session{busy: true, ID: op.TargetID, Name: op.Name, CreatedAt: now, UpdatedAt: now, ActiveProvider: source.ActiveProvider,
-		PendingFirstInput: &FirstInput{RequestID: op.RequestID, Text: op.Handoff, State: "pending", AutoHandoff: current.AutoHandoff}}
+		PendingFirstInput: &FirstInput{RequestID: op.RequestID, Text: op.Handoff, State: "pending", Lazy: current.Lazy, AutoHandoff: current.AutoHandoff}}
 	if current.AutoHandoff {
 		fresh.AutoRotatedFrom = op.SourceID
 	}
@@ -373,6 +381,21 @@ func (sm *SessionManager) KeyForSession(id string) string {
 		}
 	}
 	return ""
+}
+
+// ResolveRotationTarget atomically reads scope, any prior operation for request,
+// and the current active session ID under a single read lock.
+func (sm *SessionManager) ResolveRotationTarget(key, request string) (scope string, prior RotationOperation, hasPrior bool, activeID string) {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	scope = sm.RotationScope()
+	if op := sm.rotations[request]; op != nil {
+		return scope, *op, true, ""
+	}
+	if s := sm.sessions[sm.activeSession[key]]; s != nil && !s.Retired {
+		activeID = s.ID
+	}
+	return scope, RotationOperation{}, false, activeID
 }
 
 // RotationScope prevents equal local IDs in two workspace stores from matching.

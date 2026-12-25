@@ -61,6 +61,8 @@ type queueEvent struct {
 }
 
 type queueItem struct {
+	WakeRotate         bool                 `json:"wake_rotate,omitempty"`
+	Summary            string               `json:"summary,omitempty"`
 	ID                 string               `json:"id"`
 	IdempotencyKey     string               `json:"idempotency_key"`
 	Kind               string               `json:"kind"`
@@ -79,6 +81,7 @@ type queueItem struct {
 	Priority           string               `json:"priority"`
 	Prompt             string               `json:"prompt"`
 	Source             *queueSource         `json:"source,omitempty"`
+	WakeSourceRotate   bool                 `json:"wake_source_rotate,omitempty"`
 	WakeSourceOnFinish bool                 `json:"wake_source_on_finish"`
 	Coalesce           bool                 `json:"coalesce,omitempty"`
 	Visible            *queueVisible        `json:"visible,omitempty"`
@@ -206,6 +209,7 @@ type queueEnqueueRequest struct {
 	Priority           string             `json:"priority"`
 	Prompt             string             `json:"prompt"`
 	Source             *queueSource       `json:"source"`
+	WakeSourceRotate   bool               `json:"wake_source_rotate,omitempty"`
 	WakeSourceOnFinish bool               `json:"wake_source_on_finish"`
 	Coalesce           bool               `json:"coalesce,omitempty"`
 	Board              *queueBoard        `json:"board"`
@@ -289,6 +293,7 @@ type queueCenter struct {
 	cronWG                                            sync.WaitGroup
 	cronRecoveredAt                                   time.Time
 	probeInboundTarget                                func(*queueSource) (bool, error)
+	rotateTarget                                      func(context.Context, queueSource, string, string) (RotationOperation, int, error)
 	startTurn                                         queueStartTurn
 	stopTurn                                          func(context.Context, string, queueStopRequest) error
 	steerTurn                                         func(context.Context, string, queueSteerTurnRequest) (int, error)
@@ -532,7 +537,7 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 	it := &queueItem{
 		IdempotencyKey: req.IdempotencyKey, Kind: queueKindOrder,
 		NewSession: req.NewSession, Preempt: req.Preempt, Priority: queuePriority(req.Priority), Prompt: req.Prompt,
-		Source: req.Source, WakeSourceOnFinish: req.WakeSourceOnFinish, Coalesce: req.Coalesce, Visible: req.Visible,
+		Source: req.Source, WakeSourceRotate: req.WakeSourceRotate, WakeSourceOnFinish: req.WakeSourceOnFinish, Coalesce: req.Coalesce, Visible: req.Visible,
 		Title: req.Title, Line: req.Line, Batch: strings.TrimSpace(req.Batch), Due: req.Due, Owner: req.Owner, RegisteredBy: req.RegisteredBy,
 		SourceRef: req.SourceRef, WaitsOn: req.WaitsOn, Evidence: queueEvidence(nil, req.Evidence, ""),
 		Follows: req.Follows, BoardSnapshot: req.BoardSnapshot,
@@ -568,6 +573,8 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		return queueEnqueueResponse{}, http.StatusBadRequest, errors.New("unassigned items require a title")
 	case req.Preempt && it.Executor == nil:
 		return queueEnqueueResponse{}, http.StatusBadRequest, errors.New("preempt requires an executor")
+	case req.WakeSourceRotate && !req.WakeSourceOnFinish:
+		return queueEnqueueResponse{}, http.StatusBadRequest, errors.New("wake_source_rotate requires wake_source_on_finish")
 	case req.Coalesce && req.WakeSourceOnFinish:
 		return queueEnqueueResponse{}, http.StatusBadRequest, errors.New("coalesce order cannot wake source on finish")
 	case req.Coalesce && req.NewSession:
@@ -776,7 +783,11 @@ func (c *queueCenter) prepareWakeLocked(it *queueItem, src *queueSource, suffix 
 	if it.Kind == queueKindCompletion || !queueTargetValid(src) {
 		return queuePendingWake{}
 	}
-	return c.prepareCustomWakeLocked(it, src, "cb:"+it.ID+suffix, queueCompletionPrompt(it), pending)
+	wake := c.prepareCustomWakeLocked(it, src, "cb:"+it.ID+suffix, queueCompletionPrompt(it), pending)
+	if wake.receipt != nil && it.WakeSourceOnFinish && it.WakeSourceRotate {
+		wake.receipt.WakeRotate = true
+	}
+	return wake
 }
 
 func (c *queueCenter) prepareCustomWakeLocked(it *queueItem, src *queueSource, key, prompt string, pending []queuePendingWake) queuePendingWake {
@@ -1475,6 +1486,27 @@ func (c *queueCenter) persistFailedItemLocked(it *queueItem, reason string) bool
 	return true
 }
 
+func (c *queueCenter) clearUnstartedWakeRotateStopLocked(it *queueItem, attempt string) {
+	if it == nil || attempt == "" {
+		return
+	}
+	clearPreempt := it.PreemptStopAttempt == attempt && it.PreemptStopTurnID == ""
+	clearCancel := it.CancelStopPending && it.Attempt == attempt && it.TurnID == ""
+	if !clearPreempt && !clearCancel {
+		return
+	}
+	next := it.clone()
+	if clearPreempt {
+		next.PreemptStopAttempt = ""
+	}
+	if clearCancel {
+		next.CancelStopPending, next.StopRecheckAfter = false, nil
+	}
+	if err := c.commitLocked("wake rotate stopped before start", next); err != nil {
+		slog.Warn("queue wake rotate stop cleanup not persisted", "item_id", it.ID, "error", err)
+	}
+}
+
 func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 	c.mu.Lock()
 	current := c.items[snapshot.ID]
@@ -1504,6 +1536,76 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 		req.Prompt = prefix + req.Prompt
 		if req.DispatchPrompt != "" {
 			req.DispatchPrompt = prefix + req.DispatchPrompt
+		}
+	}
+	if snapshot.WakeRotate {
+		// A replayed running receipt bypasses the queued lane halt check.
+		if halted, err := c.halt(snapshot.SessionKey); err != nil || halted {
+			c.mu.Lock()
+			if it := c.items[snapshot.ID]; it != nil && it.Status == queueStatusRunning && it.StartedAt == nil && it.Attempt == snapshot.Attempt {
+				next, now := it.clone(), c.now()
+				next.Status, next.DispatchedAt, next.CoalescedCompletions = queueStatusQueued, nil, nil
+				next.note(now, queueStatusQueued, "wake rotate halted")
+				if err := c.commitLocked("wake rotate halted", next); err != nil {
+					slog.Error("queue wake rotate requeue not persisted", "item_id", it.ID, "error", err)
+				}
+			} else {
+				c.clearUnstartedWakeRotateStopLocked(it, snapshot.Attempt)
+			}
+			delete(c.inflight, snapshot.ID)
+			c.mu.Unlock()
+			c.signal()
+			return
+		}
+		reason := "rotation unavailable"
+		if c.rotateTarget != nil {
+			target := queueSource{Instance: snapshot.Instance, Project: snapshot.Project, SessionKey: snapshot.SessionKey}
+			rotCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			op, status, err := c.rotateTarget(rotCtx, target, "wake-rot-"+snapshot.ID, snapshot.Prompt)
+			cancel()
+			if err == nil && ((status == http.StatusOK && op.Status == "SWITCHED") || (status == http.StatusAccepted && op.Status == "SCHEDULED")) {
+				c.mu.Lock()
+				delete(c.inflight, snapshot.ID)
+				if it := c.items[snapshot.ID]; it != nil && it.Status == queueStatusRunning && it.StartedAt == nil && it.Attempt == snapshot.Attempt {
+					now := c.now()
+					next := it.clone()
+					next.Status, next.Result, next.FinishedAt = queueStatusDone, queueResultDelivered, &now
+					next.Summary = fmt.Sprintf("rotated lane target=%s status=%s request_id=%s", op.TargetID, op.Status, op.RequestID)
+					next.note(now, queueStatusDone, "wake rotate delivered")
+					if err := c.commitLocked("wake rotate delivered", next); err != nil {
+						slog.Error("persist wake rotation", "item", snapshot.ID, "error", err)
+					}
+				} else {
+					c.clearUnstartedWakeRotateStopLocked(it, snapshot.Attempt)
+				}
+				c.mu.Unlock()
+				c.signal()
+				return
+			}
+			if err != nil {
+				reason = strings.Join(strings.Fields(err.Error()), " ")
+			} else if status == http.StatusOK || status == http.StatusAccepted {
+				reason = fmt.Sprintf("HTTP %d status=%s", status, op.Status)
+				if msg := strings.Join(strings.Fields(op.Error), " "); msg != "" {
+					reason += " " + msg
+				}
+			} else {
+				reason = fmt.Sprintf("HTTP %d", status)
+			}
+		}
+		c.mu.Lock()
+		if it := c.items[snapshot.ID]; it == nil || it.Status != queueStatusRunning || it.StartedAt != nil || it.Attempt != snapshot.Attempt {
+			c.clearUnstartedWakeRotateStopLocked(it, snapshot.Attempt)
+			delete(c.inflight, snapshot.ID)
+			c.mu.Unlock()
+			c.signal()
+			return
+		}
+		c.mu.Unlock()
+		header := fmt.Sprintf("【远程轮换已降级为当前会话回醒｜原因：%s】\n\n", reason)
+		req.Prompt = header + req.Prompt
+		if req.DispatchPrompt != "" {
+			req.DispatchPrompt = header + req.DispatchPrompt
 		}
 	}
 	report, status, err := c.startTurn(ctx, snapshot.Instance, req)

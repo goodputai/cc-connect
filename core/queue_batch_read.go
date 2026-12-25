@@ -26,6 +26,9 @@ func (it *queueItem) coalescibleNotification() bool {
 }
 
 func (c *queueCenter) canAutoCoalesceLocked(it, pending *queueItem) bool {
+	if it.WakeRotate || pending.WakeRotate {
+		return false
+	}
 	return pending.ID != it.ID && c.queueItemDispatchableLocked(pending) &&
 		(pending.Kind == queueKindCompletion ||
 			(pending.coalescibleNotification() && !pending.hasActiveSteers() && pending.PreemptedBy == ""))

@@ -101,6 +101,7 @@ func (e *Engine) reportRotationFailure(state *interactiveState, ccKey string, op
 type FreshSessionValidator interface{ ValidateFreshSession() error }
 
 type RotateRequest struct {
+	Lazy              bool   `json:"lazy,omitempty"`
 	Project           string `json:"project"`
 	SessionKey        string `json:"session_key"`
 	ExpectedSessionID string `json:"expected_session_id"`
@@ -144,7 +145,7 @@ func (e *Engine) ScheduleRotation(req RotateRequest) (RotationOperation, error) 
 		return RotationOperation{}, ErrRotationStale
 	}
 	if prior, err := sm.Rotation(req.RequestID); err == nil {
-		if prior.AutoHandoff || prior.SessionKey != req.SessionKey || prior.SourceID != req.ExpectedSessionID || prior.Name != req.Name || prior.Handoff != req.Handoff {
+		if prior.AutoHandoff || prior.Lazy != req.Lazy || prior.SessionKey != req.SessionKey || prior.SourceID != req.ExpectedSessionID || prior.Name != req.Name || prior.Handoff != req.Handoff {
 			return RotationOperation{}, ErrRotationStale
 		}
 		return prior, nil
@@ -181,7 +182,7 @@ func (e *Engine) ScheduleRotation(req RotateRequest) (RotationOperation, error) 
 		e.rotationMu.Unlock()
 		return RotationOperation{}, ErrRotationStale
 	}
-	op, err := sm.PrepareRotation(req.SessionKey, req.ExpectedSessionID, req.RequestID, req.Name, req.Handoff)
+	op, err := sm.PrepareRotationWithLazy(req.SessionKey, req.ExpectedSessionID, req.RequestID, req.Name, req.Handoff, req.Lazy)
 	if err != nil || op.Status != "SCHEDULED" {
 		e.rotationMu.Unlock()
 		return op, err
@@ -284,7 +285,16 @@ func (e *Engine) performRotation(state *interactiveState, old *Session, sm *Sess
 	}
 	generation := e.rotationGeneration[key]
 	e.rotationMu.Unlock()
-	defer func() { e.rotationMu.Lock(); delete(e.rotationWorkers, key); e.rotationMu.Unlock(); e.topicIdle(ccKey) }()
+	var lazyFresh *Session
+	defer func() {
+		e.rotationMu.Lock()
+		delete(e.rotationWorkers, key)
+		e.rotationMu.Unlock()
+		if lazyFresh != nil {
+			e.releaseRotationReservation(lazyFresh, sm, key)
+		}
+		e.topicIdle(ccKey)
+	}()
 	fail := func(err error) (bool, error) {
 		if saveErr := sm.FinishRotation(op.RequestID, "FAILED", err.Error()); saveErr != nil {
 			slog.Error("rotation failure receipt", "error", saveErr)
@@ -327,23 +337,30 @@ func (e *Engine) performRotation(state *interactiveState, old *Session, sm *Sess
 	if e.ctx.Err() != nil {
 		return fail(e.ctx.Err())
 	}
-	// Startup is preparatory: no input is sent and the old durable mapping stays intact.
-	e.sessionSpawnMu.Lock()
-	restoreActiveProviderFromSession(agent, old)
-	if injector, ok := agent.(PlatformPromptInjector); ok {
-		prompt := ""
-		if provider, ok := p.(FormattingInstructionProvider); ok {
-			prompt = provider.FormattingInstructions()
+	var candidate AgentSession
+	if !op.Lazy {
+		// Startup is preparatory: no input is sent and the old durable mapping stays intact.
+		e.sessionSpawnMu.Lock()
+		restoreActiveProviderFromSession(agent, old)
+		if injector, ok := agent.(PlatformPromptInjector); ok {
+			prompt := ""
+			if provider, ok := p.(FormattingInstructionProvider); ok {
+				prompt = provider.FormattingInstructions()
+			}
+			injector.SetPlatformPrompt(prompt)
 		}
-		injector.SetPlatformPrompt(prompt)
-	}
-	e.injectRotationEnv(agent, ccKey, op.TargetID, sm.RotationScope())
-	candidate, err := agent.StartSession(e.ctx, "")
-	e.sessionSpawnMu.Unlock()
-	if err != nil {
-		return fail(fmt.Errorf("prepare fresh session: %w", err))
+		e.injectRotationEnv(agent, ccKey, op.TargetID, sm.RotationScope())
+		var err error
+		candidate, err = agent.StartSession(e.ctx, "")
+		e.sessionSpawnMu.Unlock()
+		if err != nil {
+			return fail(fmt.Errorf("prepare fresh session: %w", err))
+		}
 	}
 	discard := func() {
+		if candidate == nil {
+			return
+		}
 		if err := candidate.Close(); err != nil {
 			slog.Warn("close unused rotation candidate", "error", err)
 		}
@@ -353,7 +370,7 @@ func (e *Engine) performRotation(state *interactiveState, old *Session, sm *Sess
 		discard()
 		return false, nil
 	} // latest registration wins
-	if err = e.closeRotationSource(oldAS, op.RequestID); err != nil {
+	if err := e.closeRotationSource(oldAS, op.RequestID); err != nil {
 		discard()
 		return fail(err)
 	}
@@ -369,6 +386,18 @@ func (e *Engine) performRotation(state *interactiveState, old *Session, sm *Sess
 		e.rotationMu.Unlock()
 		discard()
 		return fail(err)
+	}
+	if op.Lazy {
+		newState := &interactiveState{agent: agent, platform: p, replyCtx: rc, workspaceDir: workspace, rotationRecovery: true, eventsNeedResync: true, logicalSessionID: fresh.ID, rotationRouteKey: ccKey}
+		e.publishRotationState(key, state, newState)
+		e.rotationMu.Unlock()
+		lazyFresh = fresh
+		if p != nil && rc != nil {
+			if err := p.Send(e.ctx, rc, e.i18n.Tf(MsgRotationSwitchedLazy, fresh.ID)); err != nil {
+				slog.Warn("lazy rotation notice failed", "request_id", op.RequestID, "error", err)
+			}
+		}
+		return true, nil
 	}
 	if id := candidate.CurrentSessionID(); id != "" {
 		fresh.SetAgentSessionID(id, agent.Name())

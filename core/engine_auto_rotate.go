@@ -420,7 +420,7 @@ func (e *Engine) commitAutoRotation(sm *SessionManager, old *Session, state *int
 // the handoff. Keep its stored user text separate from the recovery prompt.
 func (e *Engine) queuedPrompt(session *Session, q queuedMessage) (string, bool) {
 	prompt := e.buildSenderPrompt(q.content, q.userID, q.userName, q.msgPlatform, q.msgSessionKey, q.channelKey)
-	if first := session.FirstInput(); !q.goalObjective && first != nil && first.AutoHandoff && first.State == "pending" {
+	if first := session.FirstInput(); !q.goalObjective && first.isPrefixHandoff() && first.State == "pending" {
 		return first.Text + "\n\n" + prompt, true
 	}
 	return prompt, false
@@ -448,7 +448,7 @@ func (sm *SessionManager) finishFirstInput(session *Session, sendErr error) erro
 	receipt := "accepted"
 	if sendErr != nil {
 		receipt = "uncertain"
-		if first.AutoHandoff {
+		if first.isPrefixHandoff() {
 			receipt = "pending"
 		}
 	}

@@ -68,8 +68,8 @@ func rotationsFingerprint(rotations map[string]*RotationOperation) [32]byte {
 	h := sha256.New()
 	for _, k := range keys {
 		op := rotations[k]
-		fmt.Fprintf(h, "%q|%q|%q|%q|%q|%q|%d|%d|%q|%q|%d|%t\n", k, op.RequestID, op.SessionKey, op.SourceID, op.TargetID, op.Name,
-			len(op.Handoff), op.Revision, op.Status, op.Error, op.CreatedAt.UnixNano(), op.AutoHandoff)
+		fmt.Fprintf(h, "%q|%q|%q|%q|%q|%q|%d|%d|%q|%q|%d|%t|%t\n", k, op.RequestID, op.SessionKey, op.SourceID, op.TargetID, op.Name,
+			len(op.Handoff), op.Revision, op.Status, op.Error, op.CreatedAt.UnixNano(), op.AutoHandoff, op.Lazy)
 	}
 	var sum [32]byte
 	copy(sum[:], h.Sum(nil))
