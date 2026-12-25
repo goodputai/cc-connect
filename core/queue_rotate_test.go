@@ -252,6 +252,80 @@ func TestFleetRotate_ConcurrentOmittedExpectedID_NoSpurious409(t *testing.T) {
 	}
 }
 
+func TestFleetRotate_LocalBoundedTimeoutAndCanceledReturns503(t *testing.T) {
+	e, a, _ := relayEngine(t, "")
+	gate := make(chan struct{})
+	a.candidateGate, a.gateFirst = gate, true
+	s := &APIServer{engines: map[string]*Engine{"rotation": e}}
+	c, err := newQueueCenter(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	s.registerFleetRotate(mux, c, "local", nil)
+
+	// 1) Local POST /v1/fleet/rotate with slow StartSession and short deadline ctx must return 503 promptly.
+	req := fleetRequest("local")
+	req.Lazy = false
+	req.RequestID = "local-slow-timeout"
+	body, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	rec := httptest.NewRecorder()
+	httpReq := httptest.NewRequest(http.MethodPost, "/v1/fleet/rotate", bytes.NewReader(body)).WithContext(shortCtx)
+	start := time.Now()
+	mux.ServeHTTP(rec, httpReq)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on local deadline exceeded, got %d body=%q", rec.Code, rec.Body.String())
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("local timeout did not return promptly: %v", elapsed)
+	}
+
+	// Release gate and wait for background rotation & eager first turn to drain cleanly (zero goroutine leak).
+	close(gate)
+	rotWait(t, func() bool { return a.at(0) != nil && len(a.at(0).sent()) == 1 })
+	a.at(0).events <- Event{Type: EventResult, Done: true, Content: "ok"}
+	rotWait(t, func() bool {
+		s := e.sessions.LookupActive(relayKey)
+		e.rotationMu.Lock()
+		workers := len(e.rotationWorkers)
+		e.rotationMu.Unlock()
+		return s != nil && !s.Busy() && workers == 0
+	})
+
+	// 2) Pre-canceled ctx on local POST /v1/fleet/rotate must return 503 (not 500) without rotating.
+	beforeID := e.sessions.LookupActive(relayKey).ID
+	req2 := fleetRequest("local")
+	req2.RequestID = "local-pre-canceled"
+	body2, err := json.Marshal(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canceledCtx, cancelNow := context.WithCancel(t.Context())
+	cancelNow()
+	rec2 := httptest.NewRecorder()
+	httpReq2 := httptest.NewRequest(http.MethodPost, "/v1/fleet/rotate", bytes.NewReader(body2)).WithContext(canceledCtx)
+	mux.ServeHTTP(rec2, httpReq2)
+	if rec2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on pre-canceled local fleet rotate, got %d body=%q", rec2.Code, rec2.Body.String())
+	}
+	if afterID := e.sessions.LookupActive(relayKey).ID; afterID != beforeID {
+		t.Fatalf("pre-canceled request rotated session from %s to %s", beforeID, afterID)
+	}
+
+	// 3) Pre-canceled ctx on /x/sessions/rotate (serveLocalRotation) also returns 503 (not 500).
+	rec3 := httptest.NewRecorder()
+	httpReq3 := httptest.NewRequest(http.MethodPost, "/x/sessions/rotate", bytes.NewReader(body2)).WithContext(canceledCtx)
+	s.handleLocalQueueRotate(rec3, httpReq3)
+	if rec3.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on pre-canceled /x/sessions/rotate, got %d body=%q", rec3.Code, rec3.Body.String())
+	}
+}
+
 func TestQueueWakeSourceRotate_Remote409ErrorBodyPropagatesToFallbackHeader(t *testing.T) {
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/x/sessions/rotate" {
@@ -491,8 +565,146 @@ func TestQueueWakeSourceRotate_SuccessFallbackCrashHaltAndMultiAttempt(t *testin
 			return RotationOperation{RequestID: id, Status: "SWITCHED"}, 200, nil
 		}
 		e.c.step(t.Context())
-		if e.status(wake.ID) != queueStatusCancelled || e.c.inflight[wake.ID] {
-			t.Fatal("cancel overwritten or inflight leaked")
+		got := e.c.lookup(wake.ID)
+		if got.Status != queueStatusCancelled || got.CancelStopPending || got.StopRecheckAfter != nil || e.c.inflight[wake.ID] {
+			t.Fatalf("cancel overwritten, stale stop flags, or inflight leaked: %+v", got)
+		}
+	})
+	t.Run("cancel during rotateTarget failure aborts startTurn and clears stop flags", func(t *testing.T) {
+		e, wake := relayReceipt(t, t.TempDir())
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan struct{})
+		e.c.spawn = func(f func()) {
+			go func() {
+				defer close(done)
+				f()
+			}()
+		}
+		e.c.rotateTarget = func(_ context.Context, _ queueSource, _ string, _ string) (RotationOperation, int, error) {
+			close(entered)
+			<-release
+			return RotationOperation{}, http.StatusServiceUnavailable, errors.New("executor unreachable")
+		}
+		e.c.step(t.Context())
+		<-entered
+		if _, _, err := e.c.cancel(wake.ID, "cancelled during rotate"); err != nil {
+			t.Fatal(err)
+		}
+		if mid := e.c.lookup(wake.ID); !mid.CancelStopPending {
+			t.Fatalf("expected CancelStopPending before rotate returns, got %+v", mid)
+		}
+		follow := e.mustEnqueue("follow-after-cancel", func(req *queueEnqueueRequest) {
+			req.SessionKey = qcSrcKey
+		})
+		close(release)
+		<-done
+
+		e.mu.Lock()
+		sentCount := len(e.sent)
+		e.mu.Unlock()
+		if sentCount != 1 {
+			t.Fatalf("cancelled wake rotate must not call startTurn, got %d turns", sentCount)
+		}
+		got := e.c.lookup(wake.ID)
+		e.c.mu.Lock()
+		stillInflight := e.c.inflight[wake.ID]
+		e.c.mu.Unlock()
+		if got.Status != queueStatusCancelled || got.CancelStopPending || got.StopRecheckAfter != nil || stillInflight {
+			t.Fatalf("stale cancel state or inflight leaked: %+v inflight=%v", got, stillInflight)
+		}
+		// Lane must be immediately unblocked for the follow-up order.
+		e.c.spawn = func(f func()) { f() }
+		e.c.step(t.Context())
+		if ids := e.sentIDs(); len(ids) != 2 || ids[1] != follow {
+			t.Fatalf("follow-up order on same lane blocked after cancel: sent=%v want %s", ids, follow)
+		}
+	})
+	t.Run("preempt during rotateTarget failure aborts startTurn and clears PreemptStopAttempt", func(t *testing.T) {
+		e, wake := relayReceipt(t, t.TempDir())
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan struct{})
+		e.c.spawn = func(f func()) {
+			go func() {
+				defer close(done)
+				f()
+			}()
+		}
+		e.c.rotateTarget = func(_ context.Context, _ queueSource, _ string, _ string) (RotationOperation, int, error) {
+			close(entered)
+			<-release
+			return RotationOperation{}, http.StatusServiceUnavailable, errors.New("executor timeout")
+		}
+		e.c.step(t.Context())
+		<-entered
+		highOrder := e.mustEnqueue("high-priority-takeover", func(req *queueEnqueueRequest) {
+			req.SessionKey = qcSrcKey
+			req.Priority = "P0"
+		})
+		preemptCompletion(t, e, wake.ID, highOrder)
+		if mid := e.c.lookup(wake.ID); mid.Status != queueStatusQueued || mid.PreemptStopAttempt == "" || mid.PreemptedBy != highOrder {
+			t.Fatalf("expected queued preempted wake before rotate returns, got %+v", mid)
+		}
+		close(release)
+		<-done
+
+		e.mu.Lock()
+		sentCount := len(e.sent)
+		e.mu.Unlock()
+		if sentCount != 1 {
+			t.Fatalf("preempted wake rotate must not call startTurn, got %d turns", sentCount)
+		}
+		got := e.c.lookup(wake.ID)
+		e.c.mu.Lock()
+		stillInflight := e.c.inflight[wake.ID]
+		e.c.mu.Unlock()
+		if got.Status != queueStatusQueued || got.PreemptStopAttempt != "" || got.PreemptedBy != highOrder || stillInflight {
+			t.Fatalf("bad post-preempt wake state: %+v inflight=%v", got, stillInflight)
+		}
+		// High-priority replacement order must dispatch immediately on the same lane.
+		e.c.spawn = func(f func()) { f() }
+		e.c.step(t.Context())
+		if ids := e.sentIDs(); len(ids) != 2 || ids[1] != highOrder {
+			t.Fatalf("replacement order did not dispatch immediately: sent=%v want %s", ids, highOrder)
+		}
+	})
+	t.Run("preempt during rotateTarget success and halt mismatch clear stale stop flags", func(t *testing.T) {
+		// 1) Preempt during rotateTarget success clears PreemptStopAttempt while preserving PreemptedBy.
+		e, wake := relayReceipt(t, t.TempDir())
+		var highOrder string
+		e.c.rotateTarget = func(_ context.Context, _ queueSource, id, _ string) (RotationOperation, int, error) {
+			highOrder = e.mustEnqueue("high-on-success", func(req *queueEnqueueRequest) {
+				req.SessionKey = qcSrcKey
+				req.Priority = "P0"
+			})
+			preemptCompletion(t, e, wake.ID, highOrder)
+			return RotationOperation{RequestID: id, TargetID: "fresh", Status: "SWITCHED"}, 200, nil
+		}
+		e.c.step(t.Context())
+		got := e.c.lookup(wake.ID)
+		if got.Status != queueStatusQueued || got.PreemptStopAttempt != "" || got.PreemptedBy != highOrder || e.c.inflight[wake.ID] {
+			t.Fatalf("preempt during rotateTarget success left dirty state: %+v", got)
+		}
+		// 2) Cancel during dispatch's lock-free c.halt mismatch clears CancelStopPending and StopRecheckAfter.
+		e2, wake2 := relayReceipt(t, t.TempDir())
+		haltCalls := 0
+		e2.c.halt = func(k string) (bool, error) {
+			if k == qcSrcKey {
+				haltCalls++
+				if haltCalls == 2 {
+					if _, _, err := e2.c.cancel(wake2.ID, "cancelled during halt check"); err != nil {
+						t.Fatal(err)
+					}
+					return true, nil
+				}
+			}
+			return false, nil
+		}
+		e2.c.step(t.Context())
+		got2 := e2.c.lookup(wake2.ID)
+		if haltCalls != 2 || got2.Status != queueStatusCancelled || got2.CancelStopPending || got2.StopRecheckAfter != nil || e2.c.inflight[wake2.ID] {
+			t.Fatalf("cancel during halt mismatch left dirty state: calls=%d %+v", haltCalls, got2)
 		}
 	})
 	t.Run("coalescing and restart", func(t *testing.T) {

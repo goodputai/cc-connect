@@ -90,13 +90,45 @@ func (s *APIServer) handleLocalQueueRotate(w http.ResponseWriter, r *http.Reques
 	s.serveLocalRotation(w, r, req.queueRotateRequest)
 }
 
+func (s *APIServer) rotateLocalBounded(ctx context.Context, req queueRotateRequest) (RotationOperation, int, error) {
+	if err := ctx.Err(); err != nil {
+		return RotationOperation{}, http.StatusServiceUnavailable, err
+	}
+	// ScheduleRotation owns its worker after registration. Bound the caller's wait as for a remote peer.
+	type result struct {
+		op  RotationOperation
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		op, err := s.rotateLocalSession(ctx, req)
+		done <- result{op, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return RotationOperation{}, http.StatusServiceUnavailable, ctx.Err()
+	case res := <-done:
+		if res.err != nil {
+			if errors.Is(res.err, context.DeadlineExceeded) || errors.Is(res.err, context.Canceled) {
+				return RotationOperation{}, http.StatusServiceUnavailable, res.err
+			}
+			return res.op, 0, res.err
+		}
+		return res.op, rotationHTTPStatus(res.op), nil
+	}
+}
+
 func (s *APIServer) serveLocalRotation(w http.ResponseWriter, r *http.Request, req queueRotateRequest) {
-	op, err := s.rotateLocalSession(r.Context(), req)
+	op, status, err := s.rotateLocalBounded(r.Context(), req)
 	if err != nil {
+		if status == http.StatusServiceUnavailable {
+			queueHTTPError(w, status, err)
+			return
+		}
 		rotationAPIError(w, err)
 		return
 	}
-	apiJSON(w, rotationHTTPStatus(op), op)
+	apiJSON(w, status, op)
 }
 
 func rotationHTTPStatus(op RotationOperation) int {
@@ -164,22 +196,7 @@ func (s *APIServer) registerFleetRotate(mux *http.ServeMux, c *queueCenter, loca
 		req := queueRotateRequest{Project: target.Project, SessionKey: target.SessionKey, RequestID: id, Handoff: handoff}
 		var op RotationOperation
 		if target.Instance == local {
-			// ScheduleRotation owns its worker after registration. Bound the caller's wait as for a remote peer.
-			type result struct {
-				op  RotationOperation
-				err error
-			}
-			done := make(chan result, 1)
-			go func() { op, err := s.rotateLocalSession(ctx, req); done <- result{op, err} }()
-			select {
-			case <-ctx.Done():
-				return op, 503, ctx.Err()
-			case res := <-done:
-				if res.err != nil {
-					return res.op, 0, res.err
-				}
-				return res.op, rotationHTTPStatus(res.op), nil
-			}
+			return s.rotateLocalBounded(ctx, req)
 		}
 		peer := remotes[target.Instance]
 		if peer == nil {

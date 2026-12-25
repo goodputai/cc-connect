@@ -1486,6 +1486,27 @@ func (c *queueCenter) persistFailedItemLocked(it *queueItem, reason string) bool
 	return true
 }
 
+func (c *queueCenter) clearUnstartedWakeRotateStopLocked(it *queueItem, attempt string) {
+	if it == nil || attempt == "" {
+		return
+	}
+	clearPreempt := it.PreemptStopAttempt == attempt && it.PreemptStopTurnID == ""
+	clearCancel := it.CancelStopPending && it.Attempt == attempt && it.TurnID == ""
+	if !clearPreempt && !clearCancel {
+		return
+	}
+	next := it.clone()
+	if clearPreempt {
+		next.PreemptStopAttempt = ""
+	}
+	if clearCancel {
+		next.CancelStopPending, next.StopRecheckAfter = false, nil
+	}
+	if err := c.commitLocked("wake rotate stopped before start", next); err != nil {
+		slog.Warn("queue wake rotate stop cleanup not persisted", "item_id", it.ID, "error", err)
+	}
+}
+
 func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 	c.mu.Lock()
 	current := c.items[snapshot.ID]
@@ -1528,9 +1549,12 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 				if err := c.commitLocked("wake rotate halted", next); err != nil {
 					slog.Error("queue wake rotate requeue not persisted", "item_id", it.ID, "error", err)
 				}
+			} else {
+				c.clearUnstartedWakeRotateStopLocked(it, snapshot.Attempt)
 			}
 			delete(c.inflight, snapshot.ID)
 			c.mu.Unlock()
+			c.signal()
 			return
 		}
 		reason := "rotation unavailable"
@@ -1542,7 +1566,7 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 			if err == nil && ((status == http.StatusOK && op.Status == "SWITCHED") || (status == http.StatusAccepted && op.Status == "SCHEDULED")) {
 				c.mu.Lock()
 				delete(c.inflight, snapshot.ID)
-				if it := c.items[snapshot.ID]; it != nil && it.Status == queueStatusRunning && it.Attempt == snapshot.Attempt {
+				if it := c.items[snapshot.ID]; it != nil && it.Status == queueStatusRunning && it.StartedAt == nil && it.Attempt == snapshot.Attempt {
 					now := c.now()
 					next := it.clone()
 					next.Status, next.Result, next.FinishedAt = queueStatusDone, queueResultDelivered, &now
@@ -1551,6 +1575,8 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 					if err := c.commitLocked("wake rotate delivered", next); err != nil {
 						slog.Error("persist wake rotation", "item", snapshot.ID, "error", err)
 					}
+				} else {
+					c.clearUnstartedWakeRotateStopLocked(it, snapshot.Attempt)
 				}
 				c.mu.Unlock()
 				c.signal()
@@ -1567,6 +1593,15 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 				reason = fmt.Sprintf("HTTP %d", status)
 			}
 		}
+		c.mu.Lock()
+		if it := c.items[snapshot.ID]; it == nil || it.Status != queueStatusRunning || it.StartedAt != nil || it.Attempt != snapshot.Attempt {
+			c.clearUnstartedWakeRotateStopLocked(it, snapshot.Attempt)
+			delete(c.inflight, snapshot.ID)
+			c.mu.Unlock()
+			c.signal()
+			return
+		}
+		c.mu.Unlock()
 		header := fmt.Sprintf("【远程轮换已降级为当前会话回醒｜原因：%s】\n\n", reason)
 		req.Prompt = header + req.Prompt
 		if req.DispatchPrompt != "" {
