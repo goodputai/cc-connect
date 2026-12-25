@@ -1523,7 +1523,8 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 		if err == nil {
 			it = c.recordPreemptStopTurnLocked(it, report.TurnID)
 			stop, claimed = c.claimTakeoverStopLocked(it)
-		} else if status >= http.StatusBadRequest && status < http.StatusInternalServerError && it.PreemptStopTurnID == "" {
+		} else if status >= http.StatusBadRequest && status < http.StatusInternalServerError &&
+			status != http.StatusRequestTimeout && it.PreemptStopTurnID == "" {
 			// Explicit rejection confirms there is no old turn to stop.
 			// Keep the attempt on an ambiguous transport or server error for fleet reconciliation.
 			next := it.clone()
@@ -1560,7 +1561,8 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 			if err := c.reconcileCancelledTurnLocked(it, "started", report); err != nil {
 				slog.Warn("queue cancelled start not persisted", "item_id", it.ID, "error", err)
 			}
-		case err != nil && status >= http.StatusBadRequest && status < http.StatusInternalServerError && it.TurnID == "":
+		case err != nil && status >= http.StatusBadRequest && status < http.StatusInternalServerError &&
+			status != http.StatusRequestTimeout && it.TurnID == "":
 			next := it.clone()
 			next.CancelStopPending, next.StopRecheckAfter = false, nil
 			if storeErr := c.commitLocked("cancelled start rejected", next); storeErr != nil {
@@ -1594,6 +1596,8 @@ func (c *queueCenter) dispatch(ctx context.Context, snapshot *queueItem) {
 		if err := c.commitLocked("executor busy or stopped", next); err != nil {
 			slog.Error("queue requeue not persisted", "item_id", it.ID, "error", err)
 		}
+	case status == http.StatusRequestEntityTooLarge:
+		c.persistFailureLocked(it, fmt.Sprintf("rejected by executor: %v", err))
 	case status == http.StatusNotFound || status == http.StatusBadRequest:
 		if it.hasFallback() {
 			handled, fbErr := c.failOrFallbackLocked(it, views, fmt.Sprintf("rejected by executor: %v", err), err.Error(), "", "")

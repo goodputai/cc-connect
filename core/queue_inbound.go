@@ -200,7 +200,8 @@ func (q *queueBotInbox) deliver(ctx context.Context, path string) error {
 				return fmt.Errorf("center returned no queue item ID")
 			}
 			order.QueueID = reply.ID
-		case res.StatusCode >= 400 && res.StatusCode < 500 && res.StatusCode != http.StatusTooManyRequests:
+		case res.StatusCode >= 400 && res.StatusCode < 500 &&
+			res.StatusCode != http.StatusRequestTimeout && res.StatusCode != http.StatusTooManyRequests:
 			payload, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
 			reason := strings.TrimSpace(string(payload))
 			var rejection struct{ Error string }

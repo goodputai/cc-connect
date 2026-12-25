@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -521,13 +523,45 @@ func (x *queueExecutor) serveTurns(w http.ResponseWriter, r *http.Request) {
 }
 
 func decodeQueueJSON(w http.ResponseWriter, r *http.Request, body any) bool {
+	path := ""
+	if r.URL != nil {
+		path = r.URL.Path
+	}
+	if r.ContentLength > queueBodyLimit {
+		w.Header().Set("Connection", "close")
+		slog.Warn("queue HTTP request body rejected", "method", r.Method, "path", path, "status", http.StatusRequestEntityTooLarge, "error", "content length exceeds limit")
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		return false
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, queueBodyLimit)
-	decoder := json.NewDecoder(r.Body)
-	if err := decoder.Decode(body); err != nil {
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		w.Header().Set("Connection", "close")
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			slog.Warn("queue HTTP request body rejected", "method", r.Method, "path", path, "status", http.StatusRequestEntityTooLarge, "error", err)
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return false
+		}
+		msg := "request body read interrupted"
+		var netErr net.Error
+		if (errors.As(err, &netErr) && netErr.Timeout()) || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+			msg = "request body read timeout"
+		}
+		slog.Warn("queue HTTP request body read failed", "method", r.Method, "path", path, "status", http.StatusRequestTimeout, "error", err)
+		http.Error(w, msg, http.StatusRequestTimeout)
+		return false
+	}
+	if err := json.NewDecoder(bytes.NewReader(data)).Decode(body); err != nil {
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
 		return false
 	}
 	return true
+}
+
+func isQueueReportGoneStatus(status int) bool {
+	return status >= http.StatusBadRequest && status < http.StatusInternalServerError &&
+		status != http.StatusRequestTimeout && status != http.StatusTooManyRequests
 }
 
 func (p *queueRemote) postJSON(ctx context.Context, path string, value any) (*http.Response, error) {
@@ -552,8 +586,7 @@ func (p *queueRemote) reportTurn(ctx context.Context, itemID, event string, repo
 	switch {
 	case res.StatusCode >= 200 && res.StatusCode < 300:
 		return nil
-	case res.StatusCode >= 400 && res.StatusCode < 500 && res.StatusCode != http.StatusRequestTimeout &&
-		res.StatusCode != http.StatusTooManyRequests:
+	case isQueueReportGoneStatus(res.StatusCode):
 		return queueReportGone{res.StatusCode}
 	}
 	return fmt.Errorf("center rejected report with HTTP %d", res.StatusCode)

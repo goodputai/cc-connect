@@ -155,7 +155,7 @@ func (e *Engine) tryQueueCron(job *CronJob, triggeredAt time.Time) (bool, error)
 	if e.ctx.Err() != nil {
 		return true, e.ctx.Err()
 	}
-	if status == 0 || status >= http.StatusInternalServerError {
+	if status == 0 || status == http.StatusRequestTimeout || status >= http.StatusInternalServerError {
 		// Never silently execute locally on a non-primary mirror/fallback job
 		// when the queue center is unreachable; doing so risks split-brain double runs.
 		if hasFallbackCfg && primary.Instance != queue.instance {
