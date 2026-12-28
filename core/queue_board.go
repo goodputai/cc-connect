@@ -400,6 +400,12 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		next.clearStall()
 		changed = append(changed, "state")
 	}
+	// A timed-out turn cannot finish work that was replaced or reassigned,
+	// even if the new executor is later removed before dispatch.
+	if next.Status == queueStatusQueued && isQueueTurnTimeout(next.LastError) &&
+		(req.Executor != nil || (req.Prompt != nil && *req.Prompt != next.Prompt)) {
+		next.Attempt, next.TurnID = "", ""
+	}
 	if req.Prompt != nil && *req.Prompt != next.Prompt {
 		next.Prompt = *req.Prompt
 		changed = append(changed, "prompt")
