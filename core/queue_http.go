@@ -65,6 +65,9 @@ type queueSession struct {
 	TurnSource    string     `json:"turn_source"`
 	QueueDepth    int        `json:"queue_depth"`
 	Halted        bool       `json:"halted"`
+	Attempt       string     `json:"attempt,omitempty"`
+	StopStarted   bool       `json:"stop_started,omitempty"`
+	Finished      bool       `json:"finished,omitempty"`
 	ItemID        string     `json:"item_id,omitempty"`
 	LastEventAt   *time.Time `json:"last_event_at,omitempty"`
 	TurnID        string     `json:"turn_id,omitempty"`
@@ -817,6 +820,18 @@ func (c *queueCenter) register(mux *http.ServeMux) {
 			return
 		}
 		apiJSON(w, status, record)
+	})
+	mux.HandleFunc("POST /v1/queue/items/{id}/orphan-stop", func(w http.ResponseWriter, r *http.Request) {
+		var req queueStopRequest
+		if !decodeQueueJSON(w, r, &req) {
+			return
+		}
+		it, status, err := c.orphanStop(r.PathValue("id"), req)
+		if err != nil {
+			fail(w, status, err)
+			return
+		}
+		apiJSON(w, status, it)
 	})
 	mux.HandleFunc("POST /v1/queue/items/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

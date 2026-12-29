@@ -131,6 +131,7 @@ type queueItem struct {
 	Batch                 string               `json:"batch,omitempty"`
 	TakeoverStopFailures  int                  `json:"takeover_stop_failures,omitempty"`
 	TakeoverStopAccepted  bool                 `json:"takeover_stop_accepted,omitempty"`
+	OrphanStop            *queueOrphanStop     `json:"orphan_stop,omitempty"`
 	CancelStopPending     bool                 `json:"cancel_stop_pending,omitempty"`
 	SupersededBy          string               `json:"superseded_by,omitempty"`
 	PreemptedBy           string               `json:"preempted_by,omitempty"`
@@ -651,6 +652,7 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 		return c.enqueueResponseLocked(failed, views), http.StatusCreated, nil
 	}
 	var enqueueSwitchAlert string
+	var orphanChange *queueItem
 	var enqueueSwitchTarget queueSource
 	if it.hasFallback() && fallbackSelectedIdx > 0 {
 		origLane := it.lane()
@@ -675,7 +677,9 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 				return c.enqueueResponseLocked(reused, views), http.StatusOK, nil
 			}
 		} else if it.NewSession {
-			if busy, why := c.laneBusyLocked(it.Executor, views, ""); busy {
+			var why string
+			why, orphanChange = c.sideAdmissionLocked(it.Executor, views, "")
+			if why != "" {
 				return queueEnqueueResponse{}, http.StatusConflict, fmt.Errorf("%w (%s)", errQueueSessionBusy, why)
 			}
 		}
@@ -739,6 +743,9 @@ func (c *queueCenter) enqueue(req queueEnqueueRequest) (queueEnqueueResponse, in
 			}
 		}
 		wakes = c.queueDAGEffectsLocked(prevByID, changes, wakes, views)
+	}
+	if orphanChange != nil {
+		changes = append(changes, orphanChange)
 	}
 	var err error
 	if len(wakes) > 0 {
@@ -1051,56 +1058,71 @@ func (it *queueItem) hasDispatchedTurn() bool {
 	return it.Status == queueStatusRunning && it.Executor != nil && it.DispatchedAt != nil
 }
 
-// laneBusyLocked reports whether target's executor lane currently has an active turn
-// (center-tracked or reported non-idle by the executor fleet) or an in-flight start/stop RPC.
-func (c *queueCenter) laneBusyLocked(target *queueSource, views map[string]queueView, excludeID string) (bool, string) {
+// sideAdmissionLocked returns a conflict reason or an optional orphan change
+// to journal atomically with the new side order. Validation has no side effects.
+func (c *queueCenter) sideAdmissionLocked(target *queueSource, views map[string]queueView, excludeID string) (string, *queueItem) {
 	if target == nil {
-		return false, ""
+		return "", nil
 	}
 	lane := target.Instance + "\x00" + target.Project + "\x00" + target.SessionKey
 	if c.directPreempts[lane].inFlight {
-		return true, "direct turn preempt in progress"
+		return "direct turn preempt in progress", nil
 	}
 	now := c.now()
 	view := views[target.Instance]
+	row, _ := view.session(target.Project, target.SessionKey)
+	orphan := c.items[row.ItemID]
+	recoverable := orphan != nil && orphan.ID != excludeID && orphan.lane() == lane
+	if recoverable {
+		_, recoverable = c.orphanCandidate(orphan, view, now)
+	}
 	for _, other := range c.items {
 		if other.ID == excludeID || other.lane() != lane {
 			continue
 		}
-		if c.inflight[other.ID] || c.takeoverStops[other.ID] {
-			return true, "turn start/stop in progress for " + other.ID
+		if recoverable && other == orphan && !c.inflight[other.ID] {
+			continue
+		}
+		if other.OrphanStop != nil || c.inflight[other.ID] || c.takeoverStops[other.ID] {
+			return "turn start/stop in progress for " + other.ID, nil
 		}
 		if other.CancelStopPending && takeoverStopNeeded(other) {
-			return true, "cancelling item " + other.ID
+			return "cancelling item " + other.ID, nil
 		}
 		if other.hasDispatchedTurn() {
 			if stale := c.staleDispatchedTurnReasonLocked(other, view, now); stale != "" {
-				return true, "stale running item " + other.ID + " (" + stale + ")"
+				return "stale running item " + other.ID + " (" + stale + ")", nil
 			}
-			return true, "running item " + other.ID
+			return "running item " + other.ID, nil
 		}
 		if other.NewSession && c.queueItemDispatchableLocked(other) {
-			return true, "queued new_session item " + other.ID
+			return "queued new_session item " + other.ID, nil
 		}
 	}
 	if views != nil && !view.Reachable {
 		if !view.Known {
-			return true, "executor unknown; cannot verify session is idle"
+			return "executor unknown; cannot verify session is idle", nil
 		}
-		return true, "executor unreachable; cannot verify session is idle"
+		return "executor unreachable; cannot verify session is idle", nil
+	}
+	if recoverable {
+		if orphan.OrphanStop == nil {
+			return "", orphan.withOrphanStop(row, now)
+		}
+		return "", nil
 	}
 	if view.Reachable {
 		if row, ok := view.session(target.Project, target.SessionKey); ok && row.State != "idle" {
 			if row.ItemID != "" {
-				return true, fmt.Sprintf("executor session %s (item %s)", row.State, row.ItemID)
+				return fmt.Sprintf("executor session %s (item %s)", row.State, row.ItemID), nil
 			}
 			if row.TurnSource != "" {
-				return true, fmt.Sprintf("executor session %s (%s)", row.State, row.TurnSource)
+				return fmt.Sprintf("executor session %s (%s)", row.State, row.TurnSource), nil
 			}
-			return true, "executor session " + row.State
+			return "executor session " + row.State, nil
 		}
 	}
-	return false, ""
+	return "", nil
 }
 
 func (c *queueCenter) failedItem(it *queueItem, reason string) *queueItem {
@@ -1136,6 +1158,20 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 	it := c.items[itemID]
 	if it == nil {
 		return http.StatusNotFound, errors.New("item not found")
+	}
+	if it.OrphanStop != nil {
+		if event != "finished" || body.Attempt != it.Attempt || body.TurnID != it.TurnID {
+			return http.StatusOK, nil
+		}
+		it = it.clone()
+		it.OrphanStop = nil
+		if !it.hasDispatchedTurn() && !(body.Status == queueReportDone && lateAfterLostFinish(it, body)) {
+			if err := c.commitLocked("orphan turn finished", it); err != nil {
+				return http.StatusServiceUnavailable, err
+			}
+			c.signal()
+			return http.StatusOK, nil
+		}
 	}
 	if it.Status == queueStatusCancelled {
 		if err := c.reconcileCancelledTurnLocked(it, event, body); err != nil {
@@ -1219,7 +1255,7 @@ func (c *queueCenter) queueItemPendingLocked(it *queueItem) bool {
 func (c *queueCenter) step(ctx context.Context) {
 	snapshotStart := time.Now()
 	views := c.views()
-	var launch, stops []*queueItem
+	var launch, stops, orphans []*queueItem
 	var probes []func()
 	type claimedStop struct {
 		instance string
@@ -1251,6 +1287,16 @@ func (c *queueCenter) step(ctx context.Context) {
 			}
 		}
 		view := views[it.Instance]
+		if it.OrphanStop != nil {
+			busy[it.lane()] = true
+			if prefix := cronQueuePrefix(it.IdempotencyKey); prefix != "" {
+				busyCronPrefix[prefix] = true
+			}
+			if c.reconcileOrphanLocked(it, view, views, now) {
+				orphans = append(orphans, it)
+			}
+			continue
+		}
 		if views != nil {
 			it = c.reconcileCancelledStopViewLocked(it, view, now)
 		}
@@ -1275,6 +1321,12 @@ func (c *queueCenter) step(ctx context.Context) {
 			continue
 		}
 		if c.checkRunningLocked(it, view, views, now) {
+			if c.items[it.ID].hasDispatchedTurn() {
+				busy[it.lane()] = true
+				if prefix := cronQueuePrefix(it.IdempotencyKey); prefix != "" {
+					busyCronPrefix[prefix] = true
+				}
+			}
 			continue
 		}
 		if c.updateStallLocked(it, views, now) {
@@ -1401,6 +1453,9 @@ func (c *queueCenter) step(ctx context.Context) {
 	for _, it := range launch {
 		c.spawn(func() { c.dispatch(ctx, it) })
 	}
+	for _, it := range orphans {
+		c.spawn(func() { c.requestOrphanStop(ctx, it) })
+	}
 	for _, it := range stops {
 		c.spawn(func() { c.requestAutoStop(ctx, it) })
 	}
@@ -1456,6 +1511,23 @@ func (c *queueCenter) checkRunningLocked(it *queueItem, view queueView, views ma
 	if reason == "" {
 		return false
 	}
+	if strings.HasPrefix(reason, "timed_out") {
+		if row, ok := view.session(it.Project, it.SessionKey); ok && row.ItemID == it.ID && row.TurnID == it.TurnID && row.TurnID != "" {
+			if _, ok := c.orphanCandidate(it, view, now); ok {
+				if err := c.persistOrphanLocked(it, row, now); err != nil {
+					slog.Warn("timeout stop not persisted", "error", err)
+				}
+			}
+			// Incomplete, halted or finished observations must not fall through
+			// to an unconditional failure or stall stop.
+			return true
+		}
+	}
+	return c.failRunningLocked(it, views, reason)
+}
+
+func (c *queueCenter) failRunningLocked(it *queueItem, views map[string]queueView, reason string) bool {
+	resumable := c.resumeAfterRestart && (it.Kind == queueKindOrder || it.Kind == queueKindCompletion)
 	if it.hasFallback() {
 		handled, err := c.failOrFallbackLocked(it, views, reason, reason, "", "")
 		if err != nil {

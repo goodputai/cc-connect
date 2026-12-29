@@ -1,0 +1,354 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"testing"
+	"time"
+)
+
+const orphanLane = qcProject + "\x00" + qcKey
+
+func orphanFixture(t *testing.T) (*qcEnv, *queueItem, queueStopRequest) {
+	t.Helper()
+	e := newQCEnv(t, t.TempDir())
+	id := e.mustEnqueue("timeout")
+	e.c.step(t.Context())
+	it := e.c.lookup(id)
+	last := e.clock
+	e.rows[orphanLane] = queueSession{Project: qcProject, SessionKey: qcKey, State: "busy", ItemID: id, Attempt: it.Attempt, TurnID: it.TurnID, LastEventAt: &last}
+	e.advance(e.c.turnTimeout)
+	return e, it, queueStopRequest{ItemID: id, Attempt: it.Attempt, TurnID: it.TurnID, LastEventAt: last}
+}
+
+func TestQueueOrphanTimeoutThenCancel(t *testing.T) {
+	e, it, want := orphanFixture(t)
+	e.c.step(t.Context())
+	got := e.c.lookup(it.ID)
+	if got.OrphanStop == nil || got.Attempt != it.Attempt || got.TurnID != it.TurnID || got.Executor == nil || *got.Executor != *it.Executor {
+		t.Fatalf("ownership lost: %+v", got)
+	}
+	if _, _, err := e.c.cancel(it.ID, "cancel timeout"); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	e.c.stopTurn = func(_ context.Context, instance string, r queueStopRequest) error {
+		calls++
+		// Re-enter the center while the RPC runs and read the durable intent.
+		if instance != qcLocal || r != want || e.c.lookup(it.ID).Status != queueStatusCancelled {
+			t.Fatalf("wrong stop %+v", r)
+		}
+		replay := newQCEnv(t, e.c.dir)
+		if replay.c.lookup(it.ID).OrphanStop == nil {
+			t.Fatal("RPC before WAL")
+		}
+		return nil
+	}
+	e.c.step(t.Context())
+	if calls != 1 || e.c.lookup(it.ID).OrphanStop == nil {
+		t.Fatal("202 must not release lane")
+	}
+	e.advance(time.Second)
+	e.idle(qcProject, qcKey)
+	e.c.step(t.Context())
+	if got := e.c.lookup(it.ID); got.OrphanStop != nil || got.Status != queueStatusCancelled {
+		t.Fatal(got)
+	}
+}
+
+func TestQueueOrphanPreconditions(t *testing.T) {
+	for _, field := range []string{"attempt", "turn_id", "last_event_at", "takeover", "halt", "fleet_halt", "stale", "resumed", "finished"} {
+		t.Run(field, func(t *testing.T) {
+			e, it, r := orphanFixture(t)
+			row := e.rows[orphanLane]
+			switch field {
+			case "attempt":
+				r.Attempt = "previous"
+			case "turn_id":
+				r.TurnID = "previous"
+			case "last_event_at":
+				r.LastEventAt = r.LastEventAt.Add(time.Second)
+			case "takeover":
+				r.Takeover = true
+			case "halt":
+				e.halted[qcKey] = true
+			case "fleet_halt":
+				row.Halted = true
+			case "stale":
+				views := e.c.views()
+				e.advance(queueHTTPTimeout + time.Second)
+				e.c.views = func() map[string]queueView { return views }
+			case "resumed":
+				now := e.clock
+				row.LastEventAt = &now
+			case "finished":
+				row.Finished = true
+			}
+			e.rows[orphanLane] = row
+			data, _ := json.Marshal(r)
+			w := queueCancelHTTP(e.c, http.MethodPost, "/v1/queue/items/"+it.ID+"/orphan-stop", string(data))
+			if w.Code != 409 || e.c.lookup(it.ID).OrphanStop != nil {
+				t.Fatalf("unexpected HTTP %d", w.Code)
+			}
+		})
+	}
+}
+
+func TestQueueOrphanRecheckBeforeRPC(t *testing.T) {
+	for _, field := range []string{"attempt", "turn_id", "activity", "finished", "halt"} {
+		t.Run(field, func(t *testing.T) {
+			e, it, _ := orphanFixture(t)
+			e.c.step(t.Context())
+			var send func()
+			e.c.spawn = func(f func()) { send = f }
+			e.c.stopTurn = func(context.Context, string, queueStopRequest) error { t.Fatal("stale request"); return nil }
+			e.c.step(t.Context())
+			if send == nil {
+				t.Fatal("no stop scheduled")
+			}
+			row := e.rows[orphanLane]
+			switch field {
+			case "attempt":
+				row.Attempt = "new"
+			case "turn_id":
+				row.TurnID = "new"
+			case "activity":
+				now := e.clock
+				row.LastEventAt = &now
+			case "finished":
+				row.Finished = true
+			case "halt":
+				e.halted[qcKey] = true
+			}
+			e.rows[orphanLane] = row
+			send()
+			e.c.spawn = func(f func()) { f() }
+			e.advance(time.Second)
+			e.c.step(t.Context())
+			if field == "activity" && !e.c.lookup(it.ID).OrphanStop.LastEventAt.Equal(*it.StartedAt) {
+				t.Fatal("rebased watermark")
+			}
+		})
+	}
+}
+
+func TestQueueOrphanFinishedAwaitingAck(t *testing.T) {
+	e, it, r := orphanFixture(t)
+	obs := &queueTurnObservation{lastEventAt: r.LastEventAt, finished: true}
+	x := &queueExecutor{items: map[string]*queueExecution{it.ID: {request: queueTurnRequest{ItemID: it.ID, Project: qcProject, SessionKey: qcKey, Attempt: r.Attempt}, start: queueTurnReport{TurnID: r.TurnID}, observation: obs}}}
+	row := x.applySessions(qcLocal, []queueSession{e.rows[orphanLane]})[0]
+	if !row.Finished || row.Attempt != r.Attempt {
+		t.Fatal(row)
+	}
+	e.rows[orphanLane] = row
+	e.c.stopTurn = func(context.Context, string, queueStopRequest) error { t.Fatal("stopped completed turn"); return nil }
+	e.c.step(t.Context())
+	if e.c.lookup(it.ID).OrphanStop != nil || e.status(it.ID) != queueStatusRunning {
+		t.Fatal("lost receipt")
+	}
+	if code, _ := x.stop(t.Context(), r); code != 409 {
+		t.Fatal(code)
+	}
+	e.finish(it.ID, "done", "ok")
+	if e.status(it.ID) != queueStatusDone {
+		t.Fatal("completion not accepted")
+	}
+}
+
+func TestQueueOrphanReplay(t *testing.T) {
+	e, it, r := orphanFixture(t)
+	e.c.step(t.Context())
+	e.c.stopTurn = func(context.Context, string, queueStopRequest) error { return context.DeadlineExceeded }
+	e.c.step(t.Context())
+	replay := newQCEnv(t, e.c.dir)
+	replay.clock = e.clock.Add(time.Second)
+	row := e.rows[orphanLane]
+	row.TurnID, row.Attempt = "new-turn", "new-attempt"
+	replay.rows[orphanLane] = row
+	replay.c.stopTurn = func(context.Context, string, queueStopRequest) error { t.Fatal("stopped replacement"); return nil }
+	if replay.c.lookup(it.ID).OrphanStop == nil {
+		t.Fatal("lost WAL intent")
+	}
+	replay.c.step(t.Context())
+	if replay.c.lookup(it.ID).OrphanStop != nil || replay.rows[orphanLane].TurnID == r.TurnID {
+		t.Fatal("did not reconcile replacement")
+	}
+}
+
+func TestQueueOrphanSideSession(t *testing.T) {
+	e, it, want := orphanFixture(t)
+	side := func(r *queueEnqueueRequest) { r.NewSession = true }
+	e.advance(-time.Second)
+	if _, code := e.enqueue("normal", side); code != 409 {
+		t.Fatal(code)
+	}
+	e.advance(time.Second)
+	// Pre-fix failedItem dropped the binding, retaining the original tuple.
+	if !e.c.persistFailureLocked(it, "timed_out") {
+		t.Fatal("fixture")
+	}
+	id := e.mustEnqueue("side", side)
+	if _, code := e.enqueue("duplicate", side); code != 409 {
+		t.Fatal(code)
+	}
+	calls := 0
+	e.c.stopTurn = func(_ context.Context, _ string, r queueStopRequest) error {
+		calls++
+		if r != want {
+			t.Fatal(r)
+		}
+		return nil
+	}
+	e.c.step(t.Context())
+	if calls != 1 || e.status(id) != queueStatusQueued || len(e.sent) != 1 {
+		t.Fatal("side session bypassed lock")
+	}
+	e.advance(time.Second)
+	e.idle(qcProject, qcKey)
+	e.c.step(t.Context())
+	e.c.step(t.Context())
+	if len(e.sent) != 2 || !e.sent[1].NewSession || e.sent[1].ItemID != id {
+		t.Fatal("side not dispatched")
+	}
+}
+
+func TestQueueOrphanLaneIsolation(t *testing.T) {
+	e, it, want := orphanFixture(t)
+	e.c.step(t.Context())
+	other := e.mustEnqueue("parallel", func(r *queueEnqueueRequest) { r.SessionKey = qcSrcKey })
+	e.c.stopTurn = func(_ context.Context, instance string, r queueStopRequest) error {
+		if instance != qcLocal || r != want || e.status(other) != queueStatusRunning {
+			t.Fatal("unrelated lane affected")
+		}
+		return nil
+	}
+	e.c.step(t.Context())
+	if e.status(other) != queueStatusRunning || e.status(it.ID) != queueStatusRunning {
+		t.Fatal("unexpected state")
+	}
+	e.finish(other, "done", "ok")
+	if e.status(other) != queueStatusDone {
+		t.Fatal("unrelated receipt lost")
+	}
+}
+
+func TestQueueOrphanLegacyCancelled(t *testing.T) {
+	e, it, r := orphanFixture(t)
+	e.c.markCancelled(it, "legacy")
+	it.Attempt, it.TurnID = "", ""
+	if err := e.c.commitLocked("old cancel", it); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(r)
+	w := queueCancelHTTP(e.c, http.MethodPost, "/v1/queue/items/"+it.ID+"/orphan-stop", string(data))
+	if w.Code != 202 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	calls := 0
+	e.c.stopTurn = func(_ context.Context, _ string, got queueStopRequest) error {
+		calls++
+		if got != r {
+			t.Fatal(got)
+		}
+		return nil
+	}
+	e.c.step(t.Context())
+	row := e.rows[orphanLane]
+	row.StopStarted = true
+	e.rows[orphanLane] = row
+	e.c.step(t.Context())
+	if calls != 1 || e.c.lookup(it.ID).OrphanStop == nil {
+		t.Fatal("stop repeated or released")
+	}
+}
+
+func TestQueueOrphanMutationGuards(t *testing.T) {
+	e, it, _ := orphanFixture(t)
+	if _, code := e.enqueue("invalid", func(r *queueEnqueueRequest) { r.NewSession = true; r.Follows = "missing" }); code != 404 || e.c.lookup(it.ID).OrphanStop != nil {
+		t.Fatalf("rejected order triggered stop: %d", code)
+	}
+	e.halted[qcKey] = true
+	if _, code, _ := e.c.cancel(it.ID, "cancel"); code != 409 {
+		t.Fatal(code)
+	}
+	e.halted[qcKey] = false
+	if _, code, _ := e.c.patch(it.ID, queuePatchRequest{State: queueStatusQueued}); code != 409 {
+		t.Fatal(code)
+	}
+	e.c.step(t.Context())
+	replacement := e.mustEnqueue("replacement")
+	m := queueAppendMatch{queueSteerRequest: queueSteerRequest{Key: "take", Prompt: "replacement", Kind: queueAppendTakeover, SupersededBy: replacement, Source: w6Source()}}
+	if _, code, _ := e.c.appendOrder(t.Context(), it.ID, m); code != 409 || e.c.lookup(it.ID).SupersededBy != "" {
+		t.Fatal("takeover bypassed pending stop")
+	}
+}
+
+func TestQueueOrphanLateDone(t *testing.T) {
+	e, it, r := orphanFixture(t)
+	if !e.c.persistFailureLocked(it, "lost-finish") {
+		t.Fatal("fixture")
+	}
+	if _, code, _ := e.c.orphanStop(it.ID, r); code != 202 {
+		t.Fatal(code)
+	}
+	if code, _ := e.c.report(it.ID, "finished", queueTurnReport{Attempt: r.Attempt, TurnID: r.TurnID, Status: queueReportDone, Tail: "completed"}); code != 200 || e.status(it.ID) != queueStatusDone {
+		t.Fatal("late receipt lost")
+	}
+}
+
+func TestQueueOrphanExecutorStop(t *testing.T) {
+	e, _, _, agent, reports, x := queueCancelExecutorHarness(t)
+	e.clock = time.Now()
+	id := e.mustEnqueue("orphan", cancelFixtureItem)
+	e.c.step(t.Context())
+	tfNext(t, agent, "orphan")
+	start := awaitQueueCancelReport(t, reports, id, "started")
+	e.advance(e.c.turnTimeout + time.Minute)
+	old := e.c.views
+	e.c.views = func() map[string]queueView {
+		v := old()
+		view := v[qcLocal]
+		view.Sessions = x.applySessions(qcLocal, view.Sessions)
+		v[qcLocal] = view
+		return v
+	}
+	e.c.step(t.Context())
+	if e.c.lookup(id).OrphanStop == nil {
+		t.Fatal("no stop intent")
+	}
+	if _, code, _ := e.c.cancel(id, "cancel"); code != 200 {
+		t.Fatal(code)
+	}
+	e.c.step(t.Context())
+	end := awaitQueueCancelReport(t, reports, id, "finished")
+	if end.TurnID != start.TurnID || end.Attempt != start.Attempt || e.status(id) != queueStatusCancelled || e.c.lookup(id).OrphanStop != nil {
+		t.Fatal("wrong receipt")
+	}
+}
+
+func TestQueueOrphanDetachedCancelOffline(t *testing.T) {
+	e, it, want := orphanFixture(t)
+	if !e.c.persistFailureLocked(it, "timed_out") {
+		t.Fatal("fixture")
+	}
+	e.reach = false
+	got, code, _ := e.c.cancel(it.ID, "cancel offline")
+	if code != 200 || got.Attempt != want.Attempt || got.TurnID != want.TurnID || got.CancelStopPending {
+		t.Fatal("lost binding or forced takeover")
+	}
+	e.reach = true
+	e.mustEnqueue("side", func(r *queueEnqueueRequest) { r.NewSession = true })
+	calls := 0
+	e.c.stopTurn = func(_ context.Context, _ string, got queueStopRequest) error {
+		calls++
+		if got != want {
+			t.Fatal(got)
+		}
+		return nil
+	}
+	e.c.step(t.Context())
+	if calls != 1 {
+		t.Fatalf("stops=%d", calls)
+	}
+}

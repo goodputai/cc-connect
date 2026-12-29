@@ -248,6 +248,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		}
 		repoRef = repoRef.normalize()
 	}
+	var orphanChange *queueItem
 	var executor *queueSource
 	if req.Executor != nil && !cancelling {
 		if err := json.Unmarshal(req.Executor, &executor); err != nil || (executor != nil && !queueTargetValid(executor)) {
@@ -342,17 +343,30 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	if req.Executor != nil && cancelling {
 		return bad("cannot change executor while cancelling")
 	}
+	if it.OrphanStop != nil && !cancelling {
+		return conflict("waiting for orphan turn to exit")
+	}
+	var conditional *queueOrphanStop
+	if cancelling && it.OrphanStop == nil {
+		if row, ok := c.orphanCandidate(it, views[it.Instance], now); ok {
+			conditional = &queueOrphanStop{*row.LastEventAt, now}
+		}
+	}
 	reconciledStale := ""
 	if it.hasDispatchedTurn() {
-		canReconcile := req.State == queueStatusDone || req.State == queueStatusCancelled || req.State == queueStatusQueued
-		if canReconcile && views != nil {
+		canReconcile := req.State == queueStatusDone || cancelling || req.State == queueStatusQueued
+		if canReconcile && views != nil && it.OrphanStop == nil {
 			reconciledStale = c.staleDispatchedTurnReasonLocked(it, views[it.Instance], now)
-			// A turn that merely exceeded turnTimeout while the executor is still
-			// reachable and running must still go through CancelStopPending so the
-			// center actively stops it instead of silently dropping the stop RPC.
-			if cancelling && strings.HasPrefix(reconciledStale, "timed_out") {
-				reconciledStale = ""
+		}
+		// A timeout does not authorize dropping ownership or forcing a takeover.
+		if canReconcile && it.OrphanStop == nil && it.StartedAt != nil && now.Sub(*it.StartedAt) >= c.turnTimeout && (reconciledStale == "" || strings.HasPrefix(reconciledStale, "timed_out")) {
+			if !cancelling {
+				return nil, http.StatusConflict, errQueueSessionBusy
 			}
+			if conditional == nil {
+				return conflict("cannot verify timed-out turn")
+			}
+			reconciledStale = ""
 		}
 		hasNonCancelConflict := (req.State != "" && req.State != queueStatusCancelled) ||
 			req.Prompt != nil || req.Priority != nil || req.Executor != nil || req.WaitsOn != nil
@@ -524,7 +538,9 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 				return bad("an assigned item requires a prompt")
 			}
 			if next.NewSession && cronQueuePrefix(next.IdempotencyKey) == "" {
-				if busy, why := c.laneBusyLocked(executor, views, id); busy {
+				var why string
+				why, orphanChange = c.sideAdmissionLocked(executor, views, id)
+				if why != "" {
 					return nil, http.StatusConflict, fmt.Errorf("%w (%s)", errQueueSessionBusy, why)
 				}
 			}
@@ -607,6 +623,9 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		if err := c.validateStageOrderLocked(next); err != nil {
 			return nil, http.StatusBadRequest, err
 		}
+		if conditional != nil {
+			next.OrphanStop = conditional
+		}
 		if reconciledStale == "" {
 			c.prepareCancelledStop(next, it)
 		}
@@ -637,11 +656,11 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		err = c.finishWakeWithViewsLocked(next, note, wakeSuffix, false, views)
 	default:
 		wakes := c.queueDAGEffectsLocked(map[string]*queueItem{it.ID: it}, []*queueItem{next}, nil, views)
-		if len(wakes) > 0 {
-			err = c.commitWakesLocked(note, []*queueItem{next}, wakes)
-		} else {
-			err = c.commitLocked(note, next)
+		changes := []*queueItem{next}
+		if orphanChange != nil {
+			changes = append(changes, orphanChange)
 		}
+		err = c.commitWakesLocked(note, changes, wakes)
 	}
 	if err != nil {
 		return nil, http.StatusServiceUnavailable, fmt.Errorf("queue state not persisted: %w", err)

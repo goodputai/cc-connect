@@ -223,6 +223,8 @@ func (x *queueExecutor) applySessions(instance string, rows []queueSession) []qu
 		startedAt := active.start.StartedAt
 		active.observation.mu.Lock()
 		lastEvent := active.observation.lastEventAt
+		row.StopStarted = active.observation.stopStarted
+		row.Attempt, row.Finished = active.request.Attempt, active.observation.finished
 		active.observation.mu.Unlock()
 		row.ItemID, row.TurnStartedAt = active.request.ItemID, &startedAt
 		row.LastEventAt, row.TurnID = &lastEvent, active.start.TurnID
@@ -437,6 +439,16 @@ func (x *queueExecutor) stop(ctx context.Context, req queueStopRequest) (int, er
 		req.TurnID == "" || entry.start.TurnID != req.TurnID {
 		return http.StatusConflict, errQueueTurnChanged
 	}
+	halted := func() bool {
+		if req.Takeover || x.halt == nil {
+			return false
+		}
+		stopped, err := x.halt(entry.request.SessionKey)
+		return err != nil || stopped
+	}
+	if halted() {
+		return http.StatusConflict, errQueueTurnChanged
+	}
 	o := entry.observation
 	o.mu.Lock()
 	if o.finished || (!req.Takeover && o.lastEventAt.After(req.LastEventAt)) {
@@ -457,6 +469,9 @@ func (x *queueExecutor) stop(ctx context.Context, req queueStopRequest) (int, er
 	go func() {
 		ready := false
 		entry.engine.stopMatchedInteractiveSession(key, true, func(state *interactiveState) bool {
+			if halted() {
+				return false
+			}
 			o.mu.Lock()
 			defer o.mu.Unlock()
 			if ctx.Err() != nil || state.queueTurn != o || o.finished || (!req.Takeover && o.lastEventAt.After(req.LastEventAt)) {

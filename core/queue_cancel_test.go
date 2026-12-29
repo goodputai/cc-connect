@@ -23,6 +23,11 @@ func queueCancelHTTP(c *queueCenter, method, path, body string) *httptest.Respon
 
 func queueCancelHarness(t *testing.T) (*qcEnv, *Engine, *tqPlatform, *tfAgent, chan qxReport) {
 	t.Helper()
+	env, engine, platform, agent, reports, _ := queueCancelExecutorHarness(t)
+	return env, engine, platform, agent, reports
+}
+
+func queueCancelExecutorHarness(t *testing.T) (*qcEnv, *Engine, *tqPlatform, *tfAgent, chan qxReport, *queueExecutor) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	engine, platform, agent := qxEnv(t)
@@ -57,7 +62,7 @@ func queueCancelHarness(t *testing.T) (*qcEnv, *Engine, *tqPlatform, *tfAgent, c
 		_, err := executor.stop(ctx, req)
 		return err
 	}
-	return env, engine, platform, agent, reports
+	return env, engine, platform, agent, reports, executor
 }
 
 func awaitQueueCancelReport(t *testing.T, reports <-chan qxReport, id, event string) queueTurnReport {
@@ -1101,7 +1106,8 @@ func TestQueueCancelRebaseGuards(t *testing.T) {
 	t.Run("timed_out_running_turn_still_sends_cancel_stop", func(t *testing.T) {
 		ctx := context.Background()
 		e := newQCEnv(t, t.TempDir())
-		var activeTurnID, activeItemID string
+		var activeTurnID, activeItemID, attempt string
+		last := e.clock
 		var stops int
 		e.c.views = func() map[string]queueView {
 			now := e.c.now()
@@ -1110,6 +1116,8 @@ func TestQueueCancelRebaseGuards(t *testing.T) {
 				row.State = "busy"
 				row.ItemID = activeItemID
 				row.TurnID = activeTurnID
+				row.Attempt = attempt
+				row.LastEventAt = &last
 			}
 			return map[string]queueView{
 				qcLocal: {
@@ -1121,7 +1129,7 @@ func TestQueueCancelRebaseGuards(t *testing.T) {
 			}
 		}
 		e.c.stopTurn = func(_ context.Context, _ string, req queueStopRequest) error {
-			if req.ItemID != activeItemID || req.TurnID != activeTurnID || !req.Takeover {
+			if req.ItemID != activeItemID || req.TurnID != activeTurnID || req.Takeover || req.Attempt != attempt || !req.LastEventAt.Equal(last) {
 				t.Errorf("unexpected stopTurn req: %+v", req)
 			}
 			stops++
@@ -1145,7 +1153,7 @@ func TestQueueCancelRebaseGuards(t *testing.T) {
 		if running == nil || running.Status != queueStatusRunning || running.TurnID == "" {
 			t.Fatalf("expected running item with TurnID, got %+v", running)
 		}
-		activeItemID, activeTurnID = running.ID, running.TurnID
+		activeItemID, activeTurnID, attempt = running.ID, running.TurnID, running.Attempt
 
 		// Advance past turnTimeout while the executor is still reachable and
 		// reporting the same turn as busy.
@@ -1155,16 +1163,16 @@ func TestQueueCancelRebaseGuards(t *testing.T) {
 		if code != http.StatusOK || err != nil {
 			t.Fatalf("cancel = HTTP %d %v", code, err)
 		}
-		if got.Status != queueStatusCancelled || !got.CancelStopPending || got.TurnID != activeTurnID {
-			t.Fatalf("expected active timed-out turn cancel to stay CancelStopPending with TurnID, got %+v", got)
+		if got.Status != queueStatusCancelled || got.OrphanStop == nil || got.CancelStopPending || got.TurnID != activeTurnID {
+			t.Fatalf("expected active timed-out turn cancel to use conditional stop with TurnID, got %+v", got)
 		}
 
 		e.c.step(ctx)
 		if stops != 1 {
 			t.Fatalf("expected 1 stopTurn RPC for timed-out running turn, got %d", stops)
 		}
-		if after := e.c.lookup(it.ID); after == nil || after.CancelStopPending {
-			t.Fatalf("expected CancelStopPending cleared after stop accepted, got %+v", after)
+		if after := e.c.lookup(it.ID); after == nil || after.CancelStopPending || after.OrphanStop == nil {
+			t.Fatalf("expected orphan reservation until disappearance, got %+v", after)
 		}
 	})
 }
