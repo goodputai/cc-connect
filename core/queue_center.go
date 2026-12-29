@@ -1538,15 +1538,23 @@ func (c *queueCenter) staleDispatchedTurnReasonLocked(it *queueItem, view queueV
 	if freshOrphanView(view, now) && view.FetchedAt.After(*it.StartedAt) && turnAbsent(it, view) {
 		return "lost-finish"
 	}
+	if reason := disconnectedTurnReason(it, view, now); reason != "" {
+		return reason
+	}
+	if now.Sub(*it.StartedAt) >= c.turnTimeout {
+		return "timed_out: no finished report within " + c.turnTimeout.String()
+	}
+	return ""
+}
+
+// Both manual reconciliation and the scheduler honor the same grace period.
+func disconnectedTurnReason(it *queueItem, view queueView, now time.Time) string {
 	if !view.Reachable && view.UnreachableSince != nil &&
 		now.Sub(*view.UnreachableSince) >= queueExecutorGrace {
 		return "lost-finish: executor unreachable"
 	}
 	if !view.Known && now.Sub(*it.StartedAt) >= queueExecutorGrace {
 		return "lost-finish: executor unknown"
-	}
-	if now.Sub(*it.StartedAt) >= c.turnTimeout {
-		return "timed_out: no finished report within " + c.turnTimeout.String()
 	}
 	return ""
 }
@@ -1577,7 +1585,9 @@ func (c *queueCenter) checkRunningLocked(it *queueItem, view queueView, views ma
 
 func (c *queueCenter) failRunningLocked(it *queueItem, views map[string]queueView, reason string) bool {
 	resumable := c.resumeAfterRestart && (it.Kind == queueKindOrder || it.Kind == queueKindCompletion)
-	if it.hasFallback() {
+	// A missed poll is not proof of exit at the hard deadline. Preserve
+	// pre-deadline failover and the separate confirmed-failure path.
+	if it.hasFallback() && !c.orphanProtected(it) {
 		handled, err := c.failOrFallbackLocked(it, views, reason, reason, "", "")
 		if err != nil {
 			slog.Error("queue fallback after running failure not persisted", "item_id", it.ID, "error", err)

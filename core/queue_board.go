@@ -347,7 +347,12 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 		return conflict("cannot replace a timed-out order while cancelling")
 	}
 	if !cancelling && (req.State != "" || req.Executor != nil || req.Prompt != nil) && c.detachedBusyLocked(it, views[it.Instance], now) {
-		return nil, http.StatusConflict, errQueueSessionBusy
+		// A scheduler pass must not shorten the existing window for manual
+		// resolution after a disconnect. Never override an active stop.
+		if views == nil || it.StartedAt == nil || now.Sub(*it.StartedAt) >= c.turnTimeout ||
+			c.inflight[id] || c.takeoverStops[id] || disconnectedTurnReason(it, views[it.Instance], now) == "" {
+			return nil, http.StatusConflict, errQueueSessionBusy
+		}
 	}
 	if it.OrphanStop != nil && !cancelling {
 		return conflict("waiting for orphan turn to exit")
@@ -388,10 +393,12 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	}
 
 	next := it.clone()
-	// Receipt credentials cannot follow replaced work onto another lane.
-	if detachedTurn(it) && (req.Executor != nil || (req.Prompt != nil && *req.Prompt != it.Prompt)) {
+	// Neither a detached attempt nor a pending restart may settle work
+	// that an operator has replaced before its next dispatch.
+	if it.Status == queueStatusQueued && (it.Executor == nil || it.RestartPending) &&
+		(req.Executor != nil || (req.Prompt != nil && *req.Prompt != it.Prompt)) {
 		next.Attempt, next.TurnID = "", ""
-		next.CheckRestart = false
+		next.CheckRestart, next.RestartPending = false, false
 	}
 	var changed []string
 	if reconciledStale != "" {

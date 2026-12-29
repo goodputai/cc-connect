@@ -644,6 +644,7 @@ func TestQueueOrphanConfirmedFailureAllowsOfflineRecovery(t *testing.T) {
 				}
 			}
 			replay := newQCEnv(t, e.c.dir)
+			replay.clock = e.clock
 			replay.c.views = func() map[string]queueView {
 				return map[string]queueView{"backup": {Known: true, Reachable: true, FetchedAt: &replay.clock, Sessions: []queueSession{{Project: qcProject, SessionKey: qcKey, State: "idle"}}}}
 			}
@@ -737,6 +738,7 @@ func TestQueueOrphanFailedAfterDisconnect(t *testing.T) {
 				report(body)
 			}
 			replay := newQCEnv(t, e.c.dir)
+			replay.clock = e.clock
 			replay.c.views = func() map[string]queueView {
 				return map[string]queueView{"backup": {Known: true, Reachable: true, FetchedAt: &replay.clock, Sessions: []queueSession{{Project: qcProject, SessionKey: qcKey, State: "idle"}}}}
 			}
@@ -834,6 +836,7 @@ func TestQueueOrphanExitAfterDetachSurvivesRetirement(t *testing.T) {
 			observed := e.c.lookup(it.ID)
 			e.c.step(t.Context())
 			replay := newQCEnv(t, e.c.dir)
+			replay.clock = e.clock
 			replay.c.views = func() map[string]queueView { return map[string]queueView{} }
 			if got := replay.c.lookup(it.ID); got.Revision != observed.Revision || got.TurnID != it.TurnID || got.Attempt != it.Attempt || got.CheckRestart {
 				t.Fatal("exit lost receipt identity or repeated on every poll")
@@ -877,5 +880,86 @@ func TestQueueOrphanRestartKeepsReceiptIdentity(t *testing.T) {
 	e.c.step(t.Context())
 	if e.status(it.ID) != queueStatusDone || len(e.sent) != 1 {
 		t.Fatal("exact receipt lost or replayed")
+	}
+}
+
+func TestQueueOrphanDeadlineDisablesOfflineFailover(t *testing.T) {
+	for _, removed := range []bool{false, true} {
+		e := newFBEnv(t)
+		res, code, err := e.c.enqueue(cronFallbackReq("cron:deadline:20261212T0020"))
+		if code != 201 || err != nil {
+			t.Fatal(code, err)
+		}
+		e.c.step(t.Context())
+		orig := e.c.lookup(res.ID)
+		e.advance(e.c.turnTimeout - queueExecutorGrace)
+		e.setReachable(orig.Instance, false)
+		if removed {
+			delete(e.nodes, orig.Instance)
+		}
+		e.advance(queueExecutorGrace)
+		e.c.step(t.Context())
+		e.c.step(t.Context())
+		got := e.c.lookup(res.ID)
+		if sent := e.sentInstances(); len(sent) != 1 || got.Instance != orig.Instance || got.TurnID != orig.TurnID || got.Attempt != orig.Attempt {
+			t.Errorf("removed=%v offline timeout dispatched another turn %v", removed, sent)
+		}
+	}
+}
+
+func TestQueueOrphanManualResolutionBeforeDeadline(t *testing.T) {
+	for _, first := range []bool{false, true} {
+		e, it, _ := orphanFixture(t)
+		e.advance(-e.c.turnTimeout + queueExecutorGrace + time.Second)
+		e.c.views = func() map[string]queueView {
+			return map[string]queueView{qcLocal: {Known: true, UnreachableSince: it.StartedAt}}
+		}
+		if first {
+			e.c.step(t.Context())
+		}
+		if _, code, err := e.c.patch(it.ID, queuePatchRequest{State: queueStatusDone, Reason: "retired instance"}); code != 200 || err != nil {
+			t.Errorf("scheduler first=%v: %d %v", first, code, err)
+		}
+	}
+}
+
+func TestQueueOrphanRestartReplacementRejectsLateResult(t *testing.T) {
+	for _, mode := range []string{"prompt", "unassign", "assign"} {
+		t.Run(mode, func(t *testing.T) {
+			e, it, _ := orphanFixture(t)
+			e.c.resumeAfterRestart = true
+			e.c.step(t.Context())
+			e.advance(time.Second)
+			e.idle(qcProject, qcKey)
+			old := e.c.views
+			e.c.views = func() map[string]queueView {
+				views := old()
+				v := views[qcLocal]
+				v.ProcessStartedAt = it.StartedAt.Add(time.Second)
+				views[qcLocal] = v
+				return views
+			}
+			e.c.step(t.Context())
+			if !e.c.lookup(it.ID).RestartPending {
+				t.Fatal("restart not detected")
+			}
+			prompt := "new job"
+			p := queuePatchRequest{Prompt: &prompt}
+			if mode == "unassign" {
+				p = queuePatchRequest{Executor: json.RawMessage("null")}
+			}
+			if mode == "assign" {
+				p = queuePatchRequest{Executor: mustRawJSON(t, queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcSrcKey})}
+			}
+			got, code, err := e.c.patch(it.ID, p)
+			if code != 200 || err != nil {
+				t.Fatal(code, err)
+			}
+			body := queueTurnReport{Attempt: it.Attempt, TurnID: it.TurnID, Status: queueReportDone, Tail: "stale"}
+			e.c.report(it.ID, "finished", body)
+			if after := e.c.lookup(it.ID); after.Revision != got.Revision || after.Status != queueStatusQueued || after.RestartPending || after.Attempt != "" || after.TurnID != "" {
+				t.Fatal("old credentials survived replacement", after.Status)
+			}
+		})
 	}
 }

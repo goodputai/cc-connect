@@ -52,8 +52,10 @@ so a later dependency notice does not overwrite the original outcome.
 A newer poll that saw the turn disappear remains evidence of exit even
 after retirement and replay. The journal records this separately from
 the receipt IDs, so a different turn cannot settle a pending restart.
-Replacing the prompt or executor of a detached order retires the old IDs.
-At the deadline, a disconnect alone cannot authorize an assignment change.
+Replacing the prompt or executor of a detached or restart-pending order
+retires the old IDs. At the deadline, a disconnect alone cannot authorize
+a manual assignment change or automatic failover. Before the deadline
+the existing disconnect grace period and fallback policy still apply.
 After a disconnect, a detached turn without a stop can also be released by
 an explicit failure matching both IDs and the original executor start time.
 This leaves the order queued without another wake or automatic restart.
