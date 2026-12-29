@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -36,7 +37,19 @@ func (c *queueCenter) detachedBusyLocked(it *queueItem, view queueView, now time
 	if !detachedTurn(it) {
 		return false
 	}
-	if c.inflight[it.ID] || c.takeoverStops[it.ID] || !freshOrphanView(view, now) {
+	if c.inflight[it.ID] || c.takeoverStops[it.ID] {
+		return true
+	}
+	if !freshOrphanView(view, now) {
+		// Older journals retained both IDs even for an acknowledged failure.
+		// Read the actual running -> queued transition, not a later diagnostic
+		// (e.g. dependency cancellation). Missing evidence stays reserved.
+		for i := len(it.History) - 1; i > 0; i-- {
+			ev := it.History[i]
+			if ev.Status == queueStatusQueued && it.History[i-1].Status == queueStatusRunning {
+				return ev.Note == "timed_out" || strings.HasPrefix(ev.Note, "timed_out:") || strings.HasPrefix(ev.Note, "lost-finish")
+			}
+		}
 		return true
 	}
 	row, _ := view.session(it.Project, it.SessionKey)
@@ -129,6 +142,9 @@ func (c *queueCenter) reconcileOrphanLocked(it *queueItem, v queueView, views ma
 		}
 		next := it.clone()
 		next.OrphanStop = nil
+		// This observation proves exit. Do not re-reserve the item when
+		// the peer later goes offline. Keep Attempt for the receipt key.
+		next.TurnID = ""
 		if next.hasDispatchedTurn() && c.resumeAfterRestart && queueExecutionRestarted(next, v) {
 			c.resumeRestartLocked(next)
 		} else if next.hasDispatchedTurn() {

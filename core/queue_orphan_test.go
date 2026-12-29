@@ -613,3 +613,65 @@ func TestQueueOrphanBusyCronPrefix(t *testing.T) {
 		t.Fatal("free prefix did not allow recovery")
 	}
 }
+
+func TestQueueOrphanConfirmedFailureAllowsOfflineRecovery(t *testing.T) {
+	for _, mode := range []string{"manual", "reassign", "detached", "legacy", "absent"} {
+		t.Run(mode, func(t *testing.T) {
+			e, it, r := orphanFixture(t)
+			switch mode {
+			case "legacy":
+				if !e.c.persistFailureLocked(it, "quota exhausted") {
+					t.Fatal("legacy fixture")
+				}
+			case "absent":
+				e.c.step(t.Context())
+				e.advance(time.Second)
+				e.idle(qcProject, qcKey)
+				e.c.step(t.Context())
+			default:
+				if mode == "detached" {
+					if !e.c.persistFailureLocked(it, "timed_out") {
+						t.Fatal("fixture")
+					}
+					if _, code, err := e.c.orphanStop(it.ID, r); code != 202 {
+						t.Fatal(code, err)
+					}
+				} else {
+					e.advance(-e.c.turnTimeout + time.Minute)
+				}
+				if code, err := e.c.report(it.ID, "finished", queueTurnReport{Attempt: r.Attempt, TurnID: r.TurnID, Status: queueReportFailed, Reason: "quota exhausted"}); code != 200 || err != nil {
+					t.Fatal(code, err)
+				}
+			}
+			replay := newQCEnv(t, e.c.dir)
+			replay.c.views = func() map[string]queueView {
+				return map[string]queueView{"backup": {Known: true, Reachable: true, FetchedAt: &replay.clock, Sessions: []queueSession{{Project: qcProject, SessionKey: qcKey, State: "idle"}}}}
+			}
+			patch := queuePatchRequest{State: queueStatusRunning}
+			if mode == "reassign" {
+				patch = queuePatchRequest{Executor: mustRawJSON(t, queueSource{Instance: "backup", Project: qcProject, SessionKey: qcKey})}
+			}
+			if _, code, err := replay.c.patch(it.ID, patch); code != 200 {
+				t.Fatal("terminal owner blocked recovery", code, err)
+			}
+		})
+	}
+}
+
+func TestQueueOrphanUnconfirmedOfflineKeepsOwner(t *testing.T) {
+	e, it, _ := orphanFixture(t)
+	if !e.c.persistFailureLocked(it, "timed_out") {
+		t.Fatal("fixture")
+	}
+	dep := e.mustEnqueue("dependency")
+	if _, code, err := e.c.patch(it.ID, queuePatchRequest{WaitsOn: mustRawJSON(t, []string{dep})}); code != 200 {
+		t.Fatal(code, err)
+	}
+	if _, code, err := e.c.cancel(dep, "withdraw"); code != 200 {
+		t.Fatal(code, err)
+	}
+	e.reach = false
+	if _, code, _ := e.c.patch(it.ID, queuePatchRequest{State: queueStatusRunning}); code != 409 {
+		t.Fatal("unresolved owner", code)
+	}
+}

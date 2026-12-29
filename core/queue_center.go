@@ -1174,6 +1174,11 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 		// tuple. Do not discard its exact successful receipt.
 		lateOrphan = body.Status == queueReportDone && detachedTurn(it) && !it.RestartPending
 		if !it.hasDispatchedTurn() && !lateOrphan {
+			it.TurnID = ""
+			if it.Status == queueStatusQueued {
+				// Retire eligibility for legacy (attempt-only) late reports.
+				it.Attempt = ""
+			}
 			if err := c.commitLocked("orphan turn finished", it); err != nil {
 				return http.StatusServiceUnavailable, err
 			}
@@ -1234,7 +1239,14 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 				break
 			}
 		}
+		// Unlike a timeout, an acknowledged failure ends ownership even
+		// if this executor disappears before the next poll. Retain the
+		// attempt for wake deduplication, never a live turn identity.
+		if strings.HasPrefix(reason, "lost-finish") {
+			reason = "executor_failed: " + reason
+		}
 		next := c.failedItem(it, reason)
+		next.TurnID = ""
 		next.Tail, next.ReplyMessageID = finalReplyTail(body.Tail), body.ReplyMessageID
 		err = c.finishLocked(next, reason)
 	default:
