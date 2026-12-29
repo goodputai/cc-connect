@@ -365,7 +365,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 			reconciledStale = c.staleDispatchedTurnReasonLocked(it, views[it.Instance], now)
 		}
 		// A timeout does not authorize dropping ownership or forcing a takeover.
-		if canReconcile && it.OrphanStop == nil && it.StartedAt != nil && now.Sub(*it.StartedAt) >= c.turnTimeout && (reconciledStale == "" || strings.HasPrefix(reconciledStale, "timed_out")) {
+		if canReconcile && it.OrphanStop == nil && it.StartedAt != nil && now.Sub(*it.StartedAt) >= c.turnTimeout && reconciledStale != "lost-finish" {
 			if !cancelling {
 				return nil, http.StatusConflict, errQueueSessionBusy
 			}
@@ -388,6 +388,11 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	}
 
 	next := it.clone()
+	// Receipt credentials cannot follow replaced work onto another lane.
+	if detachedTurn(it) && (req.Executor != nil || (req.Prompt != nil && *req.Prompt != it.Prompt)) {
+		next.Attempt, next.TurnID = "", ""
+		next.CheckRestart = false
+	}
 	var changed []string
 	if reconciledStale != "" {
 		next.DispatchedAt, next.ExecutionStartedAt = nil, nil

@@ -12013,6 +12013,11 @@ func (e *Engine) stopMatchedInteractiveSession(sessionKey string, notifyQueued b
 	state, ok := e.interactiveStates[sessionKey]
 	if !ok || state == nil {
 		e.interactiveMu.Unlock()
+		if tryRoute != "" {
+			// Report a missing target explicitly. Only contention skips
+			// the conditional match entirely.
+			match(nil)
+		}
 		return false
 	}
 	if match == nil {

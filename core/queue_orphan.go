@@ -32,7 +32,32 @@ func detachedTurn(it *queueItem) bool {
 	return it.Status == queueStatusQueued && it.Executor == nil && it.Attempt != "" && it.TurnID != ""
 }
 
-// A logical replacement is safe again once the original turn is gone.
+const queueTurnAbsent = "orphan turn absent"
+
+// Keep the receipt identity independent from ownership. A dependency
+// notice can overwrite LastError, so inspect the original transition and
+// subsequent exit evidence. Older journals also retained both IDs for
+// ordinary failures. Missing evidence never authorizes offline replacement.
+func pendingDetachedExit(it *queueItem) (time.Time, bool) {
+	for i := len(it.History) - 1; i > 0; i-- {
+		ev, prev := it.History[i], it.History[i-1]
+		if ev.Note == queueTurnAbsent {
+			return time.Time{}, false
+		}
+		if ev.Status == queueStatusQueued && prev.Status == queueStatusRunning {
+			uncertain := ev.Note == "timed_out" || strings.HasPrefix(ev.Note, "timed_out:") ||
+				ev.Note == "lost-finish: executor unreachable" || ev.Note == "lost-finish: executor unknown"
+			return ev.At, uncertain && prev.Note != queueTurnAbsent
+		}
+	}
+	return time.Time{}, true
+}
+
+func turnAbsent(it *queueItem, v queueView) bool {
+	row, ok := v.session(it.Project, it.SessionKey)
+	return !ok || row.ItemID != it.ID || (it.TurnID != "" && row.TurnID != "" && row.TurnID != it.TurnID)
+}
+
 func (c *queueCenter) detachedBusyLocked(it *queueItem, view queueView, now time.Time) bool {
 	if !detachedTurn(it) {
 		return false
@@ -40,22 +65,30 @@ func (c *queueCenter) detachedBusyLocked(it *queueItem, view queueView, now time
 	if c.inflight[it.ID] || c.takeoverStops[it.ID] {
 		return true
 	}
-	if !freshOrphanView(view, now) {
-		// Older journals retained both IDs even for an acknowledged failure.
-		// Read the actual running -> queued transition, not a later diagnostic
-		// (e.g. dependency cancellation). Missing evidence stays reserved.
-		for i := len(it.History) - 1; i > 0; i-- {
-			ev := it.History[i]
-			if ev.Status == queueStatusQueued && it.History[i-1].Status == queueStatusRunning {
-				// Bare lost-finish comes from a newer observation of absence.
-				return ev.Note == "timed_out" || strings.HasPrefix(ev.Note, "timed_out:") ||
-					ev.Note == "lost-finish: executor unreachable" || ev.Note == "lost-finish: executor unknown"
-			}
-		}
-		return true
+	if freshOrphanView(view, now) && (it.StartedAt == nil || view.FetchedAt.After(*it.StartedAt)) {
+		row, _ := view.session(it.Project, it.SessionKey)
+		return row.ItemID == it.ID && (row.TurnID == it.TurnID || (row.TurnID == "" && row.Attempt != ""))
 	}
-	row, _ := view.session(it.Project, it.SessionKey)
-	return row.ItemID == it.ID && row.TurnID == it.TurnID
+	_, pending := pendingDetachedExit(it)
+	return pending
+}
+
+// Without a pending stop the executor can still disappear between the
+// disconnect and a later administrative edit. Persist that observation once.
+func (c *queueCenter) observeDetachedExitLocked(it *queueItem, v queueView, now time.Time) {
+	if !detachedTurn(it) || !freshOrphanView(v, now) || c.inflight[it.ID] || c.takeoverStops[it.ID] {
+		return
+	}
+	since, pending := pendingDetachedExit(it)
+	if !pending || !v.FetchedAt.After(since) || !turnAbsent(it, v) {
+		return
+	}
+	next := it.clone()
+	next.CheckRestart = false
+	next.note(now, next.Status, queueTurnAbsent)
+	if err := c.commitLocked(queueTurnAbsent, next); err != nil {
+		slog.Warn("detached turn exit not persisted", "error", err)
+	}
 }
 
 func (c *queueCenter) orphanCandidate(it *queueItem, v queueView, now time.Time) (queueSession, bool) {
@@ -137,22 +170,20 @@ func (c *queueCenter) reconcileOrphanLocked(it *queueItem, v queueView, views ma
 	if c.takeoverStops[it.ID] || c.inflight[it.ID] || !freshOrphanView(v, now) {
 		return false
 	}
-	row, found := v.session(it.Project, it.SessionKey)
-	if !found || row.ItemID != it.ID || (row.TurnID != "" && row.TurnID != it.TurnID) {
+	if turnAbsent(it, v) {
 		if !v.FetchedAt.After(it.OrphanStop.RequestedAt) {
 			return false
 		}
 		next := it.clone()
 		next.OrphanStop = nil
-		// This observation proves exit. Do not re-reserve the item when
-		// the peer later goes offline. Keep Attempt for the receipt key.
-		next.TurnID = ""
+		// Releasing the lane must not weaken validation of a late result.
+		next.note(now, next.Status, queueTurnAbsent)
 		next.CheckRestart = false
 		if next.hasDispatchedTurn() && c.resumeAfterRestart && queueExecutionRestarted(next, v) {
 			c.resumeRestartLocked(next)
 		} else if next.hasDispatchedTurn() {
 			c.failRunningLocked(next, views, "timed_out: no finished report within "+c.turnTimeout.String())
-		} else if err := c.commitLocked("orphan turn absent", next); err != nil {
+		} else if err := c.commitLocked(queueTurnAbsent, next); err != nil {
 			slog.Warn("orphan release not persisted", "error", err)
 		}
 		return false

@@ -384,15 +384,14 @@ func (x *queueExecutor) reportTurn(entry *queueExecution) {
 		entry.observation.mu.Lock()
 		stopStarted := entry.observation.stopStarted
 		entry.observation.mu.Unlock()
-		if stopStarted && result.Status == queueReportFailed {
-			ctx, cancel := context.WithTimeout(x.ctx, queueStopWait)
-			defer cancel()
-			select {
-			case <-ctx.Done():
-			case <-entry.stopDone:
+		if stopStarted {
+			// A result can race a matched stop, even on success. Keep the
+			// lane visible until both Close and the turn actually return.
+			for _, done := range []<-chan struct{}{entry.stopDone, entry.runDone} {
 				select {
-				case <-ctx.Done():
-				case <-entry.runDone:
+				case <-x.ctx.Done():
+					return
+				case <-done:
 				}
 			}
 		}
@@ -492,14 +491,15 @@ func (x *queueExecutor) stop(ctx context.Context, req queueStopRequest) (int, er
 				return
 			}
 		}
-		ready := false
+		checked := false
 		entry.engine.stopMatchedInteractiveSession(key, true, func(state *interactiveState) bool {
+			checked = true
 			o.mu.Lock()
 			defer o.mu.Unlock()
-			if ctx.Err() != nil || state.queueTurn != o || state.stopped || !matchesLocked() {
+			if state == nil || ctx.Err() != nil || state.queueTurn != o || state.stopped || !matchesLocked() {
+				decision <- errQueueTurnChanged
 				return false
 			}
-			ready = true
 			if o.stopStarted {
 				decision <- errQueueStopPending
 				return false
@@ -511,8 +511,13 @@ func (x *queueExecutor) stop(ctx context.Context, req queueStopRequest) (int, er
 			decision <- nil
 			return true
 		}, func() { close(entry.stopDone) }, true, route)
-		if !ready {
-			decision <- errQueueTurnChanged
+		if !checked {
+			// Only the nonblocking route can skip the check on contention.
+			if route != "" {
+				decision <- errQueueSessionBusy
+			} else {
+				decision <- errQueueTurnChanged
+			}
 		}
 	}()
 	select {
@@ -536,9 +541,14 @@ func (p *queueRemote) stopTurn(ctx context.Context, req queueStopRequest) error 
 	case http.StatusAccepted:
 		return nil
 	case http.StatusConflict:
-		var conflict struct{ Error string }
-		if err := json.NewDecoder(res.Body).Decode(&conflict); err == nil && conflict.Error == errQueueStopPending.Error() {
-			return errQueueStopPending
+		var conflict struct{ Code, Error string }
+		if err := json.NewDecoder(res.Body).Decode(&conflict); err == nil {
+			switch {
+			case conflict.Code == queueCodeSessionBusy:
+				return errQueueSessionBusy
+			case conflict.Error == errQueueStopPending.Error():
+				return errQueueStopPending
+			}
 		}
 		return errQueueTurnChanged
 	default:

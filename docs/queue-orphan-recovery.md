@@ -26,7 +26,9 @@ Content-Type: application/json
 
 A conflict returns 409. A 202 acknowledges a durable request. The lane stays
 reserved until a matching terminal report or a fresh observation requested
-after the intent confirms that the original turn is gone. On disconnect, wait
+after the intent confirms that the original turn is gone. A matched stop waits for backend close and
+turn return before reporting its result, even after the ordinary stop
+warning timeout. On disconnect, wait
 for confirmation. Never replace the request with an unconditional takeover.
 
 Retries and replay use the original activity timestamp. A later event,
@@ -36,7 +38,9 @@ another full quiet interval (the configured stop_after, default 30 minutes)
 before a separate decision is journaled. The next pass rechecks the decision.
 The executor checks again under its interaction lock and closes only the
 matched backend. A busy interaction lock declines this attempt without
-waiting for a backend injection under the engine-wide lock. A pending
+waiting for a backend injection under the engine-wide lock. The existing
+session_busy conflict lets an ordinary stall retry on a later scheduler
+pass. A successful context reminder also advances the event timestamp. A pending
 automatic stop cannot redispatch the item after the hard deadline, even
 when its failure report arrives before a new stop intent.
 A successful late report for an exact detached timeout under
@@ -45,7 +49,11 @@ An acknowledged failure retires the turn ID. Operators can still reassign
 that order if its original peer is later retired. For old journals which
 kept both IDs, the offline check uses the recorded transition to queued,
 so a later dependency notice does not overwrite the original outcome.
-A newer poll that already saw the turn disappear remains evidence of exit.
+A newer poll that saw the turn disappear remains evidence of exit even
+after retirement and replay. The journal records this separately from
+the receipt IDs, so a different turn cannot settle a pending restart.
+Replacing the prompt or executor of a detached order retires the old IDs.
+At the deadline, a disconnect alone cannot authorize an assignment change.
 After a disconnect, a detached turn without a stop can also be released by
 an explicit failure matching both IDs and the original executor start time.
 This leaves the order queued without another wake or automatic restart.

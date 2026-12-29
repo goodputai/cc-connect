@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -72,7 +73,7 @@ func TestQueueOrphanStopCannotCancelSuccessor(t *testing.T) {
 }
 
 func TestQueueOrphanExecutorRechecks(t *testing.T) {
-	for _, change := range []string{"zero", "future", "finished", "halt", "halt-error"} {
+	for _, change := range []string{"zero", "future", "finished", "halt", "halt-error", "missing"} {
 		t.Run(change, func(t *testing.T) {
 			x, state, req := orphanExecutorFixture(t, &stubAgentSession{})
 			switch change {
@@ -86,6 +87,8 @@ func TestQueueOrphanExecutorRechecks(t *testing.T) {
 				checks++
 				if checks == 2 {
 					switch change {
+					case "missing":
+						delete(x.items[req.ItemID].engine.interactiveStates, qcKey)
 					case "finished":
 						state.queueTurn.finish(queueReportDone, "", "done")
 					case "halt":
@@ -407,14 +410,87 @@ func TestQueueOrphanStopDuringBlockedInjection(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("conditional stop blocked sibling session snapshot")
 	}
-	if code != http.StatusConflict || !errors.Is(err, errQueueTurnChanged) {
+	if code != http.StatusConflict || !errors.Is(err, errQueueSessionBusy) {
 		t.Fatal("expected conflict during injection", code, err)
 	}
 	release()
 	if <-injected != http.StatusOK || state.isStopped() {
 		t.Fatal("interrupted active input")
 	}
-	if code, _ := x.stop(t.Context(), stop); code != http.StatusConflict {
-		t.Fatal("stale stop accepted")
+	if code, err := x.stop(t.Context(), stop); code != http.StatusConflict || !errors.Is(err, errQueueTurnChanged) {
+		t.Fatal("expected stale stop after successful injection", code, err)
+	}
+}
+
+func TestQueueOrphanStopWaitsForCloseAndRun(t *testing.T) {
+	for _, tc := range []struct {
+		name, status       string
+		runFirst, shutdown bool
+	}{
+		{"failed", queueReportFailed, true, false},
+		{"racing success", queueReportDone, false, false},
+		{"shutdown", queueReportFailed, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := newBlockingCloseSession("blocking")
+				release := sync.OnceFunc(func() { close(s.releaseClose) })
+				defer release()
+				x, _, req := orphanExecutorFixture(t, s)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				x.ctx = ctx
+				entry := x.items[req.ItemID]
+				entry.runDone = make(chan struct{})
+				entry.engine.sessions.GetOrCreateActive(qcSrcKey)
+				var finished []string
+				x.report = func(_ context.Context, _, event string, report queueTurnReport) error {
+					if event == "finished" {
+						finished = append(finished, report.Status)
+					}
+					return nil
+				}
+				go x.reportTurn(entry)
+				if code, err := x.stop(ctx, req); code != http.StatusAccepted || err != nil {
+					t.Fatal("stop", code, err)
+				}
+				<-s.closeStarted
+				entry.observation.finish(tc.status, "", "result")
+				if tc.runFirst {
+					close(entry.runDone)
+				}
+				assertHeld := func() {
+					t.Helper()
+					time.Sleep(queueStopWait + time.Second)
+					synctest.Wait()
+					rows := x.applySessions(qcLocal, nil)
+					if len(finished) != 0 || len(rows) != 1 || rows[0].ItemID != req.ItemID || !rows[0].StopStarted || rows[0].State != "busy" {
+						t.Fatalf("premature release: reports=%v sessions=%+v", finished, rows)
+					}
+					if entry.engine.queueSessionSnapshot()[qcSrcKey].State != "idle" {
+						t.Fatal("sibling unavailable during stop")
+					}
+				}
+				assertHeld()
+				if tc.shutdown {
+					cancel()
+					synctest.Wait()
+					if len(finished) != 0 || len(x.applySessions(qcLocal, nil)) != 0 {
+						t.Fatal("shutdown did not abandon pending report")
+					}
+					return
+				}
+				release()
+				<-entry.stopDone
+				if !tc.runFirst {
+					assertHeld()
+					close(entry.runDone)
+				}
+				synctest.Wait()
+				if len(finished) != 1 || finished[0] != tc.status || len(x.applySessions(qcLocal, nil)) != 0 {
+					t.Fatalf("unexpected result after exit: %v", finished)
+				}
+			})
+		})
 	}
 }

@@ -1358,9 +1358,11 @@ func (c *queueCenter) step(ctx context.Context) {
 			}
 		}
 		if it.CheckRestart {
-			c.checkRestartAfterDisconnectLocked(it, views[it.Instance])
+			c.checkRestartAfterDisconnectLocked(it, view)
+			it = c.items[it.ID]
 		}
 		if !it.hasDispatchedTurn() {
+			c.observeDetachedExitLocked(it, view, now)
 			continue
 		}
 		if c.checkRunningLocked(it, view, views, now) {
@@ -1533,11 +1535,8 @@ func (c *queueCenter) staleDispatchedTurnReasonLocked(it *queueItem, view queueV
 		}
 		return ""
 	}
-	if view.Reachable && view.FetchedAt != nil && view.FetchedAt.After(*it.StartedAt) {
-		if row, ok := view.session(it.Project, it.SessionKey); !ok || row.ItemID != it.ID ||
-			(it.TurnID != "" && row.TurnID != "" && row.TurnID != it.TurnID) {
-			return "lost-finish"
-		}
+	if freshOrphanView(view, now) && view.FetchedAt.After(*it.StartedAt) && turnAbsent(it, view) {
+		return "lost-finish"
 	}
 	if !view.Reachable && view.UnreachableSince != nil &&
 		now.Sub(*view.UnreachableSince) >= queueExecutorGrace {

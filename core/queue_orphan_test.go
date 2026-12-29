@@ -784,3 +784,98 @@ func TestQueueOrphanRetiresStallBeforeIntent(t *testing.T) {
 		}
 	}
 }
+
+func TestQueueOrphanPatchAtDisconnectDeadline(t *testing.T) {
+	for _, stepFirst := range []bool{false, true} {
+		for _, known := range []bool{false, true} {
+			e, it, _ := orphanFixture(t)
+			since := e.clock.Add(-queueExecutorGrace)
+			e.c.views = func() map[string]queueView {
+				views := map[string]queueView{"backup": {Known: true, Reachable: true, FetchedAt: &e.clock, Sessions: []queueSession{{Project: qcProject, SessionKey: qcKey, State: "idle"}}}}
+				if known {
+					views[qcLocal] = queueView{Known: true, UnreachableSince: &since}
+				}
+				return views
+			}
+			if stepFirst {
+				e.c.step(t.Context())
+			}
+			patch := queuePatchRequest{State: queueStatusQueued, Executor: mustRawJSON(t, queueSource{Instance: "backup", Project: qcProject, SessionKey: qcKey})}
+			_, code, _ := e.c.patch(it.ID, patch)
+			e.c.step(t.Context())
+			got := e.c.lookup(it.ID)
+			if code != 409 || got.TurnID != it.TurnID || got.Attempt != it.Attempt || got.Instance != it.Instance || len(e.sent) != 1 {
+				t.Errorf("step first=%v known=%v PATCH=%d sends=%d", stepFirst, known, code, len(e.sent))
+			}
+		}
+	}
+}
+
+func TestQueueOrphanExitAfterDetachSurvivesRetirement(t *testing.T) {
+	for _, reason := range []string{"timed_out", "lost-finish: executor unreachable"} {
+		t.Run(reason, func(t *testing.T) {
+			e, it, _ := orphanFixture(t)
+			e.c.resumeAfterRestart = true
+			if !e.c.failRunningLocked(it, e.c.views(), reason) {
+				t.Fatal("detach")
+			}
+			e.idle(qcProject, qcKey)
+			e.advance(time.Second)
+			boot := it.StartedAt.Add(-time.Hour)
+			prev := e.c.views
+			e.c.views = func() map[string]queueView {
+				views := prev()
+				v := views[qcLocal]
+				v.ProcessStartedAt = boot
+				views[qcLocal] = v
+				return views
+			}
+			e.c.step(t.Context())
+			observed := e.c.lookup(it.ID)
+			e.c.step(t.Context())
+			replay := newQCEnv(t, e.c.dir)
+			replay.c.views = func() map[string]queueView { return map[string]queueView{} }
+			if got := replay.c.lookup(it.ID); got.Revision != observed.Revision || got.TurnID != it.TurnID || got.Attempt != it.Attempt || got.CheckRestart {
+				t.Fatal("exit lost receipt identity or repeated on every poll")
+			}
+			replacement := "changed work"
+			if _, code, err := replay.c.patch(it.ID, queuePatchRequest{Prompt: &replacement}); code != 200 {
+				t.Fatal("exit forgotten", code, err)
+			}
+			if _, err := replay.c.report(it.ID, "finished", queueTurnReport{Attempt: it.Attempt, TurnID: it.TurnID, Status: queueReportDone, Tail: "late"}); err != nil || replay.status(it.ID) != queueStatusQueued {
+				t.Fatal("old result settled replacement", err)
+			}
+		})
+	}
+}
+
+func TestQueueOrphanRestartKeepsReceiptIdentity(t *testing.T) {
+	e, it, _ := orphanFixture(t)
+	e.c.resumeAfterRestart = true
+	e.c.step(t.Context())
+	e.advance(time.Second)
+	e.idle(qcProject, qcKey)
+	old := e.c.views
+	e.c.views = func() map[string]queueView {
+		views := old()
+		v := views[qcLocal]
+		v.ProcessStartedAt = it.StartedAt.Add(time.Second)
+		views[qcLocal] = v
+		return views
+	}
+	e.c.step(t.Context())
+	if !e.c.lookup(it.ID).RestartPending {
+		t.Fatal("restart not detected")
+	}
+	body := queueTurnReport{Attempt: it.Attempt, TurnID: "wrong", Status: queueReportDone, Tail: "late"}
+	e.c.report(it.ID, "finished", body)
+	if !e.c.lookup(it.ID).RestartPending {
+		t.Fatal("foreign receipt completed pending restart")
+	}
+	body.TurnID = it.TurnID
+	e.c.report(it.ID, "finished", body)
+	e.c.step(t.Context())
+	if e.status(it.ID) != queueStatusDone || len(e.sent) != 1 {
+		t.Fatal("exact receipt lost or replayed")
+	}
+}
