@@ -363,3 +363,58 @@ func TestQueueExecutorMuteSuppressesPromptAndReply(t *testing.T) {
 		t.Fatalf("muted turn posted to chat: %q", got)
 	}
 }
+
+type blockedOrphanSteer struct {
+	midTurnRecordingSession
+	entered, release chan struct{}
+}
+
+func (s *blockedOrphanSteer) SendMidTurn(string, string, []ImageAttachment, []FileAttachment) error {
+	close(s.entered)
+	<-s.release
+	return nil
+}
+
+func TestQueueOrphanStopDuringBlockedInjection(t *testing.T) {
+	s := &blockedOrphanSteer{entered: make(chan struct{}), release: make(chan struct{})}
+	x, state, stop := orphanExecutorFixture(t, s)
+	e := x.items[stop.ItemID].engine
+	e.sessions.GetOrCreateActive(qcSrcKey)
+	steer := queueSteerTurnRequest{ItemID: stop.ItemID, queueSteerRecord: queueSteerRecord{
+		Attempt: stop.Attempt, TurnID: stop.TurnID, queueSteerRequest: queueSteerRequest{Key: "blocked", Prompt: "continue"},
+	}}
+	injected := make(chan int, 1)
+	go func() { code, _ := x.steer(t.Context(), steer); injected <- code }()
+	release := sync.OnceFunc(func() { close(s.release) })
+	defer release()
+	select {
+	case <-s.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("steer never entered backend")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	code, err := x.stop(ctx, stop)
+	// Even after the stop RPC returns, a waiter holding interactiveMu
+	// would still block unrelated sessions until the injection completes.
+	snapshot := make(chan string, 1)
+	go func() { snapshot <- e.queueSessionSnapshot()[qcSrcKey].State }()
+	select {
+	case got := <-snapshot:
+		if got != "idle" {
+			t.Fatal("unrelated session unavailable", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("conditional stop blocked sibling session snapshot")
+	}
+	if code != http.StatusConflict || !errors.Is(err, errQueueTurnChanged) {
+		t.Fatal("expected conflict during injection", code, err)
+	}
+	release()
+	if <-injected != http.StatusOK || state.isStopped() {
+		t.Fatal("interrupted active input")
+	}
+	if code, _ := x.stop(t.Context(), stop); code != http.StatusConflict {
+		t.Fatal("stale stop accepted")
+	}
+}

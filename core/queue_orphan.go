@@ -47,7 +47,9 @@ func (c *queueCenter) detachedBusyLocked(it *queueItem, view queueView, now time
 		for i := len(it.History) - 1; i > 0; i-- {
 			ev := it.History[i]
 			if ev.Status == queueStatusQueued && it.History[i-1].Status == queueStatusRunning {
-				return ev.Note == "timed_out" || strings.HasPrefix(ev.Note, "timed_out:") || strings.HasPrefix(ev.Note, "lost-finish")
+				// Bare lost-finish comes from a newer observation of absence.
+				return ev.Note == "timed_out" || strings.HasPrefix(ev.Note, "timed_out:") ||
+					ev.Note == "lost-finish: executor unreachable" || ev.Note == "lost-finish: executor unknown"
 			}
 		}
 		return true
@@ -145,6 +147,7 @@ func (c *queueCenter) reconcileOrphanLocked(it *queueItem, v queueView, views ma
 		// This observation proves exit. Do not re-reserve the item when
 		// the peer later goes offline. Keep Attempt for the receipt key.
 		next.TurnID = ""
+		next.CheckRestart = false
 		if next.hasDispatchedTurn() && c.resumeAfterRestart && queueExecutionRestarted(next, v) {
 			c.resumeRestartLocked(next)
 		} else if next.hasDispatchedTurn() {

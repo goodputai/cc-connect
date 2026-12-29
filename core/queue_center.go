@@ -1141,6 +1141,7 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 	if event != "started" && event != "finished" {
 		return http.StatusNotFound, errors.New("unknown report")
 	}
+	reportedFailure := event == "finished" && body.Status == queueReportFailed
 	if event == "finished" {
 		if body.Status != queueReportDone && body.Status != queueReportFailed {
 			return http.StatusBadRequest, errors.New("status must be done or failed")
@@ -1164,7 +1165,12 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 		(body.Attempt != it.Attempt || body.TurnID != it.TurnID) {
 		return http.StatusOK, nil
 	}
-	if it.OrphanStop != nil {
+	// The report channel can recover before polling does. An explicit
+	// failure from the same execution confirms exit even without a stop.
+	// Empty done and legacy reports lack evidence for this transition.
+	confirmedFailure := reportedFailure && detachedTurn(it) && body.Attempt == it.Attempt && body.TurnID == it.TurnID &&
+		it.ExecutionStartedAt != nil && !body.StartedAt.IsZero() && body.StartedAt.Equal(*it.ExecutionStartedAt)
+	if it.OrphanStop != nil || confirmedFailure {
 		if event != "finished" {
 			return http.StatusOK, nil
 		}
@@ -1175,6 +1181,7 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 		lateOrphan = body.Status == queueReportDone && detachedTurn(it) && !it.RestartPending
 		if !it.hasDispatchedTurn() && !lateOrphan {
 			it.TurnID = ""
+			it.CheckRestart = false
 			if it.Status == queueStatusQueued {
 				// Retire eligibility for legacy (attempt-only) late reports.
 				it.Attempt = ""
@@ -1220,7 +1227,7 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 		}
 	// A matching terminal failure confirms the turn ended, even when
 	// stopping the agent process raced with another interruption.
-	case event == "finished" && body.Status == queueReportFailed && it.StopRequestedAt != nil &&
+	case event == "finished" && body.Status == queueReportFailed && it.StopRequestedAt != nil && !c.orphanProtected(it) &&
 		body.Attempt == it.Attempt && body.Attempt != "" && body.TurnID == it.TurnID && body.TurnID != "":
 		err = c.completeAutoStopLocked(it, views)
 	case event == "started":

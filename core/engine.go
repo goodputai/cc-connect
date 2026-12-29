@@ -11980,15 +11980,16 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 }
 
 func (e *Engine) stopInteractiveSessionMatching(sessionKey string, notifyQueued bool, match func(*interactiveState) bool, closed func()) bool {
-	return e.stopMatchedInteractiveSession(sessionKey, notifyQueued, match, closed, false)
+	return e.stopMatchedInteractiveSession(sessionKey, notifyQueued, match, closed, false, "")
 }
 
-func (e *Engine) stopMatchedInteractiveSession(sessionKey string, notifyQueued bool, match func(*interactiveState) bool, closed func(), closeOnly bool) bool {
-	// Reserve first, but do not invalidate a later turn's rotation unless
-	// the conditional stop actually matched. Takeover only changes how the
-	// backend is stopped, not which turn the request is allowed to stop.
-	done := e.reserveRotationLifecycle(e.rotationMessageKey(sessionKey))
-	defer done()
+func (e *Engine) stopMatchedInteractiveSession(sessionKey string, notifyQueued bool, match func(*interactiveState) bool, closed func(), closeOnly bool, tryRoute string) bool {
+	// The conditional queue path already reserved the exact message route.
+	// Rediscovering it here could wait behind a backend RPC under interactiveMu.
+	if tryRoute == "" {
+		done := e.reserveRotationLifecycle(e.rotationMessageKey(sessionKey))
+		defer done()
+	}
 	// Capture the target before waking a private handoff. Its owner can
 	// otherwise detach the process before we see it and skip CancelTurn.
 	cancelMatchedRotation := sync.OnceFunc(func() {
@@ -11998,13 +11999,17 @@ func (e *Engine) stopMatchedInteractiveSession(sessionKey string, notifyQueued b
 		} else if !notifyQueued {
 			reason = "message recalled"
 		}
-		e.cancelScheduledRotation(sessionKey, reason)
+		e.cancelRotationForRoute(sessionKey, reason, tryRoute)
 	})
 	if match == nil {
 		// An unconditional stop also cancels registrations on an idle route.
 		defer cancelMatchedRotation()
 	}
-	e.interactiveMu.Lock()
+	if tryRoute == "" {
+		e.interactiveMu.Lock()
+	} else if !e.interactiveMu.TryLock() {
+		return false
+	}
 	state, ok := e.interactiveStates[sessionKey]
 	if !ok || state == nil {
 		e.interactiveMu.Unlock()
@@ -12027,24 +12032,39 @@ func (e *Engine) stopMatchedInteractiveSession(sessionKey string, notifyQueued b
 		return false
 	}
 
-	if match != nil {
-		state.mu.Lock()
-		matched := match(state)
-		state.mu.Unlock()
-		if !matched {
+	if tryRoute != "" {
+		// No waiter behind a backend RPC. Match and detach under the same
+		// locks or decline without consuming the stop authorization.
+		if !state.mu.TryLock() {
 			e.interactiveMu.Unlock()
 			return false
 		}
+		if !match(state) {
+			state.mu.Unlock()
+			e.interactiveMu.Unlock()
+			return false
+		}
+		state.cancelAutoRotateLocked()
+	} else {
+		if match != nil {
+			state.mu.Lock()
+			matched := match(state)
+			state.mu.Unlock()
+			if !matched {
+				e.interactiveMu.Unlock()
+				return false
+			}
+		}
+		e.stopUnsolicitedReader(state)
+		state.mu.Lock()
 	}
-
-	// Stop unsolicited reader before touching state to avoid races.
-	e.stopUnsolicitedReader(state)
-
-	state.mu.Lock()
 	pending := state.pending
 	state.pending = nil
 	agentSession := state.agentSession
 	queueTurn := state.queueTurn
+	if tryRoute != "" {
+		goto detach
+	}
 	state.mu.Unlock()
 
 	// If the agent session supports graceful turn cancellation (e.g. ACP),
@@ -12115,6 +12135,7 @@ func (e *Engine) stopMatchedInteractiveSession(sessionKey string, notifyQueued b
 
 normalCleanup:
 	state.mu.Lock()
+detach:
 	state.markStoppedLocked()
 	sealed := e.sealPushLocked(sessionKey, state)
 	state.mu.Unlock()
@@ -12123,6 +12144,9 @@ normalCleanup:
 		delete(e.interactiveStates, sessionKey)
 	}
 	e.interactiveMu.Unlock()
+	if tryRoute != "" {
+		e.stopUnsolicitedReader(state)
+	}
 	if _, gracefullyCancelled := agentSession.(AgentSessionCanceller); closeOnly || !gracefullyCancelled {
 		cancelMatchedRotation()
 	}

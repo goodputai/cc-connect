@@ -675,3 +675,112 @@ func TestQueueOrphanUnconfirmedOfflineKeepsOwner(t *testing.T) {
 		t.Fatal("unresolved owner", code)
 	}
 }
+
+func TestQueueOrphanFailedAfterDisconnect(t *testing.T) {
+	for _, mode := range []string{"unreachable", "unknown", "timeout", "observed exit"} {
+		t.Run(mode, func(t *testing.T) {
+			e := newQCEnv(t, t.TempDir())
+			e.c.resumeAfterRestart = true
+			start := e.c.startTurn
+			e.c.startTurn = func(ctx context.Context, instance string, req queueTurnRequest) (queueTurnReport, int, error) {
+				r, status, err := start(ctx, instance, req)
+				r.StartedAt = e.clock.Add(-time.Second)
+				return r, status, err
+			}
+			id := e.mustEnqueue("offline", withWake)
+			e.c.step(t.Context())
+			it := e.c.lookup(id)
+			e.advance(e.c.turnTimeout)
+			switch mode {
+			case "unreachable":
+				e.c.views = func() map[string]queueView {
+					return map[string]queueView{qcLocal: {Known: true, UnreachableSince: it.StartedAt}}
+				}
+			case "unknown":
+				e.c.views = func() map[string]queueView { return map[string]queueView{} }
+			case "observed exit":
+				e.idle(qcProject, qcKey)
+			}
+			e.c.step(t.Context())
+			lost := e.c.lookup(id)
+			if !detachedTurn(lost) || lost.OrphanStop != nil || lost.CheckRestart != (mode == "unreachable") || it.ExecutionStartedAt == nil {
+				t.Fatal("expected detached turn", lost)
+			}
+			if mode != "observed exit" {
+				report := func(body queueTurnReport) {
+					t.Helper()
+					if code, err := e.c.report(id, "finished", body); code != 200 || err != nil {
+						t.Fatal(code, err)
+					}
+				}
+				body := queueTurnReport{Attempt: it.Attempt, TurnID: it.TurnID, StartedAt: it.ExecutionStartedAt.UTC(), Status: queueReportFailed, Reason: "quota exhausted"}
+				for _, field := range []string{"attempt", "turn", "no time", "time", "empty done"} {
+					bad := body
+					switch field {
+					case "attempt":
+						bad.Attempt = "old"
+					case "turn":
+						bad.TurnID = "old"
+					case "no time":
+						bad.StartedAt = time.Time{}
+					case "time":
+						bad.StartedAt = bad.StartedAt.Add(time.Second)
+					case "empty done":
+						bad.Status = queueReportDone
+					}
+					report(bad)
+					if e.c.lookup(id).Revision != lost.Revision {
+						t.Fatal("weak evidence retired ownership", field)
+					}
+				}
+				report(body)
+				report(body)
+			}
+			replay := newQCEnv(t, e.c.dir)
+			replay.c.views = func() map[string]queueView {
+				return map[string]queueView{"backup": {Known: true, Reachable: true, FetchedAt: &replay.clock, Sessions: []queueSession{{Project: qcProject, SessionKey: qcKey, State: "idle"}}}}
+			}
+			got := replay.c.lookup(id)
+			patch := queuePatchRequest{Executor: mustRawJSON(t, queueSource{Instance: "backup", Project: qcProject, SessionKey: qcKey})}
+			if _, code, err := replay.c.patch(id, patch); code != 200 {
+				t.Fatal("old turn still blocks recovery", code, err)
+			}
+			if got.Status != queueStatusQueued || got.CheckRestart || len(replay.completions()) != 1 {
+				t.Fatal("unexpected wake or restart", got)
+			}
+			if mode != "observed exit" && (got.Revision != lost.Revision+1 || got.Attempt != "" || got.TurnID != "") {
+				t.Fatal("failed turn not retired exactly once", got)
+			}
+		})
+	}
+}
+
+func TestQueueOrphanRetiresStallBeforeIntent(t *testing.T) {
+	for _, poll := range []bool{false, true} {
+		e, it, r := orphanFixture(t)
+		e.advance(-e.c.turnTimeout + e.c.stopAfter + time.Minute)
+		e.c.stopTurn = func(context.Context, string, queueStopRequest) error { return context.DeadlineExceeded }
+		e.c.step(t.Context())
+		if !e.c.lookup(it.ID).StopFailed {
+			t.Fatal("missing stall failure")
+		}
+		e.advance(e.c.turnTimeout - e.c.stopAfter)
+		if poll {
+			row := e.rows[orphanLane]
+			row.Finished = true
+			e.rows[orphanLane] = row
+			e.c.step(t.Context())
+		}
+		if e.c.lookup(it.ID).OrphanStop != nil {
+			t.Fatal("missing pre-intent window")
+		}
+		if code, err := e.c.report(it.ID, "finished", queueTurnReport{Attempt: r.Attempt, TurnID: r.TurnID, Status: queueReportFailed, Reason: "agent exited"}); code != 200 || err != nil {
+			t.Fatal(code, err)
+		}
+		e.idle(qcProject, qcKey)
+		e.c.step(t.Context())
+		if got := e.c.lookup(it.ID); got.Executor != nil || got.Attempts != 0 || got.Status != queueStatusQueued || len(e.sent) != 1 {
+			t.Errorf("poll=%v old stall retried a timed-out turn, attempts=%d sends=%d", poll, got.Attempts, len(e.sent))
+		}
+	}
+}

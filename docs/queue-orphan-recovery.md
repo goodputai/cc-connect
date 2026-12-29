@@ -35,12 +35,21 @@ explicit request can supply the updated timestamp. Automatic recovery requires
 another full quiet interval (the configured stop_after, default 30 minutes)
 before a separate decision is journaled. The next pass rechecks the decision.
 The executor checks again under its interaction lock and closes only the
-matched backend. A successful late report for an exact detached timeout under
+matched backend. A busy interaction lock declines this attempt without
+waiting for a backend injection under the engine-wide lock. A pending
+automatic stop cannot redispatch the item after the hard deadline, even
+when its failure report arrives before a new stop intent.
+A successful late report for an exact detached timeout under
 recovery uses the existing late receipt path. Cancellation stays terminal.
 An acknowledged failure retires the turn ID. Operators can still reassign
 that order if its original peer is later retired. For old journals which
 kept both IDs, the offline check uses the recorded transition to queued,
 so a later dependency notice does not overwrite the original outcome.
+A newer poll that already saw the turn disappear remains evidence of exit.
+After a disconnect, a detached turn without a stop can also be released by
+an explicit failure matching both IDs and the original executor start time.
+This leaves the order queued without another wake or automatic restart.
+A missing timestamp or an empty success response cannot authorize this.
 
 ## Upgrade and rollback
 

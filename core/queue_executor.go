@@ -476,11 +476,24 @@ func (x *queueExecutor) stop(ctx context.Context, req queueStopRequest) (int, er
 
 	decision := make(chan error, 1)
 	go func() {
+		// Reserve the known route before the final marker check. No file
+		// I/O under interactiveMu and no blocking lock between check and match.
+		route := ""
+		if !req.Takeover {
+			route = entry.request.SessionKey
+			if route == "" {
+				decision <- errQueueTurnChanged
+				return
+			}
+			release := entry.engine.reserveRotationLifecycle(route)
+			defer release()
+			if halted() {
+				decision <- errQueueTurnChanged
+				return
+			}
+		}
 		ready := false
 		entry.engine.stopMatchedInteractiveSession(key, true, func(state *interactiveState) bool {
-			if halted() {
-				return false
-			}
 			o.mu.Lock()
 			defer o.mu.Unlock()
 			if ctx.Err() != nil || state.queueTurn != o || state.stopped || !matchesLocked() {
@@ -497,7 +510,7 @@ func (x *queueExecutor) stop(ctx context.Context, req queueStopRequest) (int, er
 			state.markStoppedLocked()
 			decision <- nil
 			return true
-		}, func() { close(entry.stopDone) }, true)
+		}, func() { close(entry.stopDone) }, true, route)
 		if !ready {
 			decision <- errQueueTurnChanged
 		}
