@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 )
 
@@ -26,11 +25,22 @@ func (c *queueCenter) orphanProtected(it *queueItem) bool {
 	return it.OrphanStop != nil || (it.hasDispatchedTurn() && it.StartedAt != nil && c.now().Sub(*it.StartedAt) >= c.turnTimeout)
 }
 
-// A detached item can still own a live turn. Do not let board edits move
-// its lane (or invalidate its receipt) while that turn is observable.
+// Dependency changes can overwrite LastError. Only persisted identity
+// determines whether an unassigned item may still own an executor turn.
 func detachedTurn(it *queueItem) bool {
-	return it.Status == queueStatusQueued && it.Executor == nil && it.Attempt != "" && it.TurnID != "" &&
-		(it.LastError == "timed_out" || strings.HasPrefix(it.LastError, "timed_out:") || strings.HasPrefix(it.LastError, "lost-finish"))
+	return it.Status == queueStatusQueued && it.Executor == nil && it.Attempt != "" && it.TurnID != ""
+}
+
+// A logical replacement is safe again once the original turn is gone.
+func (c *queueCenter) detachedBusyLocked(it *queueItem, view queueView, now time.Time) bool {
+	if !detachedTurn(it) {
+		return false
+	}
+	if c.inflight[it.ID] || c.takeoverStops[it.ID] || !freshOrphanView(view, now) {
+		return true
+	}
+	row, _ := view.session(it.Project, it.SessionKey)
+	return row.ItemID == it.ID && row.TurnID == it.TurnID
 }
 
 func (c *queueCenter) orphanCandidate(it *queueItem, v queueView, now time.Time) (queueSession, bool) {

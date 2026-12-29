@@ -514,3 +514,102 @@ func TestQueueOrphanRetiresFailedStall(t *testing.T) {
 		t.Fatal("stale automatic retry", got.Status, e.status(side))
 	}
 }
+
+func TestQueueOrphanLogicalTakeoverAfterExit(t *testing.T) {
+	e, it, _ := orphanFixture(t)
+	e.c.step(t.Context())
+	replacement := e.mustEnqueue("replacement")
+	m := queueAppendMatch{queueSteerRequest: queueSteerRequest{Key: "take", Prompt: "replacement", Kind: queueAppendTakeover, SupersededBy: replacement, Source: w6Source()}}
+	e.c.stopTurn = func(context.Context, string, queueStopRequest) error { t.Fatal("unexpected stop"); return nil }
+	if _, code, _ := e.c.appendOrder(t.Context(), it.ID, m); code != 409 {
+		t.Fatal("live", code)
+	}
+	e.advance(time.Second)
+	e.idle(qcProject, qcKey)
+	e.c.step(t.Context())
+	if _, code, err := e.c.appendOrder(t.Context(), it.ID, m); code != 200 || e.c.lookup(it.ID).SupersededBy != replacement {
+		t.Fatal("exited", code, err)
+	}
+}
+
+func TestQueueOrphanDependencyCancellation(t *testing.T) {
+	for _, when := range []string{"before", "after"} {
+		t.Run(when, func(t *testing.T) {
+			e, it, r := orphanFixture(t)
+			if !e.c.persistFailureLocked(it, "timed_out") {
+				t.Fatal("fixture")
+			}
+			dep := e.mustEnqueue("dependency")
+			waits, _ := json.Marshal([]string{dep})
+			if _, code, err := e.c.patch(it.ID, queuePatchRequest{WaitsOn: waits}); code != 200 {
+				t.Fatal(code, err)
+			}
+			cancel := func() {
+				if _, code, err := e.c.cancel(dep, "withdraw"); code != 200 {
+					t.Fatal(code, err)
+				}
+			}
+			if when == "before" {
+				cancel()
+			}
+			if _, code, err := e.c.orphanStop(it.ID, r); code != 202 {
+				t.Fatal("lost identity", code, err)
+			}
+			if when == "after" {
+				cancel()
+			}
+			if code, err := e.c.report(it.ID, "finished", queueTurnReport{Attempt: r.Attempt, TurnID: r.TurnID, Status: queueReportDone, Tail: "late"}); code != 200 || e.status(it.ID) != queueStatusDone {
+				t.Fatal("lost result", code, err)
+			}
+		})
+	}
+}
+
+func TestQueueOrphanHaltedFallbackSide(t *testing.T) {
+	e, it, _ := orphanFixture(t)
+	if !e.c.persistFailureLocked(it, "timed_out") {
+		t.Fatal("fixture")
+	}
+	id := e.mustEnqueue("cron:side:20261229T1200", func(r *queueEnqueueRequest) {
+		r.NewSession = true
+		r.SessionKey = "missing-primary"
+		r.FallbackExecutors = []queueSource{*it.Executor}
+	})
+	if e.c.lookup(id).lane() != it.lane() {
+		t.Fatal("did not select backup")
+	}
+	e.halted["missing-primary"] = true
+	e.c.stopTurn = func(context.Context, string, queueStopRequest) error { t.Fatal("forbidden stop"); return nil }
+	e.c.step(t.Context())
+	e.c.step(t.Context())
+	if e.c.lookup(it.ID).OrphanStop != nil {
+		t.Fatal("halted primary triggered recovery")
+	}
+	e.halted["missing-primary"] = false
+	e.c.step(t.Context())
+	if e.c.lookup(it.ID).OrphanStop == nil {
+		t.Fatal("eligible side order did not recover")
+	}
+}
+
+func TestQueueOrphanBusyCronPrefix(t *testing.T) {
+	e, it, _ := orphanFixture(t)
+	if !e.c.persistFailureLocked(it, "timed_out") {
+		t.Fatal("fixture")
+	}
+	active := e.mustEnqueue("cron:parallel:20261229T1200", func(r *queueEnqueueRequest) { r.SessionKey = qcSrcKey })
+	e.c.step(t.Context())
+	if e.status(active) != queueStatusRunning {
+		t.Fatal("no running cron")
+	}
+	e.mustEnqueue("cron:parallel:20261229T1201", func(r *queueEnqueueRequest) { r.NewSession = true })
+	e.c.step(t.Context())
+	if e.c.lookup(it.ID).OrphanStop != nil {
+		t.Fatal("excluded cron caused a stop")
+	}
+	e.finish(active, queueReportDone, "done")
+	e.c.step(t.Context())
+	if e.c.lookup(it.ID).OrphanStop == nil {
+		t.Fatal("free prefix did not allow recovery")
+	}
+}

@@ -1258,6 +1258,22 @@ func (c *queueCenter) queueItemPendingLocked(it *queueItem) bool {
 	return it.Status == queueStatusQueued && it.Executor != nil && !it.RetryHeld && c.dependenciesDoneLocked(it.WaitsOn)
 }
 
+// Both ordinary dispatch and recovery on behalf of a queued side order
+// must respect the same dependencies, cron exclusion and primary halt.
+func (c *queueCenter) canDispatchLocked(it *queueItem, busyCronPrefix map[string]bool) bool {
+	if !c.queueItemDispatchableLocked(it) {
+		return false
+	}
+	if prefix := cronQueuePrefix(it.IdempotencyKey); prefix != "" && busyCronPrefix[prefix] {
+		return false
+	}
+	if it.hasFallback() {
+		halted, err := c.isItemGroupHalted(it)
+		return err == nil && !halted
+	}
+	return true
+}
+
 // step runs timeouts and lost-finish checks before dispatching the first
 // eligible item in each lane.
 func (c *queueCenter) step(ctx context.Context) {
@@ -1398,7 +1414,7 @@ func (c *queueCenter) step(ctx context.Context) {
 				!c.inflight[old.ID] && !c.takeoverStops[old.ID] && (old.Status == queueStatusCancelled || detachedTurn(old)) {
 				if evidence, ok := c.orphanCandidate(old, view, now); ok {
 					for _, pending := range c.laneOrderLocked(lane) {
-						if pending.NewSession && c.queueItemDispatchableLocked(pending) {
+						if pending.NewSession && c.canDispatchLocked(pending, busyCronPrefix) {
 							if err := c.persistOrphanLocked(old, evidence, now); err != nil {
 								slog.Warn("queued side recovery not persisted", "item_id", old.ID, "error", err)
 							}
@@ -1432,16 +1448,8 @@ func (c *queueCenter) step(ctx context.Context) {
 			continue
 		}
 		for _, head := range c.laneOrderLocked(lane) {
-			if !c.queueItemDispatchableLocked(head) {
+			if !c.canDispatchLocked(head, busyCronPrefix) {
 				continue
-			}
-			if prefix := cronQueuePrefix(head.IdempotencyKey); prefix != "" && busyCronPrefix[prefix] {
-				continue
-			}
-			if head.hasFallback() {
-				if halted, err := c.isItemGroupHalted(head); err != nil || halted {
-					continue
-				}
 			}
 			next := head.clone()
 			next.clearCompletionPreempt()

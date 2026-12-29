@@ -346,12 +346,8 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	if cancelling && req.Prompt != nil && (c.orphanProtected(it) || detachedTurn(it)) {
 		return conflict("cannot replace a timed-out order while cancelling")
 	}
-	if !cancelling && detachedTurn(it) && (req.State != "" || req.Executor != nil || req.Prompt != nil) {
-		view := views[it.Instance]
-		row, _ := view.session(it.Project, it.SessionKey)
-		if !freshOrphanView(view, now) || (row.ItemID == it.ID && row.TurnID == it.TurnID) {
-			return nil, http.StatusConflict, errQueueSessionBusy
-		}
+	if !cancelling && (req.State != "" || req.Executor != nil || req.Prompt != nil) && c.detachedBusyLocked(it, views[it.Instance], now) {
+		return nil, http.StatusConflict, errQueueSessionBusy
 	}
 	if it.OrphanStop != nil && !cancelling {
 		return conflict("waiting for orphan turn to exit")
