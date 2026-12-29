@@ -150,7 +150,9 @@ func TestQueueOrphanFinishedAwaitingAck(t *testing.T) {
 	if code, _ := x.stop(t.Context(), r); code != 409 {
 		t.Fatal(code)
 	}
-	e.finish(it.ID, "done", "ok")
+	if code, err := e.c.report(it.ID, "finished", queueTurnReport{Status: queueReportDone, Tail: "ok", Attempt: r.Attempt, TurnID: r.TurnID}); code != 200 || err != nil {
+		t.Fatal(code, err)
+	}
 	if e.status(it.ID) != queueStatusDone {
 		t.Fatal("completion not accepted")
 	}
@@ -350,5 +352,165 @@ func TestQueueOrphanDetachedCancelOffline(t *testing.T) {
 	e.c.step(t.Context())
 	if calls != 1 {
 		t.Fatalf("stops=%d", calls)
+	}
+}
+
+func TestQueueOrphanRenewalAfterReplay(t *testing.T) {
+	for _, explicit := range []bool{true, false} {
+		name := "quiet"
+		if explicit {
+			name = "explicit"
+		}
+		t.Run(name, func(t *testing.T) {
+			e, it, r := orphanFixture(t)
+			side := e.mustEnqueue("wait", func(x *queueEnqueueRequest) { x.NewSession = true })
+			e.advance(time.Second)
+			t1 := e.clock
+			row := e.rows[orphanLane]
+			row.LastEventAt = &t1
+			replay := newQCEnv(t, e.c.dir)
+			replay.clock = t1
+			replay.rows[orphanLane] = row
+			calls := 0
+			replay.c.stopTurn = func(_ context.Context, _ string, got queueStopRequest) error {
+				calls++
+				if !got.LastEventAt.Equal(t1) || got.Takeover || got.Attempt != r.Attempt || got.TurnID != r.TurnID {
+					t.Fatal(got)
+				}
+				return nil
+			}
+			replay.c.step(t.Context())
+			if _, code, _ := replay.c.orphanStop(it.ID, r); code != 409 {
+				t.Fatal("replayed old stop", code)
+			}
+			if explicit {
+				r.LastEventAt = t1
+				if _, code, _ := replay.c.orphanStop(it.ID, r); code != 202 {
+					t.Fatal("fresh evidence rejected", code)
+				}
+			} else {
+				replay.advance(replay.c.stopAfter - time.Second)
+				replay.c.step(t.Context())
+				if got := replay.c.lookup(it.ID).OrphanStop; got == nil || !got.LastEventAt.Equal(r.LastEventAt) {
+					t.Fatal("old stop rebased", got)
+				}
+				replay.advance(time.Second)
+				replay.c.step(t.Context())
+			}
+			if got := replay.c.lookup(it.ID).OrphanStop; calls != 0 || got == nil || !got.LastEventAt.Equal(t1) {
+				t.Fatal("missing separate WAL decision", got, calls)
+			}
+			replay.c.step(t.Context())
+			if calls != 1 || len(replay.sent) != 0 {
+				t.Fatal(calls, replay.sent)
+			}
+			replay.advance(time.Second)
+			replay.idle(qcProject, qcKey)
+			replay.c.step(t.Context())
+			replay.c.step(t.Context())
+			if replay.status(side) != queueStatusRunning || len(replay.sent) != 1 {
+				t.Fatal("side remains stuck")
+			}
+		})
+	}
+}
+
+func TestQueueOrphanDeadlineBeforeScheduler(t *testing.T) {
+	e, it, _ := orphanFixture(t)
+	replacement := e.mustEnqueue("replacement")
+	e.halted[qcKey] = true
+	e.c.stopTurn = func(context.Context, string, queueStopRequest) error { t.Fatal("forced stop across halt"); return nil }
+	m := queueAppendMatch{queueSteerRequest: queueSteerRequest{Key: "take", Prompt: "replacement", Kind: queueAppendTakeover, SupersededBy: replacement, Source: w6Source()}}
+	if _, code, _ := e.c.appendOrder(t.Context(), it.ID, m); code != 409 || e.c.lookup(it.ID).SupersededBy != "" {
+		t.Fatal("deadline race", code)
+	}
+}
+
+func TestQueueOrphanDetachedOwnership(t *testing.T) {
+	for _, name := range []string{"reassign", "other", "prompt", "cancel-edit", "late", "cron"} {
+		t.Run(name, func(t *testing.T) {
+			e, it, r := orphanFixture(t)
+			if !e.c.persistFailureLocked(it, "timed_out: no finished report within 1h0m0s") {
+				t.Fatal("fixture")
+			}
+			switch name {
+			case "late":
+				if _, code, _ := e.c.orphanStop(it.ID, r); code != 202 {
+					t.Fatal(code)
+				}
+				body := queueTurnReport{Attempt: r.Attempt, TurnID: r.TurnID, Status: queueReportDone, Tail: "late"}
+				for range 2 {
+					if code, err := e.c.report(it.ID, "finished", body); code != 200 || err != nil {
+						t.Fatal(code, err)
+					}
+				}
+				if got := e.c.lookup(it.ID); got.Status != queueStatusDone || got.Tail != "late" || got.OrphanStop != nil {
+					t.Fatal("lost late receipt", got.Status, got.Tail)
+				}
+			case "cron":
+				side := e.mustEnqueue("cron:orphan:20261229T1200", func(x *queueEnqueueRequest) { x.NewSession = true })
+				count := 0
+				e.c.stopTurn = func(_ context.Context, _ string, got queueStopRequest) error {
+					if got != r {
+						t.Fatal(got)
+					}
+					count++
+					return nil
+				}
+				e.c.step(t.Context())
+				e.c.step(t.Context())
+				if count != 1 || e.status(side) != queueStatusQueued {
+					t.Fatal("cron recovery", count)
+				}
+				e.advance(time.Second)
+				e.idle(qcProject, qcKey)
+				e.c.step(t.Context())
+				e.c.step(t.Context())
+				if e.status(side) != queueStatusRunning || len(e.sent) != 2 {
+					t.Fatal("no cron handoff")
+				}
+			default:
+				var p queuePatchRequest
+				if name == "prompt" || name == "cancel-edit" {
+					s := "new work"
+					p.Prompt = &s
+					if name == "cancel-edit" {
+						p.State = queueStatusCancelled
+						p.Reason = "cancel"
+					}
+				} else {
+					dst := *it.Executor
+					if name == "other" {
+						dst.SessionKey = qcSrcKey
+					}
+					p.Executor, _ = json.Marshal(dst)
+				}
+				if _, code, _ := e.c.patch(it.ID, p); code != 409 || e.c.lookup(it.ID).Attempt != r.Attempt {
+					t.Fatal("lost ownership", code)
+				}
+			}
+		})
+	}
+}
+
+func TestQueueOrphanRetiresFailedStall(t *testing.T) {
+	e, it, r := orphanFixture(t)
+	e.advance(-e.c.turnTimeout + e.c.stopAfter + time.Minute)
+	e.c.stopTurn = func(context.Context, string, queueStopRequest) error { return context.DeadlineExceeded }
+	e.c.step(t.Context())
+	if got := e.c.lookup(it.ID); !got.StopFailed || got.StopRequestedAt == nil {
+		t.Fatal("missing prior stall failure")
+	}
+	e.advance(e.c.turnTimeout - e.c.stopAfter)
+	side := e.mustEnqueue("side", func(x *queueEnqueueRequest) { x.NewSession = true })
+	e.c.stopTurn = func(context.Context, string, queueStopRequest) error { return nil }
+	e.c.step(t.Context())
+	if code, err := e.c.report(it.ID, "finished", queueTurnReport{Attempt: r.Attempt, TurnID: r.TurnID, Status: queueReportFailed, Reason: "interrupted"}); code != 200 || err != nil {
+		t.Fatal(code, err)
+	}
+	e.idle(qcProject, qcKey)
+	e.c.step(t.Context())
+	if got := e.c.lookup(it.ID); got.Executor != nil || got.OrphanStop != nil || e.status(side) != queueStatusRunning {
+		t.Fatal("stale automatic retry", got.Status, e.status(side))
 	}
 }

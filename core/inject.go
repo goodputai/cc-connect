@@ -98,6 +98,11 @@ func injectIntoStateLocked(state *interactiveState, prompt, messageID string, im
 	if err := sender.SendMidTurn(prompt, messageID, images, files); err != nil {
 		return "", fmt.Errorf("inject: %w", err)
 	}
+	// All injection paths, including human input, invalidate pending
+	// conditional stops before releasing the same lock used to match them.
+	if state.queueTurn != nil {
+		state.queueTurn.recordEvent(time.Now())
+	}
 	return InjectInjected, nil
 }
 

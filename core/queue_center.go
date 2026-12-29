@@ -1159,13 +1159,21 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 	if it == nil {
 		return http.StatusNotFound, errors.New("item not found")
 	}
+	lateOrphan := false
+	if c.orphanProtected(it) && event == "finished" && it.TurnID != "" &&
+		(body.Attempt != it.Attempt || body.TurnID != it.TurnID) {
+		return http.StatusOK, nil
+	}
 	if it.OrphanStop != nil {
-		if event != "finished" || body.Attempt != it.Attempt || body.TurnID != it.TurnID {
+		if event != "finished" {
 			return http.StatusOK, nil
 		}
 		it = it.clone()
 		it.OrphanStop = nil
-		if !it.hasDispatchedTurn() && !(body.Status == queueReportDone && lateAfterLostFinish(it, body)) {
+		// A detached timeout under conditional recovery has a verified
+		// tuple. Do not discard its exact successful receipt.
+		lateOrphan = body.Status == queueReportDone && detachedTurn(it) && !it.RestartPending
+		if !it.hasDispatchedTurn() && !lateOrphan {
 			if err := c.commitLocked("orphan turn finished", it); err != nil {
 				return http.StatusServiceUnavailable, err
 			}
@@ -1179,7 +1187,7 @@ func (c *queueCenter) report(itemID, event string, body queueTurnReport) (int, e
 		}
 		return http.StatusOK, nil
 	}
-	if event == "finished" && body.Status == queueReportDone && lateAfterLostFinish(it, body) {
+	if event == "finished" && body.Status == queueReportDone && (lateOrphan || lateAfterLostFinish(it, body)) {
 		if body.QueueReceipt == nil && it.appendCount() == 0 {
 			return c.acceptLateDoneLocked(it, body, views)
 		}
@@ -1384,6 +1392,21 @@ func (c *queueCenter) step(ctx context.Context) {
 			continue
 		}
 		if row, ok := view.session(it.Project, it.SessionKey); ok && row.State != "idle" {
+			// Cron, replay and fallback may put a side order in the lane
+			// without passing through interactive new_session admission.
+			if old := c.items[row.ItemID]; old != nil && old.lane() == lane && old.OrphanStop == nil &&
+				!c.inflight[old.ID] && !c.takeoverStops[old.ID] && (old.Status == queueStatusCancelled || detachedTurn(old)) {
+				if evidence, ok := c.orphanCandidate(old, view, now); ok {
+					for _, pending := range c.laneOrderLocked(lane) {
+						if pending.NewSession && c.queueItemDispatchableLocked(pending) {
+							if err := c.persistOrphanLocked(old, evidence, now); err != nil {
+								slog.Warn("queued side recovery not persisted", "item_id", old.ID, "error", err)
+							}
+							break
+						}
+					}
+				}
+			}
 			if stop, matched := c.claimDirectPreemptLocked(it.Instance, lane, row, now, busyCronPrefix); matched {
 				preempting[lane] = true
 				if stop.request.Preempt {

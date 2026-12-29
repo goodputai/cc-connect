@@ -24,6 +24,142 @@ func TestQueueExecutorRejectsStopAlreadyStarted(t *testing.T) {
 	}
 }
 
+func orphanExecutorFixture(t *testing.T, backend AgentSession) (*queueExecutor, *interactiveState, queueStopRequest) {
+	t.Helper()
+	req := queueStopRequest{ItemID: "q", Attempt: "a", TurnID: "t", LastEventAt: time.Now().UTC()}
+	o := &queueTurnObservation{lastEventAt: req.LastEventAt, ended: make(chan queueTurnReport, 1)}
+	e := newTestEngine()
+	state := &interactiveState{agentSession: backend, queueTurn: o, midTurnReady: true}
+	e.interactiveStates[qcKey] = state
+	x := newQueueExecutor(nil, t.Context(), nil)
+	x.items[req.ItemID] = &queueExecution{
+		request: queueTurnRequest{ItemID: req.ItemID, Attempt: req.Attempt, Project: qcProject, SessionKey: qcKey},
+		start:   queueTurnReport{TurnID: req.TurnID}, observation: o, engine: e, key: qcKey, stopDone: make(chan struct{}),
+	}
+	return x, state, req
+}
+
+type orphanCancelSession struct {
+	stubAgentSession
+	current, cancelled string
+	closed             bool
+}
+
+func (s *orphanCancelSession) CancelTurn() error { s.cancelled = s.current; return nil }
+func (s *orphanCancelSession) Close() error      { s.closed = true; return nil }
+
+func TestQueueOrphanStopCannotCancelSuccessor(t *testing.T) {
+	s := &orphanCancelSession{current: "original"}
+	x, state, req := orphanExecutorFixture(t, s)
+	// The engine stops the reader after releasing the match lock. A backend
+	// which resolves CancelTurn by current turn may already have advanced.
+	sealed := false
+	state.unsolicitedCancel = func() {
+		sealed = state.isStopped()
+		s.current = "successor"
+	}
+	if code, err := x.stop(t.Context(), req); code != http.StatusAccepted || err != nil {
+		t.Fatalf("conditional stop = %d %v", code, err)
+	}
+	select {
+	case <-x.items[req.ItemID].stopDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("matched backend never closed")
+	}
+	if !sealed || !s.closed || s.cancelled != "" {
+		t.Fatalf("sealed before unlock = %v, closed = %v, cancelled = %q", sealed, s.closed, s.cancelled)
+	}
+}
+
+func TestQueueOrphanExecutorRechecks(t *testing.T) {
+	for _, change := range []string{"zero", "future", "finished", "halt", "halt-error"} {
+		t.Run(change, func(t *testing.T) {
+			x, state, req := orphanExecutorFixture(t, &stubAgentSession{})
+			switch change {
+			case "zero":
+				state.queueTurn.lastEventAt, req.LastEventAt = time.Time{}, time.Time{}
+			case "future":
+				req.LastEventAt = req.LastEventAt.Add(time.Nanosecond)
+			}
+			checks := 0
+			x.halt = func(string) (bool, error) {
+				checks++
+				if checks == 2 {
+					switch change {
+					case "finished":
+						state.queueTurn.finish(queueReportDone, "", "done")
+					case "halt":
+						return true, nil
+					case "halt-error":
+						return false, errors.New("stop marker unavailable")
+					}
+				}
+				return false, nil
+			}
+			if code, err := x.stop(t.Context(), req); code != http.StatusConflict || !errors.Is(err, errQueueTurnChanged) || state.isStopped() {
+				t.Fatalf("%s: stop = %d %v, halt checks = %d", change, code, err, checks)
+			}
+		})
+	}
+}
+
+func TestQueueOrphanSteerInvalidatesInFlightStop(t *testing.T) {
+	s := &midTurnRecordingSession{}
+	x, state, stop := orphanExecutorFixture(t, s)
+	steer := queueSteerTurnRequest{ItemID: stop.ItemID, queueSteerRecord: queueSteerRecord{
+		Attempt: stop.Attempt, TurnID: stop.TurnID, queueSteerRequest: queueSteerRequest{Key: "k", Prompt: "continue"},
+	}}
+	// Deliver a previously dispatched steer between the two observation
+	// checks, before the agent emits any event of its own.
+	checks := 0
+	x.halt = func(string) (bool, error) {
+		checks++
+		if checks == 1 {
+			if code, err := x.steer(t.Context(), steer); code != http.StatusOK || err != nil {
+				t.Errorf("steer = %d %v", code, err)
+			}
+		}
+		return false, nil
+	}
+	if code, err := x.stop(t.Context(), stop); code != http.StatusConflict || !errors.Is(err, errQueueTurnChanged) || checks != 2 || state.isStopped() {
+		t.Fatalf("stale stop = %d %v, halt checks = %d", code, err, checks)
+	}
+	last := *x.applySessions(qcLocal, nil)[0].LastEventAt
+	if !last.After(stop.LastEventAt) {
+		t.Fatal("steer did not advance the event timestamp")
+	}
+	if code, err := x.steer(t.Context(), steer); code != http.StatusOK || err != nil || len(s.sent) != 1 || !x.applySessions(qcLocal, nil)[0].LastEventAt.Equal(last) {
+		t.Fatal("steer replay changed the turn")
+	}
+	state.queueTurn.recordEvent(stop.LastEventAt)
+	if !x.applySessions(qcLocal, nil)[0].LastEventAt.After(last) {
+		t.Fatal("a late event restored a stale stop timestamp")
+	}
+}
+
+func TestQueueOrphanSteerReplay(t *testing.T) {
+	e := newQCEnv(t, t.TempDir())
+	id := e.mustEnqueue("steer")
+	e.c.step(t.Context())
+	calls := 0
+	e.c.steerTurn = func(context.Context, string, queueSteerTurnRequest) (int, error) {
+		calls++
+		return http.StatusOK, nil
+	}
+	req := queueSteerRequest{Key: "accepted", Prompt: "continue"}
+	if _, code, err := e.c.steer(t.Context(), id, req); code != http.StatusOK || err != nil {
+		t.Fatalf("initial steer = %d %v", code, err)
+	}
+	e.advance(e.c.turnTimeout)
+	if got, code, err := e.c.steer(t.Context(), id, req); code != http.StatusOK || err != nil || got.State != queueSteerInjected {
+		t.Fatalf("replay = %d %v %+v", code, err, got)
+	}
+	req.Key = "new"
+	if _, code, err := e.c.steer(t.Context(), id, req); code != http.StatusConflict || err == nil || calls != 1 || len(e.c.lookup(id).Steers) != 1 {
+		t.Fatalf("new steer after timeout = %d %v, calls = %d", code, err, calls)
+	}
+}
+
 type qxReport struct {
 	item, event string
 	body        queueTurnReport

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -19,6 +20,19 @@ func freshOrphanView(v queueView, now time.Time) bool {
 	return v.Reachable && v.FetchedAt != nil && !v.FetchedAt.After(now) && now.Sub(*v.FetchedAt) <= queueHTTPTimeout
 }
 
+// The clock can cross the deadline before step journals its decision.
+// Neither injection path nor takeover may race that transition.
+func (c *queueCenter) orphanProtected(it *queueItem) bool {
+	return it.OrphanStop != nil || (it.hasDispatchedTurn() && it.StartedAt != nil && c.now().Sub(*it.StartedAt) >= c.turnTimeout)
+}
+
+// A detached item can still own a live turn. Do not let board edits move
+// its lane (or invalidate its receipt) while that turn is observable.
+func detachedTurn(it *queueItem) bool {
+	return it.Status == queueStatusQueued && it.Executor == nil && it.Attempt != "" && it.TurnID != "" &&
+		(it.LastError == "timed_out" || strings.HasPrefix(it.LastError, "timed_out:") || strings.HasPrefix(it.LastError, "lost-finish"))
+}
+
 func (c *queueCenter) orphanCandidate(it *queueItem, v queueView, now time.Time) (queueSession, bool) {
 	if it == nil || !freshOrphanView(v, now) || it.CancelStopPending || it.SupersededBy != "" || it.PreemptStopAttempt != "" {
 		return queueSession{}, false
@@ -29,7 +43,7 @@ func (c *queueCenter) orphanCandidate(it *queueItem, v queueView, now time.Time)
 			return queueSession{}, false
 		}
 	case queueStatusQueued:
-		if it.Executor != nil {
+		if !detachedTurn(it) {
 			return queueSession{}, false
 		}
 	case queueStatusCancelled:
@@ -39,7 +53,7 @@ func (c *queueCenter) orphanCandidate(it *queueItem, v queueView, now time.Time)
 	row, ok := v.session(it.Project, it.SessionKey)
 	if !ok || row.State != "busy" || row.Halted || row.Finished || row.ItemID != it.ID || row.Attempt == "" || row.TurnID == "" ||
 		row.LastEventAt == nil || row.LastEventAt.IsZero() || row.LastEventAt.After(now) ||
-		row.Attempt != it.Attempt || row.TurnID != it.TurnID || (it.OrphanStop != nil && !row.LastEventAt.Equal(it.OrphanStop.LastEventAt)) {
+		row.Attempt != it.Attempt || row.TurnID != it.TurnID || (it.OrphanStop != nil && row.LastEventAt.Before(it.OrphanStop.LastEventAt)) {
 		return queueSession{}, false
 	}
 	halted, err := c.isItemGroupHalted(it)
@@ -48,6 +62,9 @@ func (c *queueCenter) orphanCandidate(it *queueItem, v queueView, now time.Time)
 
 func (it *queueItem) withOrphanStop(row queueSession, now time.Time) *queueItem {
 	next := it.clone()
+	// Retire a failed stall stop. A later failed receipt belongs to this
+	// decision and must not trigger the old auto-retry path.
+	next.clearStall()
 	next.OrphanStop = &queueOrphanStop{*row.LastEventAt, now}
 	const note = "conditional orphan stop requested"
 	next.note(now, next.Status, note)
@@ -74,10 +91,13 @@ func (c *queueCenter) orphanStop(id string, req queueStopRequest) (*queueItem, i
 	}
 	now := c.now()
 	row, ok := c.orphanCandidate(it, views[it.Instance], now)
-	if !ok || req.Takeover || req.Attempt != it.Attempt || req.TurnID != it.TurnID || !req.LastEventAt.Equal(*row.LastEventAt) || c.inflight[id] || c.takeoverStops[id] {
+	if !ok || row.StopStarted || req.Takeover || req.Attempt != it.Attempt || req.TurnID != it.TurnID || !req.LastEventAt.Equal(*row.LastEventAt) || c.inflight[id] || c.takeoverStops[id] {
 		return nil, http.StatusConflict, errQueueTurnChanged
 	}
-	if it.OrphanStop == nil {
+	if it.OrphanStop == nil || row.LastEventAt.After(it.OrphanStop.LastEventAt) {
+		if it.OrphanStop != nil && !views[it.Instance].FetchedAt.After(it.OrphanStop.RequestedAt) {
+			return nil, http.StatusConflict, errQueueTurnChanged
+		}
 		if err := c.persistOrphanLocked(it, row, now); err != nil {
 			return nil, http.StatusServiceUnavailable, err
 		}
@@ -99,14 +119,27 @@ func (c *queueCenter) reconcileOrphanLocked(it *queueItem, v queueView, views ma
 		}
 		next := it.clone()
 		next.OrphanStop = nil
-		if next.hasDispatchedTurn() {
+		if next.hasDispatchedTurn() && c.resumeAfterRestart && queueExecutionRestarted(next, v) {
+			c.resumeRestartLocked(next)
+		} else if next.hasDispatchedTurn() {
 			c.failRunningLocked(next, views, "timed_out: no finished report within "+c.turnTimeout.String())
 		} else if err := c.commitLocked("orphan turn absent", next); err != nil {
 			slog.Warn("orphan release not persisted", "error", err)
 		}
 		return false
 	}
-	if _, ok := c.orphanCandidate(it, v, now); !ok || row.StopStarted || c.stopTurn == nil {
+	row, ok := c.orphanCandidate(it, v, now)
+	if !ok || row.StopStarted || c.stopTurn == nil {
+		return false
+	}
+	if row.LastEventAt.After(it.OrphanStop.LastEventAt) {
+		// Never rebase a retry. A full new silence interval can authorize
+		// a separate decision, journaled before the next scheduler pass.
+		if v.FetchedAt.After(it.OrphanStop.RequestedAt) && now.Sub(*row.LastEventAt) >= c.stopAfter {
+			if err := c.persistOrphanLocked(it, row, now); err != nil {
+				slog.Warn("new orphan stop not persisted", "item_id", it.ID, "error", err)
+			}
+		}
 		return false
 	}
 	if c.takeoverStops == nil {
@@ -124,7 +157,7 @@ func (c *queueCenter) requestOrphanStop(ctx context.Context, snapshot *queueItem
 	valid := it != nil && it.OrphanStop != nil && it.lane() == snapshot.lane() && it.Attempt == snapshot.Attempt && it.TurnID == snapshot.TurnID && *it.OrphanStop == *snapshot.OrphanStop
 	if valid {
 		row, ok := c.orphanCandidate(it, views[it.Instance], c.now())
-		valid = ok && !row.StopStarted
+		valid = ok && !row.StopStarted && row.LastEventAt.Equal(it.OrphanStop.LastEventAt)
 	}
 	c.mu.Unlock()
 	if !valid || ctx.Err() != nil {

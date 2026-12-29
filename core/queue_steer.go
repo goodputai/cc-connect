@@ -71,7 +71,7 @@ func (c *queueCenter) steer(ctx context.Context, id string, req queueSteerReques
 			return previous, http.StatusConflict, errQueueNotRunning
 		}
 	}
-	if it.Status != queueStatusRunning || it.Executor == nil || it.Attempt == "" || it.TurnID == "" || c.steerTurn == nil {
+	if it.Status != queueStatusRunning || it.Executor == nil || it.Attempt == "" || it.TurnID == "" || c.steerTurn == nil || c.orphanProtected(it) {
 		c.mu.Unlock()
 		return queueSteerRecord{}, http.StatusConflict, errQueueNotRunning
 	}

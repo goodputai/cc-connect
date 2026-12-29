@@ -135,7 +135,7 @@ func (c *queueCenter) appendOrder(ctx context.Context, id string, m queueAppendM
 		}
 		return queueAppendResponse{it.ID, record}, http.StatusOK, nil
 	}
-	if it.OrphanStop != nil {
+	if c.orphanProtected(it) || (req.Kind == queueAppendTakeover && detachedTurn(it)) {
 		c.mu.Unlock()
 		return queueAppendResponse{}, http.StatusConflict, errors.New("waiting for orphan turn to exit")
 	}

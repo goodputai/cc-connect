@@ -57,6 +57,12 @@ type queueTurnObservation struct {
 
 func (o *queueTurnObservation) recordEvent(at time.Time) {
 	o.mu.Lock()
+	// Stops compare the wire timestamp. A late event or a clock rollback
+	// must invalidate the previous snapshot even at the same clock tick.
+	at = at.Round(0)
+	if !at.After(o.lastEventAt) {
+		at = o.lastEventAt.Round(0).Add(time.Nanosecond)
+	}
 	o.lastEventAt = at
 	o.mu.Unlock()
 }
@@ -440,18 +446,21 @@ func (x *queueExecutor) stop(ctx context.Context, req queueStopRequest) (int, er
 		return http.StatusConflict, errQueueTurnChanged
 	}
 	halted := func() bool {
-		if req.Takeover || x.halt == nil {
+		if req.Takeover {
 			return false
+		}
+		if x.halt == nil {
+			return true
 		}
 		stopped, err := x.halt(entry.request.SessionKey)
 		return err != nil || stopped
 	}
-	if halted() {
-		return http.StatusConflict, errQueueTurnChanged
-	}
 	o := entry.observation
+	matchesLocked := func() bool {
+		return !o.finished && (req.Takeover || (!req.LastEventAt.IsZero() && o.lastEventAt.Equal(req.LastEventAt)))
+	}
 	o.mu.Lock()
-	if o.finished || (!req.Takeover && o.lastEventAt.After(req.LastEventAt)) {
+	if !matchesLocked() {
 		o.mu.Unlock()
 		return http.StatusConflict, errQueueTurnChanged
 	}
@@ -461,7 +470,7 @@ func (x *queueExecutor) stop(ctx context.Context, req queueStopRequest) (int, er
 	}
 	key := entry.key
 	o.mu.Unlock()
-	if key == "" {
+	if key == "" || halted() {
 		return http.StatusConflict, errQueueTurnChanged
 	}
 
@@ -474,7 +483,7 @@ func (x *queueExecutor) stop(ctx context.Context, req queueStopRequest) (int, er
 			}
 			o.mu.Lock()
 			defer o.mu.Unlock()
-			if ctx.Err() != nil || state.queueTurn != o || o.finished || (!req.Takeover && o.lastEventAt.After(req.LastEventAt)) {
+			if ctx.Err() != nil || state.queueTurn != o || state.stopped || !matchesLocked() {
 				return false
 			}
 			ready = true
@@ -483,12 +492,12 @@ func (x *queueExecutor) stop(ctx context.Context, req queueStopRequest) (int, er
 				return false
 			}
 			o.stopStarted = true
-			if req.Takeover {
-				state.markStoppedLocked()
-			}
+			// Seal and close this backend. CancelTurn could target the next
+			// turn after the engine releases the match lock.
+			state.markStoppedLocked()
 			decision <- nil
 			return true
-		}, func() { close(entry.stopDone) }, req.Takeover)
+		}, func() { close(entry.stopDone) }, true)
 		if !ready {
 			decision <- errQueueTurnChanged
 		}

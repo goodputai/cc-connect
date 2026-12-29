@@ -1,0 +1,48 @@
+# Recovering a busy queue lane after a timeout
+
+A timeout alone does not prove that an executor stopped. When the center sees
+the original busy turn at the deadline, it keeps the owner and journals a
+conditional stop. A regular busy session still rejects a new interactive
+side order. Scheduled side orders retain normal queue and deduplication rules.
+
+## Identity and confirmation
+
+Compare the original instance, project, session key and item with the current
+executor snapshot. The attempt and turn ID must both match. The snapshot must
+be reachable and at most 15 seconds old, measured from the start of the poll.
+Finished turns awaiting acknowledgement, halted groups and incomplete
+observations cannot authorize a stop. Workers publish snapshots independently.
+
+For a detached turn, an operator can submit the following request to the
+center using the exact values from the verified snapshot. A legacy cancelled
+record missing both identifiers requires this explicit request.
+
+```http
+POST /v1/queue/items/{id}/orphan-stop
+Content-Type: application/json
+
+{"attempt":"<attempt>","turn_id":"<turn_id>","last_event_at":"<RFC3339Nano>","takeover":false}
+```
+
+A conflict returns 409. A 202 acknowledges a durable request. The lane stays
+reserved until a matching terminal report or a fresh observation requested
+after the intent confirms that the original turn is gone. On disconnect, wait
+for confirmation. Never replace the request with an unconditional takeover.
+
+Retries and replay use the original activity timestamp. A later event,
+including accepted mid-turn input, invalidates that authorization. A new
+explicit request can supply the updated timestamp. Automatic recovery requires
+another full quiet interval (the configured stop_after, default 30 minutes)
+before a separate decision is journaled. The next pass rechecks the decision.
+The executor checks again under its interaction lock and closes only the
+matched backend. A successful late report for an exact detached timeout under
+recovery uses the existing late receipt path. Cancellation stays terminal.
+
+## Upgrade and rollback
+
+Upgrade executors first. Old centers ignore the additional session fields.
+An old executor does not provide enough evidence to start recovery. Verify
+all eligible executors before enabling the new center and its local executor.
+Before rollback, pause new dispatches, drain pending stops and reports, save
+the journal and item snapshots together, then roll back the center before
+the remote executors. An older center cannot enforce a pending orphan intent.

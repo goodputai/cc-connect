@@ -262,7 +262,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	}
 
 	var views map[string]queueView
-	if c.views != nil && (req.State != "" || req.Executor != nil ||
+	if c.views != nil && (req.State != "" || req.Executor != nil || req.Prompt != nil ||
 		req.Stage != nil || req.TrainID != nil || req.LinearOrder != nil || req.WaitsOn != nil || req.SoloEvidence != nil) {
 		views = c.views()
 	}
@@ -342,6 +342,16 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	}
 	if req.Executor != nil && cancelling {
 		return bad("cannot change executor while cancelling")
+	}
+	if cancelling && req.Prompt != nil && (c.orphanProtected(it) || detachedTurn(it)) {
+		return conflict("cannot replace a timed-out order while cancelling")
+	}
+	if !cancelling && detachedTurn(it) && (req.State != "" || req.Executor != nil || req.Prompt != nil) {
+		view := views[it.Instance]
+		row, _ := view.session(it.Project, it.SessionKey)
+		if !freshOrphanView(view, now) || (row.ItemID == it.ID && row.TurnID == it.TurnID) {
+			return nil, http.StatusConflict, errQueueSessionBusy
+		}
 	}
 	if it.OrphanStop != nil && !cancelling {
 		return conflict("waiting for orphan turn to exit")
