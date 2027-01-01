@@ -444,11 +444,6 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	}
 	encryptKey, _ := opts["encrypt_key"].(string)
 
-	var clientOpts []lark.ClientOptionFunc
-	if domain != lark.FeishuBaseUrl {
-		clientOpts = append(clientOpts, lark.WithOpenBaseUrl(domain))
-	}
-
 	base := &Platform{
 		platformName:                    name,
 		domain:                          domain,
@@ -473,8 +468,8 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		mainSessionUser:                 mainSessionUser,
 		resolveMentions:                 resolveMentionsOpt,
 		noReplyToTrigger:                noReplyToTrigger,
-		client:                          lark.NewClient(appID, appSecret, clientOpts...),
-		replayClient:                    newFeishuReplayClient(appID, appSecret, domain),
+		client:                          newFeishuClient(appID, appSecret, domain, true),
+		replayClient:                    newFeishuClient(appID, appSecret, domain, false),
 		dedup:                           &core.MessageDedup{},
 		port:                            port,
 		callbackPath:                    callbackPath,
@@ -3916,22 +3911,70 @@ func (p *Platform) replayAPIClient() *lark.Client {
 	p.replayClientMu.Lock()
 	defer p.replayClientMu.Unlock()
 	if p.replayClient == nil {
-		p.replayClient = newFeishuReplayClient(p.appID, p.appSecret, p.domain)
+		p.replayClient = newFeishuClient(p.appID, p.appSecret, p.domain, false)
 	}
 	return p.replayClient
 }
 
-func newFeishuReplayClient(appID, appSecret, domain string) *lark.Client {
-	var opts []lark.ClientOptionFunc
-	opts = append(opts, lark.WithEnableTokenCache(false))
+func newFeishuClient(appID, appSecret, domain string, cacheToken bool) *lark.Client {
+	opts := []lark.ClientOptionFunc{
+		lark.WithEnableTokenCache(cacheToken),
+		lark.WithHttpClient(newFeishuHTTPClient()),
+	}
 	if domain != "" && domain != lark.FeishuBaseUrl {
 		opts = append(opts, lark.WithOpenBaseUrl(domain))
 	}
 	return lark.NewClient(appID, appSecret, opts...)
 }
 
+// Both clients share http.DefaultTransport. Client.Timeout also covers the
+// SDK reading the response body after Do returns, unlike a deferred cancel here.
+type feishuHTTPClient struct {
+	api, media http.Client
+}
+
+func newFeishuHTTPClient() *feishuHTTPClient {
+	return &feishuHTTPClient{
+		api:   http.Client{Timeout: 10 * time.Second},
+		media: http.Client{Timeout: 2 * time.Minute},
+	}
+}
+
+func (c *feishuHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	if isFeishuMediaRequest(req) {
+		return c.media.Do(req)
+	}
+	return c.api.Do(req)
+}
+
+func isFeishuMediaRequest(req *http.Request) bool {
+	// A custom OpenBaseUrl may add a path prefix. Auth and message sends
+	// during an upload are separate HTTP requests with the short timeout.
+	_, path, ok := strings.Cut(req.URL.EscapedPath(), "/open-apis/im/v1/")
+	if !ok {
+		return false
+	}
+	switch req.Method {
+	case http.MethodPost:
+		return path == "files" || path == "images"
+	case http.MethodGet:
+		parts := strings.Split(path, "/")
+		return (len(parts) == 2 && (parts[0] == "files" || parts[0] == "images") && parts[1] != "") ||
+			(len(parts) == 4 && parts[0] == "messages" && parts[1] != "" && parts[2] == "resources" && parts[3] != "")
+	}
+	return false
+}
+
+// A timed-out write may already have reached Feishu. The SDK replaces
+// pre-header timeouts with ClientTimeoutError but returns body errors as-is.
+// Do not replay either, even if the error URL contains a token error code.
+func feishuRequestExpired(err error) bool {
+	var timeout *larkcore.ClientTimeoutError
+	return errors.As(err, &timeout) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
 func isTenantAccessTokenInvalid(err error) bool {
-	if err == nil {
+	if err == nil || feishuRequestExpired(err) {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
@@ -3948,7 +3991,7 @@ const (
 // isTransientError returns true if the error is a transient network error
 // that warrants a retry (connection reset, timeout, EOF, etc.).
 func isTransientError(err error) bool {
-	if err == nil {
+	if err == nil || feishuRequestExpired(err) {
 		return false
 	}
 	// Typed syscall checks — more robust than string matching.
