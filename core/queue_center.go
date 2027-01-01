@@ -931,13 +931,22 @@ func queueCompletionPrompt(it *queueItem) string {
 	return b.String()
 }
 
-// lateAfterLostFinish reports whether a done report belongs to the attempt that
-// the center already gave up on as lost. The executor was only slow or
-// unreachable for a while; the turn really finished, so its result counts.
+func isQueueTurnTimeout(reason string) bool {
+	return reason == "timed_out" || strings.HasPrefix(reason, "timed_out:")
+}
+
+// A timeout releases the dispatch without stopping the executor. Its late
+// result must identify the exact turn. Only lost-finish allows legacy reports
+// without a turn ID or a pending executor restart.
 func lateAfterLostFinish(it *queueItem, body queueTurnReport) bool {
-	return it.Status == queueStatusQueued && strings.HasPrefix(it.LastError, "lost-finish") &&
-		(it.Executor == nil || it.RestartPending) &&
-		body.Attempt != "" && body.Attempt == it.Attempt && (it.TurnID == "" || body.TurnID == "" || body.TurnID == it.TurnID)
+	if it.Status != queueStatusQueued || body.Attempt == "" || body.Attempt != it.Attempt {
+		return false
+	}
+	if isQueueTurnTimeout(it.LastError) {
+		return it.Executor == nil && !it.RestartPending && body.TurnID != "" && body.TurnID == it.TurnID
+	}
+	return strings.HasPrefix(it.LastError, "lost-finish") && (it.Executor == nil || it.RestartPending) &&
+		(it.TurnID == "" || body.TurnID == "" || body.TurnID == it.TurnID)
 }
 
 func (c *queueCenter) acceptLateDoneLocked(it *queueItem, body queueTurnReport, views map[string]queueView) (int, error) {
@@ -946,7 +955,7 @@ func (c *queueCenter) acceptLateDoneLocked(it *queueItem, body queueTurnReport, 
 		next.Executor = &queueSource{Instance: it.Instance, Project: it.Project, SessionKey: it.SessionKey}
 	}
 	next.note(c.now(), next.Status, "late finish after "+it.LastError)
-	// The lost-finish receipt promised a second one, so wake unconditionally.
+	// Correct the earlier failure receipt with a distinct, idempotent wake.
 	if err := c.finishWakeWithViewsLocked(next, "late finished", ":late", true, views); err != nil {
 		slog.Error("queue late report not persisted", "item_id", it.ID, "error", err)
 		return http.StatusServiceUnavailable, errors.New("report not persisted")

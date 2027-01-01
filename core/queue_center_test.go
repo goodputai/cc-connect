@@ -423,14 +423,53 @@ func TestQueueCenterTimeouts(t *testing.T) {
 	if e.status(next) != queueStatusQueued {
 		t.Fatalf("lane freed while the timed-out turn may still run: %s", e.status(next))
 	}
-	// The turn was not stopped. Its late finish cannot rewrite the failed
-	// attempt or wake the issuer a second time.
-	e.finish(id, "done", "late")
-	if got := e.c.lookup(id); got.Status != queueStatusQueued || got.Tail == "late" {
-		t.Fatalf("late finish = %+v", got)
+	// The timeout does not stop the executor. Only the very same turn can
+	// correct the timeout, and its correction must have a distinct wake key.
+	timedOut := e.c.lookup(id)
+	if timedOut.Attempt == "" || timedOut.TurnID == "" {
+		t.Fatalf("timeout lost turn identity: %+v", timedOut)
 	}
-	if got := len(e.completions()); got != 1 {
-		t.Fatalf("completions after late finish = %d, want 1", got)
+	report := func(body queueTurnReport) {
+		t.Helper()
+		if code, err := e.c.report(id, "finished", body); code != http.StatusOK || err != nil {
+			t.Fatalf("finished: HTTP %d %v", code, err)
+		}
+	}
+	for _, bad := range []queueTurnReport{
+		{Status: queueReportDone, Attempt: "old", TurnID: timedOut.TurnID, Tail: "old attempt"},
+		{Status: queueReportDone, Attempt: timedOut.Attempt, TurnID: "other", Tail: "other turn"},
+		{Status: queueReportDone, TurnID: timedOut.TurnID, Tail: "missing attempt"},
+		{Status: queueReportDone, Attempt: timedOut.Attempt, Tail: "missing turn"},
+		{Status: queueReportDone, Tail: "no identity"},
+		{Status: queueReportFailed, Attempt: timedOut.Attempt, TurnID: timedOut.TurnID, Tail: "failed"},
+		{Status: queueReportDone, Attempt: timedOut.Attempt, TurnID: timedOut.TurnID},
+	} {
+		report(bad)
+		if got := e.c.lookup(id); got.Revision != timedOut.Revision || got.Status != queueStatusQueued || len(e.completions()) != 1 {
+			t.Fatalf("invalid report %+v changed timeout: %+v", bad, got)
+		}
+	}
+	done := queueTurnReport{Status: queueReportDone, Attempt: timedOut.Attempt, TurnID: timedOut.TurnID, Tail: "late result"}
+	report(done)
+	got := e.c.lookup(id)
+	if got.Status != queueStatusDone || got.Result != queueResultDelivered || got.LastError != "" ||
+		got.Tail != done.Tail || got.Executor == nil || got.FinishedAt == nil {
+		t.Fatalf("matching late finish not accepted: %+v", got)
+	}
+	done.Tail = "duplicate"
+	report(done)
+	if e.c.lookup(id).Revision != got.Revision || len(e.completions()) != 2 {
+		t.Fatal("expected one timeout wake and exactly one late result")
+	}
+	key := "cb:" + id + ":" + timedOut.Attempt + ":late"
+	found := false
+	for _, cb := range e.completions() {
+		if cb.IdempotencyKey == key && cb.SessionKey == qcSrcKey && strings.Contains(cb.Prompt, "late result") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing late wake %q for source", key)
 	}
 
 	// Dispatched but never started: dispatch_failed after 5 minutes.
@@ -547,5 +586,42 @@ func TestQueueCenterWakeOncePerEvent(t *testing.T) {
 	e.finish(id, queueReportDone, "duplicate")
 	if got := len(e.completions()); got != 1 {
 		t.Fatalf("completions for one event = %d, want 1", got)
+	}
+}
+
+func TestQueueTimeoutRejectsLateDoneAfterEdit(t *testing.T) {
+	executor, err := json.Marshal(queueSource{Instance: qcLocal, Project: qcProject, SessionKey: qcSrcKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := "replacement task"
+	for name, patches := range map[string][]queuePatchRequest{
+		"reassign then unassign": {{Executor: executor}, {Executor: json.RawMessage("null")}},
+		"replace prompt":         {{Prompt: &replacement}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newQCEnv(t, t.TempDir())
+			id := e.mustEnqueue("edit", withWake)
+			e.c.step(context.Background())
+			start := e.c.lookup(id)
+			e.advance(time.Hour)
+			e.c.step(context.Background())
+			if got := e.c.lookup(id); !strings.HasPrefix(got.LastError, "timed_out:") {
+				t.Fatalf("expected timeout: %+v", got)
+			}
+			for _, patch := range patches {
+				if _, code, err := e.c.patch(id, patch); code != http.StatusOK || err != nil {
+					t.Fatalf("patch: HTTP %d %v", code, err)
+				}
+			}
+			before := e.c.lookup(id)
+			body := queueTurnReport{Status: queueReportDone, Attempt: start.Attempt, TurnID: start.TurnID, Tail: "old result"}
+			if code, err := e.c.report(id, "finished", body); code != http.StatusOK || err != nil {
+				t.Fatalf("finished: HTTP %d %v", code, err)
+			}
+			if got := e.c.lookup(id); got.Revision != before.Revision || got.Status != queueStatusQueued || len(e.completions()) != 1 {
+				t.Fatalf("stale finish settled edited work: %+v", got)
+			}
+		})
 	}
 }
