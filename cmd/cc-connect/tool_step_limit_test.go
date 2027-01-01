@@ -14,7 +14,7 @@ func TestProjectMaxToolStepsPerTurn(t *testing.T) {
 		agent, setting string
 		want           int
 	}{
-		{"antigravity", "", 20}, {"antigravity", "0", 0}, {"antigravity", "-1", 0}, {"antigravity", "5", 5},
+		{"antigravity", "", 0}, {"antigravity", "0", 0}, {"antigravity", "-1", 0}, {"antigravity", "5", 5},
 		{"codex", "", 0}, {"codex", "5", 5}, {"claudecode", "", 0}, {"claudecode", "5", 5},
 	} {
 		t.Run(tc.agent+"/"+tc.setting, func(t *testing.T) {
