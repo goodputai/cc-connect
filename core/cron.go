@@ -372,7 +372,13 @@ func updateJobField(job *CronJob, field string, value any) error {
 			job.PrimaryExecutor = &t
 			return nil
 		case *CronTarget:
-			job.PrimaryExecutor = v
+			// An equal-value edit may skip normalization. Never publish the
+			// caller's pointer, even when the target itself has not changed.
+			job.PrimaryExecutor = nil
+			if v != nil {
+				target := *v
+				job.PrimaryExecutor = &target
+			}
 			return nil
 		case CronTarget:
 			t := v

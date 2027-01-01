@@ -35,7 +35,9 @@ func NewCronStore(dataDir string) (*CronStore, error) {
 	}
 	s := &CronStore{path: filepath.Join(dir, "jobs.json")}
 	if err := s.refresh(); err != nil {
-		return nil, err
+		// Start the watcher even when the first read fails. Every write
+		// still requires a successful refresh, so the file stays intact.
+		slog.Warn("cron: waiting for a readable jobs file", "error", err)
 	}
 	return s, nil
 }
@@ -89,6 +91,13 @@ func (s *CronStore) refresh() error {
 	for _, job := range jobs {
 		if job == nil || strings.TrimSpace(job.ID) == "" || seen[job.ID] {
 			return fmt.Errorf("missing or duplicate cron job id in %s", s.path)
+		}
+		// Go can parse a timestamp with a +24:00 offset but cannot
+		// encode it back to JSON. Never publish an unwritable snapshot.
+		for _, stamp := range [...]time.Time{job.CreatedAt, job.LastStartedAt, job.LastRun} {
+			if _, err := stamp.MarshalJSON(); err != nil {
+				return fmt.Errorf("invalid cron timestamp for %q: %w", job.ID, err)
+			}
 		}
 		seen[job.ID] = true
 		prev := old[job.ID]

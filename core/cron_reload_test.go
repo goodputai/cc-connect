@@ -652,3 +652,96 @@ func TestCronLegacyPayloadCleanupWithoutBlockingReload(t *testing.T) {
 		t.Fatal("cleanup blocked")
 	}
 }
+
+func TestCronEditEqualTargetKeepsSnapshotPrivate(t *testing.T) {
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCronScheduler(store)
+	job := probeJob("private", "@daily")
+	job.QueueDispatch = true
+	target := CronTarget{Instance: "instance", Project: "project", SessionKey: "test:key"}
+	job.PrimaryExecutor = &target
+	if err := cs.AddJob(job); err != nil {
+		t.Fatal(err)
+	}
+	equal := target
+	if err := cs.UpdateJob(job.ID, "primary_executor", &equal); err != nil {
+		t.Fatal(err)
+	}
+	equal.SessionKey = ""
+	if got := store.Get(job.ID).PrimaryExecutor; got == nil || *got != target {
+		t.Errorf("caller changed live target: %+v", got)
+	}
+	if err := store.MarkStarted(job.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if got := readCronSnapshot(t, store)[job.ID].PrimaryExecutor; got == nil || *got != target {
+		t.Errorf("caller changed persisted target: %+v", got)
+	}
+	if err := cs.UpdateJob(job.ID, "primary_executor", (*CronTarget)(nil)); err != nil || store.Get(job.ID).PrimaryExecutor != nil {
+		t.Fatalf("typed nil should clear the target: %v", err)
+	}
+}
+
+func TestCronColdStartWaitsForValidFile(t *testing.T) {
+	dir := t.TempDir()
+	initial, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(initial.path, []byte("["), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewCronStore(dir)
+	if err != nil || store == nil {
+		t.Fatalf("no store available to watch for a repair: %v", err)
+	}
+	cs := NewCronScheduler(store)
+	cs.reloadInterval = 20 * time.Millisecond
+	if err := cs.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Stop()
+	if err := cs.AddJob(probeJob("blocked", "@daily")); err == nil {
+		t.Fatal("bad file overwritten")
+	}
+	if raw, err := os.ReadFile(store.path); err != nil || string(raw) != "[" {
+		t.Fatalf("bad file lost: %s %v", raw, err)
+	}
+	job := probeJob("repaired", "@daily")
+	writeCronSnapshot(t, store, job)
+	awaitCron(t, "register repaired jobs.json", func() bool { return !cs.NextRun(job.ID).IsZero() })
+	if jobs := cs.Store().List(); len(jobs) != 1 || jobs[0].ID != job.ID {
+		t.Fatalf("recovered wrong tasks: %+v", jobs)
+	}
+}
+
+func TestCronReloadRejectsUnencodableTime(t *testing.T) {
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCronScheduler(store)
+	good := probeJob("good", "@daily")
+	if err := cs.AddJob(good); err != nil {
+		t.Fatal(err)
+	}
+	entry := cs.registrationForTest(good.ID)
+	for _, field := range []string{"created_at", "last_started_at", "last_run"} {
+		raw := []byte(fmt.Sprintf(`[{"id":"replacement","project":"probe","session_key":"test:k","prompt":"x","enabled":true,"cron_expr":"@daily","session_mode":"new_per_run","%s":"2027-01-01T00:00:00+24:00"}]`, field))
+		if err := os.WriteFile(store.path, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := cs.Reload(); err == nil {
+			t.Errorf("published unencodable %s", field)
+		}
+		if cs.registrationForTest(good.ID) != entry || store.Get(good.ID) == nil || store.Get("replacement") != nil {
+			t.Errorf("invalid %s replaced the last valid snapshot", field)
+		}
+		if _, err := json.Marshal(store.List()); err != nil {
+			t.Errorf("list no longer encodes: %v", err)
+		}
+	}
+}
