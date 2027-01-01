@@ -9,7 +9,7 @@ import (
 
 // TestPrintCronAddUsage_DocumentsSilent is a help-text guard for the
 // `cc-connect cron add --silent` flag. The flag is parsed in runCronAdd
-// (cmd/cc-connect/cron.go) and sets body["silent"] = true on the /cron/add
+// (cmd/cc-connect/cron.go) and sets the silent flag on the /cron/add
 // request; if printCronAddUsage ever drifts and stops mentioning it, users
 // who run `cc-connect cron add --help` will not discover the feature even
 // though it still works.
@@ -37,6 +37,9 @@ func TestPrintCronAddUsage_DocumentsSilent(t *testing.T) {
 		t.Fatalf("read pipe: %v", err)
 	}
 	help := string(out)
+	if !strings.Contains(help, "--override-policy") || !strings.Contains(help, "--session-mode new_per_run") {
+		t.Errorf("printCronAddUsage is missing policy options or examples:\n%s", help)
+	}
 
 	if !strings.Contains(help, "--silent") {
 		t.Errorf("printCronAddUsage does not document --silent; got:\n%s", help)

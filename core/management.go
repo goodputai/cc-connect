@@ -1541,7 +1541,7 @@ func (m *ManagementServer) handleCron(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		job := req.newJob(project, sessionKey)
-		if err := m.cronScheduler.AddJob(job); err != nil {
+		if err := m.cronScheduler.addJob(job, req.OverridePolicy); err != nil {
 			mgmtError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -1580,10 +1580,12 @@ func (m *ManagementServer) handleCronByID(w http.ResponseWriter, r *http.Request
 			mgmtError(w, http.StatusNotFound, "unknown cron route")
 			return
 		}
-		if m.cronScheduler.RemoveJob(id) {
-			mgmtOK(w, "cron job deleted")
-		} else {
+		if err := m.cronScheduler.store.remove(id); errors.Is(err, ErrCronJobNotFound) {
 			mgmtError(w, http.StatusNotFound, fmt.Sprintf("cron job not found: %s", id))
+		} else if err != nil {
+			mgmtError(w, http.StatusConflict, err.Error())
+		} else {
+			mgmtOK(w, "cron job deleted")
 		}
 
 	case http.MethodPatch:
@@ -1596,37 +1598,34 @@ func (m *ManagementServer) handleCronByID(w http.ResponseWriter, r *http.Request
 			mgmtError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 			return
 		}
-		// Validate related routing and queue fields together before committing
-		// any field of this edit, regardless of the order of the JSON keys.
-		grouped := make(map[string]any, 7)
-		bindingChanged := false
-		for _, field := range []string{"project", "session_key", "queue_dispatch", "queue_board_snapshot", "primary_executor", "fallback_executors", "fallback_key"} {
-			if value, ok := updates[field]; ok {
-				grouped[field] = value
-				delete(updates, field)
-				bindingChanged = bindingChanged || field == "project" || field == "session_key"
-			}
-		}
-		if len(grouped) != 0 {
-			var checks []func(*CronJob) error
-			if bindingChanged {
-				registrations, err := m.scheduledSessions()
-				if err != nil {
-					mgmtError(w, http.StatusInternalServerError, err.Error())
-					return
-				}
-				checks = append(checks, registrations.checkCronBinding)
-			}
-			if err := m.cronScheduler.Store().updateFields(id, grouped, checks...); err != nil {
-				mgmtError(w, http.StatusBadRequest, err.Error())
+		var override bool
+		if value, present := updates["override_policy"]; present {
+			var ok bool
+			if override, ok = value.(bool); !ok {
+				mgmtError(w, http.StatusBadRequest, "override_policy must be a boolean")
 				return
 			}
+			delete(updates, "override_policy")
 		}
-		for field, value := range updates {
-			if err := m.cronScheduler.UpdateJob(id, field, value); err != nil {
-				mgmtError(w, http.StatusBadRequest, fmt.Sprintf("update %s: %s", field, err.Error()))
+		if len(updates) == 0 {
+			mgmtError(w, http.StatusBadRequest, "cron update requires at least one field")
+			return
+		}
+
+		var checks []func(*CronJob) error
+		_, projectChanged := updates["project"]
+		_, sessionChanged := updates["session_key"]
+		if projectChanged || sessionChanged {
+			registrations, err := m.scheduledSessions()
+			if err != nil {
+				mgmtError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
+			checks = append(checks, registrations.checkCronBinding)
+		}
+		if err := m.cronScheduler.updateJob(id, updates, override, checks...); err != nil {
+			mgmtError(w, http.StatusBadRequest, err.Error())
+			return
 		}
 		job := m.cronScheduler.Store().Get(id)
 		if job == nil {

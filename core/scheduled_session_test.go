@@ -87,7 +87,7 @@ func scheduledRequest(t *testing.T, handler http.Handler, method, path string, d
 }
 
 func scheduledAddBody(project, key string) map[string]any {
-	return map[string]any{"project": project, "session_key": key, "prompt": "status check", "delay": "2h", "cron_expr": "0 9 * * *"}
+	return map[string]any{"project": project, "session_key": key, "prompt": "status check", "delay": "2h", "cron_expr": "0 9 * * *", "session_mode": "new_per_run"}
 }
 
 func assertScheduledStoresEmpty(t *testing.T, api *APIServer, dir string) {

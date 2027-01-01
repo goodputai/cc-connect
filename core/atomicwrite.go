@@ -9,6 +9,12 @@ import (
 // temporary file in the same directory, syncing, then renaming over the target.
 // This prevents data loss / corruption on crash.
 func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	return atomicWriteFileChecked(path, data, perm, nil)
+}
+
+// atomicWriteFileChecked allows a writer to detect conflicting changes after
+// staging and syncing the new data, immediately before the atomic rename.
+func atomicWriteFileChecked(path string, data []byte, perm os.FileMode, check func() error) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
@@ -33,6 +39,12 @@ func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	if err := os.Chmod(tmpPath, perm); err != nil {
 		os.Remove(tmpPath)
 		return err
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			os.Remove(tmpPath)
+			return err
+		}
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		// Rename can fail when the destination is a directory, the

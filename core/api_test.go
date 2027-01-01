@@ -357,6 +357,7 @@ func TestHandleCronExec_TriggersJob(t *testing.T) {
 		t.Fatal(err)
 	}
 	scheduler := NewCronScheduler(store)
+	scheduler.SetPolicy(CronPolicy{Enforce: false}) // existing job fixture
 
 	platform := &stubCronReplyTargetPlatform{
 		stubPlatformEngine: stubPlatformEngine{n: "discord"},
@@ -396,7 +397,7 @@ func TestHandleCronExec_TriggersJob(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if len(platform.getSent()) >= 2 {
+		if len(platform.getSent()) >= 2 && !store.Get(job.ID).LastRun.IsZero() {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -410,6 +411,7 @@ func TestHandleCronExec_RunAliasRouteTriggersJob(t *testing.T) {
 		t.Fatal(err)
 	}
 	scheduler := NewCronScheduler(store)
+	scheduler.SetPolicy(CronPolicy{Enforce: false}) // existing job fixture
 
 	platform := &stubCronReplyTargetPlatform{
 		stubPlatformEngine: stubPlatformEngine{n: "discord"},
@@ -451,7 +453,7 @@ func TestHandleCronExec_RunAliasRouteTriggersJob(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if len(platform.getSent()) >= 2 {
+		if len(platform.getSent()) >= 2 && !store.Get(job.ID).LastRun.IsZero() {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -465,6 +467,7 @@ func TestHandleCronExec_ProjectMissingIsBadRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	scheduler := NewCronScheduler(store)
+	scheduler.SetPolicy(CronPolicy{Enforce: false}) // existing job fixture
 
 	job := &CronJob{
 		ID:         "job-run-missing-project",

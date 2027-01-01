@@ -8209,6 +8209,7 @@ func TestCmdCronExec_TriggersJob(t *testing.T) {
 				t.Fatal(err)
 			}
 			scheduler := NewCronScheduler(store)
+			scheduler.SetPolicy(CronPolicy{Enforce: false}) // existing job fixture
 			platform := &stubCronReplyTargetPlatform{
 				stubPlatformEngine: stubPlatformEngine{n: "plain"},
 			}
@@ -8237,7 +8238,7 @@ func TestCmdCronExec_TriggersJob(t *testing.T) {
 			deadline := time.Now().Add(2 * time.Second)
 			for time.Now().Before(deadline) {
 				sent := platform.getSent()
-				if sentContains(sent, "triggered") && sentContains(sent, "manual run complete") {
+				if sentContains(sent, "triggered") && sentContains(sent, "manual run complete") && !store.Get(job.ID).LastRun.IsZero() {
 					return
 				}
 				time.Sleep(10 * time.Millisecond)
@@ -8253,6 +8254,7 @@ func TestCmdCronExec_BlocksShellJobForNonAdmin(t *testing.T) {
 		t.Fatal(err)
 	}
 	scheduler := NewCronScheduler(store)
+	scheduler.SetPolicy(CronPolicy{Enforce: false}) // existing job fixture
 	p := &stubPlatformEngine{n: "plain"}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
 	e.SetAdminFrom("admin1")
@@ -8293,6 +8295,7 @@ func TestCmdCronExec_ProjectMissingReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	scheduler := NewCronScheduler(store)
+	scheduler.SetPolicy(CronPolicy{Enforce: false}) // existing job fixture
 	p := &stubPlatformEngine{n: "plain"}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
 	e.cronScheduler = scheduler
@@ -10270,7 +10273,9 @@ func TestExecuteCardAction_CronEnable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = store.Add(&CronJob{ID: "job1", CronExpr: "0 9 * * *", Enabled: false})
+	if err := store.Add(&CronJob{ID: "job1", Project: "test", SessionKey: "test:user1", Prompt: "check", CronExpr: "0 9 * * *", SessionMode: "new_per_run", Enabled: false}); err != nil {
+		t.Fatal(err)
+	}
 	scheduler := NewCronScheduler(store)
 	e.cronScheduler = scheduler
 
@@ -13409,6 +13414,7 @@ func TestExecuteCronJob_ResolvesCronReplyTarget(t *testing.T) {
 		t.Fatalf("NewCronStore() error = %v", err)
 	}
 	scheduler := NewCronScheduler(store)
+	scheduler.SetPolicy(CronPolicy{Enforce: false}) // exercise legacy reuse
 
 	platform := &stubCronReplyTargetPlatform{
 		stubPlatformEngine: stubPlatformEngine{n: "discord"},
@@ -13421,7 +13427,9 @@ func TestExecuteCronJob_ResolvesCronReplyTarget(t *testing.T) {
 	e.cronScheduler = scheduler
 
 	job := &CronJob{
+		CronExpr:    "@daily",
 		ID:          "job-1",
+		Project:     "test",
 		SessionKey:  "discord:channel-1:user-1",
 		Prompt:      "summarize activity",
 		Description: "Daily summary",
@@ -13477,6 +13485,7 @@ func TestExecuteCronJob_WorkspacePrefixedSessionKey(t *testing.T) {
 		t.Fatalf("NewCronStore() error = %v", err)
 	}
 	scheduler := NewCronScheduler(store)
+	scheduler.SetPolicy(CronPolicy{Enforce: false}) // exercise legacy reuse
 
 	platform := &stubCronReplyTargetPlatform{
 		stubPlatformEngine: stubPlatformEngine{n: "slack"},
@@ -13492,7 +13501,9 @@ func TestExecuteCronJob_WorkspacePrefixedSessionKey(t *testing.T) {
 	// (as happens in multi-workspace mode).
 	prefixedKey := "/home/user/workspace/myproject:slack:C123:U456"
 	job := &CronJob{
+		CronExpr:    "@daily",
 		ID:          "job-ws",
+		Project:     "test",
 		SessionKey:  prefixedKey,
 		Prompt:      "daily standup",
 		Description: "Standup",

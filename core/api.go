@@ -108,6 +108,7 @@ func NewAPIServer(dataDir string) (*APIServer, error) {
 	s.mux.HandleFunc("/batch/status", s.handleBatch)
 	s.mux.HandleFunc("/batch/enqueue", s.handleBatch)
 	s.mux.HandleFunc("/batch/retry", s.handleBatch)
+	s.mux.HandleFunc("/cron/policy", s.handleCronPolicy)
 	s.mux.HandleFunc("/cron/add", s.handleCronAdd)
 	s.mux.HandleFunc("/cron/list", s.handleCronList)
 	s.mux.HandleFunc("/cron/info", s.handleCronInfo)
@@ -341,8 +342,27 @@ func (s *APIServer) handleSessions(w http.ResponseWriter, r *http.Request) {
 
 // ── Cron API ───────────────────────────────────────────────────
 
+// CronPolicySnapshot reports the daemon clock only on the read-only endpoint.
+type CronPolicySnapshot struct {
+	CronPolicy
+	TimeZone string `json:"time_zone"`
+}
+
+func (s *APIServer) handleCronPolicy(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.cron == nil {
+		http.Error(w, "cron scheduler not available", http.StatusServiceUnavailable)
+		return
+	}
+	apiJSON(w, http.StatusOK, CronPolicySnapshot{CronPolicy: s.cron.Policy(), TimeZone: time.Local.String()})
+}
+
 // CronAddRequest is the JSON body for POST /cron/add.
 type CronAddRequest struct {
+	OverridePolicy     bool         `json:"override_policy,omitempty"`
 	Project            string       `json:"project"`
 	SessionKey         string       `json:"session_key"`
 	CronExpr           string       `json:"cron_expr"`
@@ -380,7 +400,7 @@ func (req CronAddRequest) newJob(project, sessionKey string) *CronJob {
 		PrimaryExecutor:    req.PrimaryExecutor,
 		FallbackExecutors:  append([]CronTarget(nil), req.FallbackExecutors...),
 		FallbackKey:        strings.TrimSpace(req.FallbackKey),
-		SessionMode:        NormalizeCronSessionMode(req.SessionMode),
+		SessionMode:        cronJobSessionMode(req.SessionMode),
 		Mode:               req.Mode,
 		TimeoutMins:        req.TimeoutMins,
 		CreatedAt:          time.Now(),
@@ -428,7 +448,7 @@ func (s *APIServer) handleCronAdd(w http.ResponseWriter, r *http.Request) {
 
 	job := req.newJob(project, sessionKey)
 
-	if err := s.cron.AddJob(job); err != nil {
+	if err := s.cron.addJob(job, req.OverridePolicy); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -475,10 +495,12 @@ func (s *APIServer) handleCronDel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.cron.RemoveJob(req.ID) {
-		apiJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-	} else {
+	if err := s.cron.store.remove(req.ID); errors.Is(err, ErrCronJobNotFound) {
 		http.Error(w, fmt.Sprintf("job %q not found", req.ID), http.StatusNotFound)
+	} else if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+	} else {
+		apiJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	}
 }
 
@@ -555,9 +577,10 @@ func (s *APIServer) handleCronEdit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		ID    string `json:"id"`
-		Field string `json:"field"`
-		Value any    `json:"value"`
+		ID             string `json:"id"`
+		Field          string `json:"field"`
+		Value          any    `json:"value"`
+		OverridePolicy bool   `json:"override_policy,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
@@ -576,19 +599,16 @@ func (s *APIServer) handleCronEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var err error
+	var checks []func(*CronJob) error
 	if req.Field == "project" || req.Field == "session_key" {
-		var registrations scheduledSessions
-		registrations, err = s.scheduledSessions()
+		registrations, err := s.scheduledSessions()
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		err = s.cron.Store().updateFields(req.ID, map[string]any{req.Field: req.Value}, registrations.checkCronBinding)
-	} else {
-		err = s.cron.UpdateJob(req.ID, req.Field, req.Value)
+		checks = append(checks, registrations.checkCronBinding)
 	}
-	if err != nil {
+	if err := s.cron.updateJob(req.ID, map[string]any{req.Field: req.Value}, req.OverridePolicy, checks...); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}

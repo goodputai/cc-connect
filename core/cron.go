@@ -8,9 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
-	"path/filepath"
-	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -81,6 +79,10 @@ func validateCronTarget(t CronTarget, label string) error {
 
 // CronJob represents a persisted scheduled task.
 type CronJob struct {
+	// Copied across ordinary edits. A delete followed by a new add, even
+	// with identical on-disk fields, must retire outstanding callbacks.
+	generation uint64
+
 	ID                 string       `json:"id"`
 	Project            string       `json:"project"`
 	SessionKey         string       `json:"session_key"`
@@ -101,6 +103,7 @@ type CronJob struct {
 	Mode               string       `json:"mode,omitempty"`         // permission mode override for this job; "" = use project default
 	TimeoutMins        *int         `json:"timeout_mins,omitempty"` // nil = default 30m wait; 0 = no limit; >0 = minutes
 	CreatedAt          time.Time    `json:"created_at"`
+	LastStartedAt      time.Time    `json:"last_started_at,omitempty"`
 	LastRun            time.Time    `json:"last_run,omitempty"`
 	LastError          string       `json:"last_error,omitempty"`
 }
@@ -151,31 +154,57 @@ func NormalizeCronSessionMode(s string) string {
 	}
 }
 
+// Keep explicit reuse distinct from inheriting the scheduler default. Timer
+// jobs continue to use NormalizeCronSessionMode without this distinction.
+func cronJobSessionMode(mode string) string {
+	if strings.EqualFold(strings.TrimSpace(mode), "reuse") {
+		return "reuse"
+	}
+	return NormalizeCronSessionMode(mode)
+}
+
+const maxCronTimeoutMins = int64((1<<63 - 1) / time.Minute)
+
 func validateCronJob(j *CronJob) error {
-	// SessionKey anchors the cron execution to a platform (ExecuteCronJob
-	// derives platformName from the prefix before ":"). Without it the job
-	// is persisted but fails at fire-time with the unhelpful
-	// `platform "" not found for session ""`. Reject it up front so the
-	// caller (management API, /cron/add, /cron edit) sees an immediate
-	// 400 instead of a job that silently never runs.
-	if strings.TrimSpace(j.SessionKey) == "" {
-		return fmt.Errorf("session_key is required")
-	}
-	mode := NormalizeCronSessionMode(j.SessionMode)
-	if mode != "" && mode != "new_per_run" {
-		return fmt.Errorf("invalid session_mode %q (want reuse, new_per_run, or new-per-run)", j.SessionMode)
-	}
-	if j.Mode != "" {
-		switch j.Mode {
-		case "default", "bypassPermissions", "acceptEdits", "plan", "auto", "dontAsk":
-		default:
-			return fmt.Errorf("invalid mode %q (want default, bypassPermissions, acceptEdits, plan, auto, or dontAsk)", j.Mode)
+	return validateCronChange(nil, j)
+}
+
+func sameCronValue[T comparable](a, b *T) bool {
+	return a == b || (a != nil && b != nil && *a == *b)
+}
+
+// Apply the same structural checks to API writes and external edits. A new
+// task is checked in full. Unchanged fields of a legacy task must not prevent
+// cleanup or make an unrelated task impossible to reload.
+func validateCronChange(prev, j *CronJob) error {
+	if prev == nil || j.Project != prev.Project || j.SessionKey != prev.SessionKey {
+		if strings.TrimSpace(j.SessionKey) == "" {
+			return errors.New("session_key is required")
+		}
+		if strings.TrimSpace(j.Project) == "" {
+			return errors.New("project is required")
 		}
 	}
-	if j.TimeoutMins != nil && *j.TimeoutMins < 0 {
-		return fmt.Errorf("timeout_mins must be >= 0")
+	payloadChanged := prev == nil || j.Prompt != prev.Prompt || j.Exec != prev.Exec
+	if payloadChanged && (j.Prompt == "") == (j.Exec == "") {
+		return errors.New("cron requires exactly one of prompt or exec")
 	}
-	return validateCronQueue(j)
+	if prev == nil || j.SessionMode != prev.SessionMode || j.Mode != prev.Mode {
+		if err := validateCronModes(j); err != nil {
+			return err
+		}
+	}
+	if j.TimeoutMins != nil && (prev == nil || !sameCronValue(j.TimeoutMins, prev.TimeoutMins)) {
+		if *j.TimeoutMins < 0 || int64(*j.TimeoutMins) > maxCronTimeoutMins {
+			return fmt.Errorf("timeout_mins must be >= 0 and <= %d", maxCronTimeoutMins)
+		}
+	}
+	if payloadChanged || j.QueueDispatch != prev.QueueDispatch || j.QueueBoardSnapshot != prev.QueueBoardSnapshot ||
+		j.FallbackKey != prev.FallbackKey || !sameCronValue(j.PrimaryExecutor, prev.PrimaryExecutor) ||
+		!slices.Equal(j.FallbackExecutors, prev.FallbackExecutors) {
+		return validateCronQueue(j)
+	}
+	return nil
 }
 
 func (j *CronJob) clone() *CronJob {
@@ -183,6 +212,10 @@ func (j *CronJob) clone() *CronJob {
 		return nil
 	}
 	cp := *j
+	if j.TimeoutMins != nil {
+		v := *j.TimeoutMins
+		cp.TimeoutMins = &v
+	}
 	if j.Silent != nil {
 		v := *j.Silent
 		cp.Silent = &v
@@ -250,217 +283,12 @@ func validateCronQueue(job *CronJob) error {
 	return nil
 }
 
-// CronStore persists cron jobs to a JSON file.
-type CronStore struct {
-	path string
-	mu   sync.Mutex
-	jobs []*CronJob
-}
-
-func NewCronStore(dataDir string) (*CronStore, error) {
-	dir := filepath.Join(dataDir, "crons")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
-	path := filepath.Join(dir, "jobs.json")
-	s := &CronStore{path: path}
-	s.load()
-	return s, nil
-}
-
-func (s *CronStore) load() {
-	data, err := os.ReadFile(s.path)
-	if err != nil {
-		return
-	}
-	if err := json.Unmarshal(data, &s.jobs); err != nil {
-		slog.Error("cron: failed to load jobs", "path", s.path, "error", err)
-	}
-}
-
-func (s *CronStore) save() error {
-	data, err := json.MarshalIndent(s.jobs, "", "  ")
-	if err != nil {
-		return err
-	}
-	return AtomicWriteFile(s.path, data, 0o644)
-}
-
-func (s *CronStore) Add(job *CronJob) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.jobs = append(s.jobs, job.clone())
-	return s.save()
-}
-
-func (s *CronStore) Remove(id string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i, j := range s.jobs {
-		if j.ID == id {
-			s.jobs = append(s.jobs[:i], s.jobs[i+1:]...)
-			if err := s.save(); err != nil {
-				slog.Warn("cron: failed to save after remove", "error", err)
-			}
-			return true
-		}
-	}
-	return false
-}
-
-func (s *CronStore) SetEnabled(id string, enabled bool) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, j := range s.jobs {
-		if j.ID == id {
-			j.Enabled = enabled
-			if err := s.save(); err != nil {
-				slog.Warn("cron: failed to save after set enabled", "error", err)
-			}
-			return true
-		}
-	}
-	return false
-}
-
-func (s *CronStore) SetMute(id string, mute bool) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, j := range s.jobs {
-		if j.ID == id {
-			j.Mute = mute
-			if err := s.save(); err != nil {
-				slog.Warn("cron: save after mute toggle", "error", err)
-			}
-			return true
-		}
-	}
-	return false
-}
-
-func (s *CronStore) ToggleMute(id string) (newState bool, ok bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, j := range s.jobs {
-		if j.ID == id {
-			j.Mute = !j.Mute
-			if err := s.save(); err != nil {
-				slog.Warn("cron: failed to save after toggle mute", "error", err)
-			}
-			return j.Mute, true
-		}
-	}
-	return false, false
-}
-
-func (s *CronStore) MarkRun(id string, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, j := range s.jobs {
-		if j.ID == id {
-			j.LastRun = time.Now()
-			if err != nil {
-				j.LastError = err.Error()
-			} else {
-				j.LastError = ""
-			}
-			if saveErr := s.save(); saveErr != nil {
-				slog.Warn("cron: failed to save after mark run", "error", saveErr)
-			}
-			return
-		}
-	}
-}
-
-func (s *CronStore) List() []*CronJob {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]*CronJob, len(s.jobs))
-	for i, j := range s.jobs {
-		out[i] = j.clone()
-	}
-	return out
-}
-
-func (s *CronStore) ListByProject(project string) []*CronJob {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []*CronJob
-	for _, j := range s.jobs {
-		if j.Project == project {
-			out = append(out, j.clone())
-		}
-	}
-	return out
-}
-
-func (s *CronStore) ListBySessionKey(sessionKey string) []*CronJob {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []*CronJob
-	for _, j := range s.jobs {
-		if j.SessionKey == sessionKey {
-			out = append(out, j.clone())
-		}
-	}
-	return out
-}
-
-func (s *CronStore) Get(id string) *CronJob {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, j := range s.jobs {
-		if j.ID == id {
-			return j.clone()
-		}
-	}
-	return nil
-}
-
-// Update modifies a specific field of a cron job. Returns false if job not found.
-// readOnlyFields contains fields that cannot be modified: id, created_at.
-func (s *CronStore) Update(id string, field string, value any) bool {
-	return s.updateFields(id, map[string]any{field: value}) == nil
-}
-
-func (s *CronStore) updateFields(id string, fields map[string]any, checks ...func(*CronJob) error) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for index, job := range s.jobs {
-		if job.ID != id {
-			continue
-		}
-		next := job.clone()
-		for field, value := range fields {
-			switch field {
-			case "id", "created_at", "last_run", "last_error":
-				return fmt.Errorf("cron field %q is read-only", field)
-			}
-			if err := updateJobField(next, field, value); err != nil {
-				return err
-			}
-		}
-		if err := validateCronQueue(next); err != nil {
-			return err
-		}
-		for _, check := range checks {
-			if err := check(next); err != nil {
-				return err
-			}
-		}
-		s.jobs[index] = next
-		if err := s.save(); err != nil {
-			s.jobs[index] = job
-			return fmt.Errorf("persist cron change: %w", err)
-		}
-		return nil
-	}
-	return fmt.Errorf("job %q not found", id)
-}
-
-// updateJobField sets a field on a CronJob by reflection. Returns error for unknown fields.
+// Only explicit JSON field names are writable. Reflection would let aliases
+// such as CronExpr bypass the policy check and ID bypass read-only checks.
 func updateJobField(job *CronJob, field string, value any) error {
 	switch field {
+	case "id", "created_at", "last_started_at", "last_run", "last_error":
+		return fmt.Errorf("cron field %q is read-only", field)
 	case "project":
 		if v, ok := value.(string); ok {
 			job.Project = v
@@ -544,7 +372,13 @@ func updateJobField(job *CronJob, field string, value any) error {
 			job.PrimaryExecutor = &t
 			return nil
 		case *CronTarget:
-			job.PrimaryExecutor = v
+			// An equal-value edit may skip normalization. Never publish the
+			// caller's pointer, even when the target itself has not changed.
+			job.PrimaryExecutor = nil
+			if v != nil {
+				target := *v
+				job.PrimaryExecutor = &target
+			}
 			return nil
 		case CronTarget:
 			t := v
@@ -610,7 +444,7 @@ func updateJobField(job *CronJob, field string, value any) error {
 		}
 	case "session_mode":
 		if v, ok := value.(string); ok {
-			job.SessionMode = v
+			job.SessionMode = cronJobSessionMode(v)
 			return nil
 		}
 	case "mode":
@@ -620,46 +454,17 @@ func updateJobField(job *CronJob, field string, value any) error {
 		}
 	case "timeout_mins":
 		if v, ok := value.(float64); ok {
-			n := int(v)
+			if v != float64(int(v)) {
+				return errors.New("timeout_mins must be an integer")
+			}
+			value = int(v)
+		}
+		if n, ok := value.(int); ok && n >= 0 && int64(n) <= maxCronTimeoutMins {
 			job.TimeoutMins = &n
-			return nil
-		}
-		if v, ok := value.(int); ok {
-			job.TimeoutMins = &v
-			return nil
-		}
-	}
-	// Fallback: try to set string field via reflection
-	if v, ok := value.(string); ok {
-		rv := reflect.ValueOf(job).Elem()
-		f := rv.FieldByName(toExportedFieldName(field))
-		if f.IsValid() && f.Kind() == reflect.String && f.CanSet() {
-			f.SetString(v)
 			return nil
 		}
 	}
 	return fmt.Errorf("unknown or invalid field: %s", field)
-}
-
-// toExportedFieldName converts snake_case to Go exported field name (e.g., "session_key" -> "SessionKey")
-func toExportedFieldName(s string) string {
-	result := make([]byte, 0, len(s))
-	upperNext := true
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == '_' {
-			upperNext = true
-			continue
-		}
-		if upperNext {
-			if c >= 'a' && c <= 'z' {
-				c -= 32
-			}
-			upperNext = false
-		}
-		result = append(result, c)
-	}
-	return string(result)
 }
 
 // CronScheduler runs cron jobs by injecting synthetic messages into engines.
@@ -668,18 +473,48 @@ type CronScheduler struct {
 	cron               *cron.Cron
 	engines            map[string]*Engine // project name → engine
 	mu                 sync.RWMutex
-	entries            map[string]cron.EntryID // job ID → cron entry
-	defaultSilent      bool                    // global default for suppressing cron start notifications
-	defaultSessionMode string                  // global default session mode; "" = reuse, "new_per_run" = fresh session each run
+	entries            map[string]*cronRegistration
+	policy             CronPolicy
+	watchCancel        chan struct{}
+	watchDone          chan struct{}
+	reloadInterval     time.Duration
+	defaultSilent      bool   // global default for suppressing cron start notifications
+	defaultSessionMode string // global default session mode; "" = reuse, "new_per_run" = fresh session each run
 }
 
 func NewCronScheduler(store *CronStore) *CronScheduler {
-	return &CronScheduler{
-		store:   store,
-		cron:    cron.New(),
-		engines: make(map[string]*Engine),
-		entries: make(map[string]cron.EntryID),
+	cs := &CronScheduler{
+		store:          store,
+		cron:           cron.New(),
+		engines:        make(map[string]*Engine),
+		entries:        make(map[string]*cronRegistration),
+		policy:         DefaultCronPolicy(),
+		reloadInterval: 5 * time.Second,
 	}
+	if store != nil {
+		defer store.beginWrite()()
+		store.scheduler = cs
+	}
+	return cs
+}
+
+func (cs *CronScheduler) SetPolicy(p CronPolicy) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	p.Location = nil // the live scheduler always runs in the daemon's local time
+	cs.policy = cloneCronPolicy(p)
+}
+
+func (cs *CronScheduler) Policy() CronPolicy {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	return cloneCronPolicy(cs.policy)
+}
+
+func cloneCronPolicy(p CronPolicy) CronPolicy {
+	p.AllowlistIDs = append([]string(nil), p.AllowlistIDs...)
+	p.AllowlistDescTokens = append([]string(nil), p.AllowlistDescTokens...)
+	return p
 }
 
 func (cs *CronScheduler) RegisterEngine(name string, e *Engine) {
@@ -713,160 +548,26 @@ func (cs *CronScheduler) UsesNewSession(job *CronJob) bool {
 	return cs.defaultSessionMode == "new_per_run"
 }
 
-func (cs *CronScheduler) Start() error {
-	jobs := cs.store.List()
-	for _, job := range jobs {
-		if job.Enabled {
-			if err := cs.scheduleJob(job); err != nil {
-				slog.Warn("cron: failed to schedule job", "id", job.ID, "error", err)
-			}
-		}
-	}
-	cs.cron.Start()
-	slog.Info("cron: scheduler started", "jobs", len(jobs))
-	return nil
-}
-
-func (cs *CronScheduler) Stop() {
-	cs.cron.Stop()
-}
-
 func (cs *CronScheduler) AddJob(job *CronJob) error {
-	if err := validateCronJob(job); err != nil {
-		return err
-	}
-	job.SessionMode = NormalizeCronSessionMode(job.SessionMode)
-	if _, err := cron.ParseStandard(job.CronExpr); err != nil {
-		return fmt.Errorf("invalid cron expression %q: %w", job.CronExpr, err)
-	}
-	if err := cs.store.Add(job); err != nil {
-		return err
-	}
-	if job.Enabled {
-		return cs.scheduleJob(job)
-	}
-	return nil
+	return cs.addJob(job, false)
 }
 
-func (cs *CronScheduler) RemoveJob(id string) bool {
-	cs.mu.Lock()
-	if entryID, ok := cs.entries[id]; ok {
-		cs.cron.Remove(entryID)
-		delete(cs.entries, id)
-	}
-	cs.mu.Unlock()
-	return cs.store.Remove(id)
+func (cs *CronScheduler) addJob(job *CronJob, override bool) error {
+	return cs.store.add(job, override)
 }
 
-func (cs *CronScheduler) EnableJob(id string) error {
-	if !cs.store.SetEnabled(id, true) {
-		return fmt.Errorf("job %q not found", id)
-	}
-	job := cs.store.Get(id)
-	if job != nil {
-		return cs.scheduleJob(job)
-	}
-	return nil
+func (cs *CronScheduler) RemoveJob(id string) bool { return cs.store.Remove(id) }
+
+func (cs *CronScheduler) EnableJob(id string) error { return cs.UpdateJob(id, "enabled", true) }
+
+func (cs *CronScheduler) DisableJob(id string) error { return cs.UpdateJob(id, "enabled", false) }
+
+func (cs *CronScheduler) UpdateJob(id, field string, value any) error {
+	return cs.updateJob(id, map[string]any{field: value}, false)
 }
 
-func (cs *CronScheduler) DisableJob(id string) error {
-	if !cs.store.SetEnabled(id, false) {
-		return fmt.Errorf("job %q not found", id)
-	}
-	cs.mu.Lock()
-	if entryID, ok := cs.entries[id]; ok {
-		cs.cron.Remove(entryID)
-		delete(cs.entries, id)
-	}
-	cs.mu.Unlock()
-	return nil
-}
-
-// UpdateJob modifies a field of a cron job and reschedules if necessary.
-// Returns error if job not found, field is read-only, or value is invalid.
-func (cs *CronScheduler) UpdateJob(id string, field string, value any) error {
-	job := cs.store.Get(id)
-	if job == nil {
-		return fmt.Errorf("job %q not found", id)
-	}
-
-	// Validate cron expression if updating cron_expr
-	if field == "cron_expr" {
-		expr, ok := value.(string)
-		if !ok {
-			return fmt.Errorf("cron_expr must be a string")
-		}
-		if _, err := cron.ParseStandard(expr); err != nil {
-			return fmt.Errorf("invalid cron expression %q: %w", expr, err)
-		}
-	}
-
-	// Validate mode if updating mode field
-	if field == "mode" {
-		if v, ok := value.(string); ok && v != "" {
-			switch v {
-			case "default", "bypassPermissions", "acceptEdits", "plan", "auto", "dontAsk":
-			default:
-				return fmt.Errorf("invalid mode %q (want default, bypassPermissions, acceptEdits, plan, auto, or dontAsk)", v)
-			}
-		}
-	}
-
-	// Validate session_mode if updating session_mode field
-	if field == "session_mode" {
-		if v, ok := value.(string); ok && v != "" {
-			mode := NormalizeCronSessionMode(v)
-			if mode != "" && mode != "new_per_run" {
-				return fmt.Errorf("invalid session_mode %q (want reuse, new_per_run, or new-per-run)", v)
-			}
-		}
-	}
-
-	// Validate enabled type up-front. Without this, a non-bool value (e.g. a
-	// JSON string "true" from a misbehaving API client) reaches updateJobField
-	// only after we've already removed the cron entry below, and store.Update
-	// then fails on the type mismatch — leaving the job marked Enabled in the
-	// store but never firing again until the daemon restarts.
-	if field == "enabled" {
-		if _, ok := value.(bool); !ok {
-			return fmt.Errorf("enabled must be a boolean")
-		}
-	}
-
-	switch field {
-	case "queue_dispatch", "queue_board_snapshot", "primary_executor", "fallback_executors", "fallback_key":
-		return cs.store.updateFields(id, map[string]any{field: value})
-	}
-
-	// Check if reschedule is needed
-	needsReschedule := field == "cron_expr" || field == "enabled"
-
-	if needsReschedule {
-		// Remove current schedule
-		cs.mu.Lock()
-		if entryID, ok := cs.entries[id]; ok {
-			cs.cron.Remove(entryID)
-			delete(cs.entries, id)
-		}
-		cs.mu.Unlock()
-	}
-
-	// Update the field
-	if !cs.store.Update(id, field, value) {
-		return fmt.Errorf("failed to update field %q (may be read-only or invalid type)", field)
-	}
-
-	// Reschedule if needed
-	if needsReschedule {
-		updatedJob := cs.store.Get(id)
-		if updatedJob != nil && updatedJob.Enabled {
-			if err := cs.scheduleJob(updatedJob); err != nil {
-				return fmt.Errorf("reschedule failed: %w", err)
-			}
-		}
-	}
-
-	return nil
+func (cs *CronScheduler) updateJob(id string, fields map[string]any, override bool, checks ...func(*CronJob) error) error {
+	return cs.store.editFields(id, fields, override, checks...)
 }
 
 func (cs *CronScheduler) Store() *CronStore {
@@ -876,85 +577,63 @@ func (cs *CronScheduler) Store() *CronStore {
 // NextRun returns the next scheduled run time for a job, or zero if not scheduled.
 func (cs *CronScheduler) NextRun(jobID string) time.Time {
 	cs.mu.RLock()
-	entryID, ok := cs.entries[jobID]
+	entry, clock := cs.entries[jobID], cs.cron
 	cs.mu.RUnlock()
-	if !ok {
+	if entry == nil {
 		return time.Time{}
 	}
-	for _, e := range cs.cron.Entries() {
-		if e.ID == entryID {
-			return e.Next
-		}
-	}
-	return time.Time{}
-}
-
-func (cs *CronScheduler) scheduleJob(job *CronJob) error {
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
-
-	// Remove existing schedule if any
-	if old, ok := cs.entries[job.ID]; ok {
-		cs.cron.Remove(old)
-	}
-
-	jobID := job.ID
-	entryID, err := cs.cron.AddFunc(job.CronExpr, func() {
-		cs.executeJob(jobID)
-	})
-	if err != nil {
-		return err
-	}
-	cs.entries[jobID] = entryID
-	return nil
-}
-
-func (cs *CronScheduler) executeJob(jobID string) {
-	job := cs.store.Get(jobID)
-	if job == nil {
-		return
-	}
-	cs.runJob(job, false)
+	return clock.Entry(entry.id).Next
 }
 
 // RunJobNow triggers a persisted cron job immediately in the background.
 // Disabled jobs are allowed to run manually; only scheduled executions enforce Enabled.
 func (cs *CronScheduler) RunJobNow(id string) error {
-	job := cs.store.Get(id)
-	if job == nil {
-		return fmt.Errorf("%w: %q", ErrCronJobNotFound, id)
+	return cs.runJob(id, nil, true)
+}
+
+var errCronShellRequiresAdmin = errors.New("cron shell job requires admin")
+
+// Refresh, authorize and claim one snapshot before acknowledging a manual run.
+// The scheduler passes its registration so a late callback cannot start a
+// replacement with the same ID. Neither path runs an agent under a store lock.
+func (cs *CronScheduler) runJob(id string, registration *cronRegistration, allowShell bool) error {
+	manual := registration == nil
+	triggeredAt := time.Now()
+	var job *CronJob
+	var engine *Engine
+	err := cs.store.MarkStarted(id, triggeredAt, func(current *CronJob) error {
+		if !manual && (!current.Enabled || cs.entries[id] != registration || cs.watchCancel == nil) {
+			return errCronSuperseded
+		}
+		if current.IsShellJob() && !allowShell {
+			return errCronShellRequiresAdmin
+		}
+		cs.mu.RLock()
+		engine = cs.engines[current.Project]
+		cs.mu.RUnlock()
+		job = current
+		if engine == nil {
+			return fmt.Errorf("%w: %q", ErrCronProjectNotFound, current.Project)
+		}
+		return nil
+	})
+	if err != nil {
+		if !manual && errors.Is(err, ErrCronProjectNotFound) {
+			cs.store.markRun(id, err, job)
+		}
+		return err
 	}
-	cs.mu.RLock()
-	_, ok := cs.engines[job.Project]
-	cs.mu.RUnlock()
-	if !ok {
-		return fmt.Errorf("%w: %q", ErrCronProjectNotFound, job.Project)
+	if manual {
+		go cs.executeJob(engine, job, triggeredAt, true)
+	} else {
+		cs.executeJob(engine, job, triggeredAt, false)
 	}
-	go cs.runJob(job.clone(), true)
 	return nil
 }
 
-func (cs *CronScheduler) runJob(job *CronJob, manual bool) {
-	if job == nil {
-		return
-	}
-	if !manual && !job.Enabled {
-		return
-	}
-
-	cs.mu.RLock()
-	engine, ok := cs.engines[job.Project]
-	cs.mu.RUnlock()
-
-	if !ok {
-		slog.Error("cron: project not found", "job", job.ID, "project", job.Project, "manual", manual)
-		cs.store.MarkRun(job.ID, fmt.Errorf("project %q not found", job.Project))
-		return
-	}
-
+func (cs *CronScheduler) executeJob(engine *Engine, job *CronJob, triggeredAt time.Time, manual bool) {
 	slog.Info("cron: executing job", "id", job.ID, "project", job.Project, "manual", manual, "prompt", truncateStr(job.Prompt, 60))
 
-	triggeredAt := time.Now()
 	done := make(chan error, 1)
 	go func() {
 		done <- engine.executeCronJobAt(job, triggeredAt)
@@ -973,12 +652,12 @@ func (cs *CronScheduler) runJob(job *CronJob, manual bool) {
 	}
 
 	if errors.Is(err, ErrQueuedForBusySession) {
-		cs.store.MarkRun(job.ID, nil)
+		cs.store.markRun(job.ID, nil, job)
 		slog.Info("cron: job queued", "id", job.ID, "manual", manual)
 		return
 	}
 
-	cs.store.MarkRun(job.ID, err)
+	cs.store.markRun(job.ID, err, job)
 
 	if err != nil {
 		slog.Error("cron: job failed", "id", job.ID, "manual", manual, "error", err)

@@ -1015,6 +1015,7 @@ func TestCronFallbackUTF8TruncationAndSchedulerUpdateJob(t *testing.T) {
 		t.Fatal(err)
 	}
 	sched := NewCronScheduler(store)
+	sched.SetPolicy(CronPolicy{Enforce: false}) // existing job fixture
 	job := &CronJob{
 		ID: "j1", Project: "p", SessionKey: "feishu:oc_1:ou_1",
 		CronExpr: "20 8 * * *", Prompt: "scan", Enabled: false, QueueDispatch: true,
@@ -1110,6 +1111,7 @@ func TestCronFallbackManagementAPIAtomicPatchAndDuplicateResponse(t *testing.T) 
 		t.Fatal(err)
 	}
 	sched := NewCronScheduler(store)
+	sched.SetPolicy(CronPolicy{Enforce: false}) // existing job fixture
 	job := &CronJob{
 		ID: "mgmt1", Project: "ser7-claude-ourzhishi", SessionKey: "feishu:oc_bugscan:ou_main",
 		CronExpr: "20 8 * * *", Prompt: "scan", Enabled: false, QueueDispatch: false,

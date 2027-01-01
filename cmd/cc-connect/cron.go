@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -58,12 +61,97 @@ func closeCronResponseBody(body io.Closer) {
 	}
 }
 
+func getCronJSON(sockPath, path string, out any) error {
+	client := sessionRotationClient(sockPath)
+	defer client.CloseIdleConnections()
+	resp, err := client.Get("http://unix" + path)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("cc-connect is not running (socket not found: %s)", sockPath)
+	}
+	if err != nil {
+		return err
+	}
+	defer closeCronResponseBody(resp.Body)
+	// Older daemons do not expose their policy. Keep the strict defaults.
+	if path == "/cron/policy" && resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("invalid %s response: %w", path, err)
+	}
+	return nil
+}
+
+func getCronPolicy(sockPath string) (core.CronPolicy, error) {
+	snapshot := core.CronPolicySnapshot{CronPolicy: core.DefaultCronPolicy()}
+	if err := getCronJSON(sockPath, "/cron/policy", &snapshot); err != nil {
+		// Still give actionable validation feedback when the daemon is down.
+		return core.DefaultCronPolicy(), err
+	}
+	if snapshot.TimeZone == "" { // older daemon
+		return snapshot.CronPolicy, nil
+	}
+	var err error
+	if snapshot.TimeZone == "Local" {
+		// The Unix socket connects to a daemon on this host. Its Local is
+		// /etc/localtime, even if this CLI process has a TZ override.
+		var data []byte
+		data, err = os.ReadFile("/etc/localtime")
+		if err == nil {
+			snapshot.Location, err = time.LoadLocationFromTZData("Local", data)
+		}
+	} else {
+		snapshot.Location, err = time.LoadLocation(snapshot.TimeZone)
+	}
+	if err != nil {
+		return core.DefaultCronPolicy(), fmt.Errorf("invalid /cron/policy time_zone %q: %w", snapshot.TimeZone, err)
+	}
+	return snapshot.CronPolicy, nil
+}
+
+func validateCronAdd(sockPath string, req core.CronAddRequest) error {
+	policy, err := getCronPolicy(sockPath)
+	job := &core.CronJob{
+		Project: req.Project, CronExpr: req.CronExpr, SessionMode: req.SessionMode,
+		Mode: req.Mode, Description: req.Description,
+	}
+	if validationErr := policy.Validate(job, req.OverridePolicy); validationErr != nil {
+		return validationErr
+	}
+	return err
+}
+
+func validateCronEdit(sockPath, id, field string, value any, override bool) error {
+	policy := core.DefaultCronPolicy()
+	var job *core.CronJob
+	if core.CronEditNeedsPolicy(field, value) {
+		if err := getCronJSON(sockPath, "/cron/info?id="+url.QueryEscape(id), &job); err != nil {
+			return err
+		}
+		if job == nil || job.ID != id {
+			return fmt.Errorf("invalid cron info for job %q", id)
+		}
+		var err error
+		if policy, err = getCronPolicy(sockPath); err != nil {
+			return err
+		}
+	}
+	return policy.ValidateEdit(job, field, value, override)
+}
+
 func runCronAdd(args []string) {
 	var project, sessionKey, cronExpr, prompt, execCmd, desc, dataDir, sessionMode, boardSnapshot, fallbackKey string
 	var primaryExecutor *core.CronTarget
 	var fallbackExecutors []core.CronTarget
 	var timeoutMins *int
-	var silent, mute, queueDispatch bool
+	var silent, mute, queueDispatch, overridePolicy bool
 
 	var positional []string
 	for i := 0; i < len(args); i++ {
@@ -122,6 +210,8 @@ func runCronAdd(args []string) {
 			silent = true
 		case "--mute":
 			mute = true
+		case "--override-policy":
+			overridePolicy = true
 		case "--queue-dispatch":
 			queueDispatch = true
 		case "--queue-board-snapshot":
@@ -199,45 +289,20 @@ func runCronAdd(args []string) {
 	}
 
 	sockPath := resolveSocketPath(dataDir)
-	if _, err := os.Stat(sockPath); os.IsNotExist(err) {
-		fmt.Fprintf(os.Stderr, "Error: cc-connect is not running (socket not found: %s)\n", sockPath)
-		os.Exit(1)
-	}
-
-	body := map[string]any{
-		"project":     project,
-		"session_key": sessionKey,
-		"cron_expr":   cronExpr,
-		"prompt":      prompt,
-		"exec":        execCmd,
-		"description": desc,
+	body := core.CronAddRequest{
+		Project: project, SessionKey: sessionKey, CronExpr: cronExpr,
+		Prompt: prompt, Exec: execCmd, Description: desc, Mute: mute,
+		QueueDispatch: queueDispatch, QueueBoardSnapshot: boardSnapshot,
+		PrimaryExecutor: primaryExecutor, FallbackExecutors: fallbackExecutors,
+		FallbackKey: fallbackKey, SessionMode: sessionMode, TimeoutMins: timeoutMins,
+		OverridePolicy: overridePolicy,
 	}
 	if silent {
-		body["silent"] = true
+		body.Silent = &silent
 	}
-	if mute {
-		body["mute"] = true
-	}
-	if queueDispatch {
-		body["queue_dispatch"] = true
-	}
-	if boardSnapshot != "" {
-		body["queue_board_snapshot"] = boardSnapshot
-	}
-	if primaryExecutor != nil {
-		body["primary_executor"] = primaryExecutor
-	}
-	if len(fallbackExecutors) > 0 {
-		body["fallback_executors"] = fallbackExecutors
-	}
-	if fallbackKey != "" {
-		body["fallback_key"] = fallbackKey
-	}
-	if sessionMode != "" {
-		body["session_mode"] = sessionMode
-	}
-	if timeoutMins != nil {
-		body["timeout_mins"] = *timeoutMins
+	if err := validateCronAdd(sockPath, body); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
 	}
 	payload, _ := json.Marshal(body)
 
@@ -295,35 +360,14 @@ func runCronList(args []string) {
 		os.Exit(1)
 	}
 
-	url := "/cron/list"
+	path := "/cron/list"
 	if project != "" {
-		url += "?project=" + project
-	}
-
-	client := &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-				return net.Dial("unix", sockPath)
-			},
-		},
-	}
-
-	resp, err := client.Get("http://unix" + url)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
-	defer closeCronResponseBody(resp.Body)
-
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		fmt.Fprintf(os.Stderr, "Error: %s\n", strings.TrimSpace(string(body)))
-		os.Exit(1)
+		path += "?project=" + url.QueryEscape(project)
 	}
 
 	var jobs []map[string]any
-	if err := json.Unmarshal(body, &jobs); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: invalid response: %v\n", err)
+	if err := getCronJSON(sockPath, path, &jobs); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -363,8 +407,21 @@ func runCronList(args []string) {
 				display += fmt.Sprintf(" [fallback:%d]", len(fallbacks))
 			}
 		}
-		fmt.Printf("  %s %s  %s  %s\n", enabled, id, expr, display)
+		started := cronDisplayTime(j["last_started_at"])
+		if started == "" {
+			started = "-"
+		}
+		fmt.Printf("  %s %s  %s  %s  last_started_at=%s\n", enabled, id, expr, display, started)
 	}
+}
+
+// A missing field from older daemons and a zero time both mean no recorded run.
+func cronDisplayTime(value any) string {
+	s, _ := value.(string)
+	if t, err := time.Parse(time.RFC3339Nano, s); err != nil || t.IsZero() {
+		return ""
+	}
+	return s
 }
 
 func runCronExec(args []string) {
@@ -491,38 +548,23 @@ func runCronInfo(args []string) {
 		os.Exit(1)
 	}
 
-	client := &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-				return net.Dial("unix", sockPath)
-			},
-		},
-	}
-
-	resp, err := client.Get("http://unix/cron/info?id=" + id)
-	if err != nil {
+	var result map[string]any
+	if err := getCronJSON(sockPath, "/cron/info?id="+url.QueryEscape(id), &result); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
-	defer closeCronResponseBody(resp.Body)
-
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode == http.StatusNotFound {
-		fmt.Fprintf(os.Stderr, "Error: job '%s' not found\n", id)
+	if result == nil {
+		fmt.Fprintln(os.Stderr, "Error: invalid cron info response")
 		os.Exit(1)
 	}
-	if resp.StatusCode != http.StatusOK {
-		fmt.Fprintf(os.Stderr, "Error: %s\n", strings.TrimSpace(string(body)))
-		os.Exit(1)
+	for _, key := range []string{"last_started_at", "last_run"} {
+		if cronDisplayTime(result[key]) == "" {
+			result[key] = nil
+		}
 	}
 
 	// If field specified, extract and print only that field
 	if field != "" {
-		var result map[string]any
-		if err := json.Unmarshal(body, &result); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: invalid JSON response: %v\n", err)
-			os.Exit(1)
-		}
 		val, ok := result[field]
 		if !ok {
 			switch field {
@@ -555,12 +597,12 @@ func runCronInfo(args []string) {
 	}
 
 	// Pretty-print full JSON
-	var prettyJSON bytes.Buffer
-	if err := json.Indent(&prettyJSON, body, "", "  "); err != nil {
+	prettyJSON, err := json.MarshalIndent(result, "", "  ")
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: invalid JSON response: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Println(prettyJSON.String())
+	fmt.Println(string(prettyJSON))
 }
 
 func cronEditAllowsEmpty(field string) bool {
@@ -576,7 +618,7 @@ func runCronEdit(args []string) {
 	var dataDir string
 	var id, field string
 	var valueStr string
-	var hasValue bool
+	var hasValue, overridePolicy bool
 
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -588,6 +630,8 @@ func runCronEdit(args []string) {
 		case "--help", "-h":
 			printCronEditUsage()
 			return
+		case "--override-policy":
+			overridePolicy = true
 		default:
 			if id == "" {
 				id = args[i]
@@ -622,12 +666,16 @@ func runCronEdit(args []string) {
 	}
 
 	sockPath := resolveSocketPath(dataDir)
+	if err := validateCronEdit(sockPath, id, field, value, overridePolicy); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
 	if _, err := os.Stat(sockPath); os.IsNotExist(err) {
 		fmt.Fprintf(os.Stderr, "Error: cc-connect is not running (socket not found: %s)\n", sockPath)
 		os.Exit(1)
 	}
 
-	payload, _ := json.Marshal(map[string]any{"id": id, "field": field, "value": value})
+	payload, _ := json.Marshal(map[string]any{"id": id, "field": field, "value": value, "override_policy": overridePolicy})
 	resp, err := apiPost(sockPath, "/cron/edit", payload)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -651,12 +699,8 @@ func runCronEdit(args []string) {
 }
 
 // parseCronEditValue converts the user-supplied <value> argument into the
-// concrete Go type the management API's cron-edit handler expects on the wire.
-// Bool/int fields must be sent as the matching JSON type so the server's
-// updateJobField type-switch (core/cron.go) matches — otherwise the server
-// falls through to its string-via-reflection path, which doesn't apply to
-// *bool / *int fields and returns the misleading error
-// "unknown or invalid field: <field>".
+// concrete Go type the cron-edit handler expects on the wire. Bool and
+// integer fields must arrive as JSON booleans and numbers.
 //
 // `silent` was previously missing from the bool case here even though it's
 // documented as a bool in printCronEditUsage, so `cc-connect cron edit <id>
@@ -699,11 +743,11 @@ func printCronUsage() {
 
 Commands:
   add       Create a new scheduled task
-  list      List all scheduled tasks
+  list      List tasks and last_started_at (- when no start was recorded)
   exec <id> Trigger a scheduled task immediately
   edit      Edit a scheduled task field
   info <id> [field]  Show detailed info of a scheduled task
-                     (optionally filter to a single field)
+                     (e.g. last_started_at for start or last_run for completion)
   del <id>  Delete a scheduled task
 
 Run 'cc-connect cron <command> --help' for details.`)
@@ -721,7 +765,8 @@ Options:
       --prompt <text>        Task prompt (runs through agent)
       --exec <command>       Shell command (runs directly, mutually exclusive with --prompt)
       --desc <text>          Short description
-      --session-mode <mode>  reuse (default) or new-per-run — fresh agent session each run
+      --session-mode <mode>  new_per_run (or new-per-run, required by default) or reuse
+      --override-policy      Request an audited policy exception for this write only
       --timeout-mins <n>     Max minutes to wait per run (0 = no limit; default 30 if omitted)
       --silent               Suppress cron start notification
       --mute                 Suppress all chat messages
@@ -734,10 +779,10 @@ Options:
   -h, --help                 Show this help
 
 Examples:
-  cc-connect cron add --cron "0 6 * * *" --prompt "Collect GitHub trending data" --desc "Daily Trending"
-  cc-connect cron add --cron "*/30 * * * *" --exec "df -h" --desc "Disk usage check"
-  cc-connect cron add --cron "0 9 * * *" --prompt "Daily standup reminder" --silent
-  cc-connect cron add 0 6 * * * Collect GitHub trending data and send me a summary`)
+  cc-connect cron add --cron "0 6 * * *" --prompt "Collect GitHub trending data" --desc "Daily Trending" --session-mode new_per_run
+  cc-connect cron add --cron "TZ=UTC 0 */2 * * *" --exec "df -h" --desc "Disk usage check" --session-mode new_per_run
+  cc-connect cron add --cron "0 9 * * *" --prompt "Daily standup reminder" --silent --session-mode new_per_run
+  cc-connect cron add --session-mode new_per_run 0 6 '*' '*' '*' Collect GitHub trending data and send me a summary`)
 }
 
 func printCronExecUsage() {
@@ -783,13 +828,15 @@ Editable Fields (int: number):
   timeout_mins  Max minutes per run (0 = no limit)
 
 Read-only Fields (cannot be edited):
-  id, created_at, last_run, last_error
+  id, created_at, last_started_at, last_run, last_error
 
 Options:
+      --override-policy  Request an audited policy exception for this write only
       --data-dir <path>  Data directory (default: ~/.cc-connect)
   -h, --help             Show this help
 
 Examples:
+  cc-connect cron edit abc123 session_mode new_per_run
   cc-connect cron edit abc123 cron_expr "0 9 * * *"
   cc-connect cron edit abc123 enabled false
   cc-connect cron edit abc123 description "Daily standup reminder"
