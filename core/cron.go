@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -165,22 +166,45 @@ func cronJobSessionMode(mode string) string {
 const maxCronTimeoutMins = int64((1<<63 - 1) / time.Minute)
 
 func validateCronJob(j *CronJob) error {
-	// SessionKey anchors the cron execution to a platform (ExecuteCronJob
-	// derives platformName from the prefix before ":"). Without it the job
-	// is persisted but fails at fire-time with the unhelpful
-	// `platform "" not found for session ""`. Reject it up front so the
-	// caller (management API, /cron/add, /cron edit) sees an immediate
-	// 400 instead of a job that silently never runs.
-	if strings.TrimSpace(j.SessionKey) == "" {
-		return fmt.Errorf("session_key is required")
+	return validateCronChange(nil, j)
+}
+
+func sameCronValue[T comparable](a, b *T) bool {
+	return a == b || (a != nil && b != nil && *a == *b)
+}
+
+// Apply the same structural checks to API writes and external edits. A new
+// task is checked in full. Unchanged fields of a legacy task must not prevent
+// cleanup or make an unrelated task impossible to reload.
+func validateCronChange(prev, j *CronJob) error {
+	if prev == nil || j.Project != prev.Project || j.SessionKey != prev.SessionKey {
+		if strings.TrimSpace(j.SessionKey) == "" {
+			return errors.New("session_key is required")
+		}
+		if strings.TrimSpace(j.Project) == "" {
+			return errors.New("project is required")
+		}
 	}
-	if err := validateCronModes(j); err != nil {
-		return err
+	payloadChanged := prev == nil || j.Prompt != prev.Prompt || j.Exec != prev.Exec
+	if payloadChanged && (j.Prompt == "") == (j.Exec == "") {
+		return errors.New("cron requires exactly one of prompt or exec")
 	}
-	if j.TimeoutMins != nil && (*j.TimeoutMins < 0 || int64(*j.TimeoutMins) > maxCronTimeoutMins) {
-		return fmt.Errorf("timeout_mins must be >= 0 and <= %d", maxCronTimeoutMins)
+	if prev == nil || j.SessionMode != prev.SessionMode || j.Mode != prev.Mode {
+		if err := validateCronModes(j); err != nil {
+			return err
+		}
 	}
-	return validateCronQueue(j)
+	if j.TimeoutMins != nil && (prev == nil || !sameCronValue(j.TimeoutMins, prev.TimeoutMins)) {
+		if *j.TimeoutMins < 0 || int64(*j.TimeoutMins) > maxCronTimeoutMins {
+			return fmt.Errorf("timeout_mins must be >= 0 and <= %d", maxCronTimeoutMins)
+		}
+	}
+	if payloadChanged || j.QueueDispatch != prev.QueueDispatch || j.QueueBoardSnapshot != prev.QueueBoardSnapshot ||
+		j.FallbackKey != prev.FallbackKey || !sameCronValue(j.PrimaryExecutor, prev.PrimaryExecutor) ||
+		!slices.Equal(j.FallbackExecutors, prev.FallbackExecutors) {
+		return validateCronQueue(j)
+	}
+	return nil
 }
 
 func (j *CronJob) clone() *CronJob {
@@ -471,6 +495,7 @@ func NewCronScheduler(store *CronStore) *CronScheduler {
 func (cs *CronScheduler) SetPolicy(p CronPolicy) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
+	p.Location = nil // the live scheduler always runs in the daemon's local time
 	cs.policy = cloneCronPolicy(p)
 }
 

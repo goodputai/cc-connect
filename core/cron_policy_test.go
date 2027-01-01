@@ -2,8 +2,10 @@ package core
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCronPolicySchedule(t *testing.T) {
@@ -19,7 +21,8 @@ func TestCronPolicySchedule(t *testing.T) {
 		{"@every 2h", false},
 		{"@hourly", true},
 		{"@weekly", false},
-		{"0 */2 * * *", false},
+		{"TZ=UTC 0 */2 * * *", false},
+		{"CRON_TZ=Europe/London 0 */2 * * *", true},
 		{"0 0,6,7 * * *", true},
 		{"0 0,23 * * *", true},
 		{"0 0,23 * * MON,SAT,SUN", true},
@@ -174,5 +177,26 @@ func TestCronAgentExamplesAndLocalizedGuidance(t *testing.T) {
 			t.Fatalf("wrong guidance for %v: %s", lang, msg)
 		}
 		seen[msg] = true
+	}
+}
+
+func TestCronPolicyDaemonClock(t *testing.T) {
+	api, _ := cronPolicyHandlers(t)
+	w := scheduledRequest(t, api.mux, http.MethodGet, "/cron/policy?time_zone=Invalid", nil)
+	var snapshot CronPolicySnapshot
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &snapshot) != nil || snapshot.TimeZone != time.Local.String() {
+		t.Fatalf("wrong scheduler clock: %d %s", w.Code, w.Body)
+	}
+	body := scheduledAddBody("self", scheduledSelfKey)
+	body["cron_expr"], body["session_mode"] = "0 */2 * * *", "new_per_run"
+	want := http.StatusOK
+	body["time_zone"] = "Europe/London"
+	if DefaultCronPolicy().Validate(&CronJob{CronExpr: "0 */2 * * *", SessionMode: "new_per_run"}, false) != nil {
+		want = http.StatusBadRequest
+		body["time_zone"] = "UTC"
+	}
+	w = scheduledRequest(t, api.mux, http.MethodPost, "/cron/add", body)
+	if w.Code != want {
+		t.Fatalf("client affected scheduler clock: %d %s, want %d", w.Code, w.Body, want)
 	}
 }

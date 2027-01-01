@@ -707,7 +707,7 @@ func TestCUJ_E2_AgentCreatedCronShowsInList(t *testing.T) {
 		ID:          "job-load-check",
 		Project:     "test",
 		SessionKey:  sessionKey,
-		CronExpr:    "0 */2 * * *",
+		CronExpr:    "TZ=UTC 0 */2 * * *",
 		SessionMode: "new_per_run",
 		Prompt:      "check system load",
 		Enabled:     true,

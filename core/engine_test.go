@@ -10273,7 +10273,7 @@ func TestExecuteCardAction_CronEnable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Add(&CronJob{ID: "job1", CronExpr: "0 9 * * *", SessionMode: "new_per_run", Enabled: false}); err != nil {
+	if err := store.Add(&CronJob{ID: "job1", Project: "test", SessionKey: "test:user1", Prompt: "check", CronExpr: "0 9 * * *", SessionMode: "new_per_run", Enabled: false}); err != nil {
 		t.Fatal(err)
 	}
 	scheduler := NewCronScheduler(store)
@@ -13429,6 +13429,7 @@ func TestExecuteCronJob_ResolvesCronReplyTarget(t *testing.T) {
 	job := &CronJob{
 		CronExpr:    "@daily",
 		ID:          "job-1",
+		Project:     "test",
 		SessionKey:  "discord:channel-1:user-1",
 		Prompt:      "summarize activity",
 		Description: "Daily summary",
@@ -13502,6 +13503,7 @@ func TestExecuteCronJob_WorkspacePrefixedSessionKey(t *testing.T) {
 	job := &CronJob{
 		CronExpr:    "@daily",
 		ID:          "job-ws",
+		Project:     "test",
 		SessionKey:  prefixedKey,
 		Prompt:      "daily standup",
 		Description: "Standup",

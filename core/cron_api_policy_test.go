@@ -94,6 +94,8 @@ func TestCronAPIPolicyEdit(t *testing.T) {
 		{"cron_expr", "0 * * * *", false, 400},
 		{"session_mode", "reuse", false, 400},
 		{"enabled", "true", true, 400},
+		{"exec", "echo conflict", true, 400},
+		{"prompt", "", false, 400},
 		{"last_started_at", "2024-01-01T12:00:00Z", true, 400},
 		{"CronExpr", "0 * * * *", true, 400},
 		{"session_key", scheduledOtherKey, true, 400},
@@ -109,6 +111,23 @@ func TestCronAPIPolicyEdit(t *testing.T) {
 	}
 	if got := api.cron.Store().Get(job.ID); got.CronExpr != "0 * * * *" || got.SessionMode != job.SessionMode || got.SessionKey != scheduledSelfKey {
 		t.Fatalf("edit applied unexpected fields: %+v", got)
+	}
+}
+
+func TestCronAPINonPolicyOverrideAudited(t *testing.T) {
+	api, _ := cronPolicyHandlers(t)
+	cs := api.cron
+	job := probeJob("old", "@hourly")
+	if err := cs.addJob(job, true); err != nil {
+		t.Fatal(err)
+	}
+	buf, restore := captureSlog(t)
+	defer restore()
+	w := scheduledRequest(t, api.mux, http.MethodPost, "/cron/edit", map[string]any{"id": job.ID, "field": "description", "value": "cleanup", "override_policy": true})
+	var rec map[string]any
+	if w.Code != http.StatusOK || cs.store.Get(job.ID).Description != "cleanup" || json.Unmarshal(buf.Bytes(), &rec) != nil ||
+		rec["level"] != "WARN" || rec["id"] != job.ID || !strings.Contains(buf.String(), "override not needed") || strings.Contains(buf.String(), "cleanup") {
+		t.Fatalf("response %d, audit %s", w.Code, buf)
 	}
 }
 
@@ -141,6 +160,8 @@ func TestCronAPIPolicyPatchAtomicAndLegacyCleanup(t *testing.T) {
 		{"enabled": true, "override_policy": "true"},
 		{"enabled": true, "override_policy": nil},
 		{"override_policy": true},
+		{"prompt": "", "description": "no payload"},
+		{"exec": "echo conflict", "override_policy": true},
 		{"session_key": scheduledOtherKey, "override_policy": true, "enabled": true},
 		{"last_run": "invalid", "queue_dispatch": true, "override_policy": true},
 		{"session_mode": "new_per_run", "cron_expr": "invalid", "override_policy": true, "queue_dispatch": true},
@@ -151,6 +172,8 @@ func TestCronAPIPolicyPatchAtomicAndLegacyCleanup(t *testing.T) {
 			t.Fatalf("failed patch %+v changed disk or memory: %s, %v", invalid, got, err)
 		}
 	}
+	patch(map[string]any{"prompt": "", "exec": "echo ok"}, http.StatusOK)
+	patch(map[string]any{"exec": "", "prompt": "check"}, http.StatusOK)
 	// Neither field can independently repair both violations.
 	patch(map[string]any{"cron_expr": "0 9 * * *", "session_mode": "new_per_run", "enabled": true}, http.StatusOK)
 	if got := store.Get(legacy.ID); !got.Enabled || got.CronExpr != "0 9 * * *" || !got.UsesNewSessionPerRun() {
@@ -251,5 +274,58 @@ func TestCronDeleteConflictIsNotMissing(t *testing.T) {
 	}
 	if w := scheduledRequest(t, mgmt, http.MethodDelete, "/api/v1/cron/"+job.ID, nil); w.Code != http.StatusConflict || cs.store.Get(job.ID) == nil {
 		t.Fatal(w.Code)
+	}
+}
+
+func TestCronChatRejectsInvalidModesAndReportsStorageErrors(t *testing.T) {
+	for _, lang := range []Language{LangEnglish, LangChinese, LangTraditionalChinese, LangJapanese, LangSpanish} {
+		t.Run(string(lang), func(t *testing.T) {
+			api, _ := cronPolicyHandlers(t)
+			store := api.cron.Store()
+			p := &stubPlatformEngine{n: "test"}
+			e := NewEngine("self", &stubAgent{}, []Platform{p}, "", lang)
+			t.Cleanup(e.cancel)
+			e.SetAdminFrom("admin")
+			e.SetCronScheduler(api.cron)
+			send := func(command, want string) {
+				t.Helper()
+				p.clearSent()
+				e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: "test:chat:admin", UserID: "admin", ReplyCtx: "ctx", Content: "/cron " + command})
+				if got := p.getSent(); len(got) != 1 || got[0] != want || strings.Contains(got[0], store.path) {
+					t.Errorf("%s: got %q, want %q", command, got, want)
+				}
+			}
+			for sub, usage := range map[string]MsgKey{"add": MsgCronAddUsage, "addexec": MsgCronAddExecUsage} {
+				send(sub+" --session-mode bad 0 9 * * * task", messages[MsgCronInvalidSessionMode][lang]+"\n"+e.i18n.T(usage))
+				send(sub+" --session-mode new_per_run 99 9 * * * task", messages[MsgCronInvalidExpr][lang]+"\n"+e.i18n.T(usage))
+			}
+			if len(store.List()) != 0 {
+				t.Fatal("invalid cron request created a job")
+			}
+			job := probeJob("keep", "@daily")
+			if err := api.cron.AddJob(job); err != nil {
+				t.Fatal(err)
+			}
+			send("mute keep", e.i18n.Tf(MsgCronMuted, job.ID))
+			if !store.Get(job.ID).Mute {
+				t.Fatal("mute did not persist")
+			}
+			commands := []string{"mute", "unmute", "enable", "disable", "del", "exec"}
+			for _, sub := range commands {
+				send(sub+" missing", e.i18n.Tf(MsgCronNotFound, "missing"))
+			}
+			bad := probeJob("external", "invalid")
+			writeCronSnapshot(t, store, store.Get(job.ID), bad)
+			send("unmute keep", messages[MsgCronStorageError][lang])
+			if err := os.WriteFile(store.path, []byte("{"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for _, sub := range commands {
+				send(sub+" keep", messages[MsgCronStorageError][lang])
+			}
+			if got := store.Get(job.ID); got == nil || !got.Mute || !got.Enabled || !got.LastStartedAt.IsZero() {
+				t.Fatalf("failed write altered job: %+v", got)
+			}
+		})
 	}
 }

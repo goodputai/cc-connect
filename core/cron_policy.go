@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -18,6 +19,10 @@ type CronPolicy struct {
 	RequireNewPerRun    bool     `json:"require_new_per_run"`
 	AllowlistIDs        []string `json:"allowlist_ids"`
 	AllowlistDescTokens []string `json:"allowlist_desc_tokens"`
+
+	// The CLI resolves the scheduler's clock from the read-only policy
+	// response. Daemon validation always defaults to its own local clock.
+	Location *time.Location `json:"-" toml:"-"`
 }
 
 func DefaultCronPolicy() CronPolicy {
@@ -33,7 +38,7 @@ func (p CronPolicy) Validate(job *CronJob, override bool) error {
 	if err := validateCronModes(job); err != nil {
 		return err
 	}
-	schedule, err := parseCronSchedule(job.CronExpr)
+	schedule, err := parseCronScheduleIn(job.CronExpr, p.Location)
 	if err != nil {
 		return err
 	}
@@ -76,6 +81,12 @@ type cronPolicyError struct {
 
 func (e *cronPolicyError) Error() string { return e.detail }
 
+var (
+	errInvalidCronExpr        = errors.New("invalid cron expression")
+	errInvalidCronSessionMode = errors.New("invalid session_mode")
+	errInvalidCronMode        = errors.New("invalid mode")
+)
+
 // Chat commands don't expose the CLI override switch.
 func (i *I18n) cronError(err error) string {
 	if violation, ok := err.(*cronPolicyError); ok {
@@ -85,19 +96,43 @@ func (i *I18n) cronError(err error) string {
 		}
 		return text
 	}
-	return i.Tf(MsgError, err)
+	switch {
+	case errors.Is(err, errInvalidCronSessionMode):
+		return i.T(MsgCronInvalidSessionMode)
+	case errors.Is(err, errInvalidCronMode):
+		return i.T(MsgCronInvalidMode)
+	case errors.Is(err, errInvalidCronExpr):
+		return i.T(MsgCronInvalidExpr)
+	default:
+		// Store errors can include server paths. Keep details in the log.
+		slog.Warn("cron: chat command failed", "error", err)
+		return i.T(MsgCronStorageError)
+	}
+}
+
+func (i *I18n) cronJobError(id string, err error) string {
+	switch {
+	case errors.Is(err, ErrCronJobNotFound):
+		return i.Tf(MsgCronNotFound, id)
+	case errors.Is(err, ErrCronProjectNotFound):
+		return i.T(MsgCronProjectUnavailable)
+	case errors.Is(err, errCronShellRequiresAdmin):
+		return i.Tf(MsgAdminRequired, "/cron exec")
+	default:
+		return i.cronError(err)
+	}
 }
 
 func validateCronModes(j *CronJob) error {
 	mode := NormalizeCronSessionMode(j.SessionMode)
 	if mode != "" && mode != "new_per_run" {
-		return fmt.Errorf("invalid session_mode %q (want reuse, new_per_run, or new-per-run)", j.SessionMode)
+		return fmt.Errorf("%w %q (want reuse, new_per_run, or new-per-run)", errInvalidCronSessionMode, j.SessionMode)
 	}
 	switch j.Mode {
 	case "", "default", "bypassPermissions", "acceptEdits", "plan", "auto", "dontAsk":
 		return nil
 	default:
-		return fmt.Errorf("invalid mode %q (want default, bypassPermissions, acceptEdits, plan, auto, or dontAsk)", j.Mode)
+		return fmt.Errorf("%w %q (want default, bypassPermissions, acceptEdits, plan, auto, or dontAsk)", errInvalidCronMode, j.Mode)
 	}
 }
 
@@ -125,26 +160,31 @@ func cronPolicyEpoch(schedule cron.Schedule) time.Time {
 	return time.Date(2024, time.January, 1, 0, 0, -1, 0, loc)
 }
 
-func parseCronSchedule(expr string) (cron.Schedule, error) {
+func parseCronScheduleIn(expr string, loc *time.Location) (cron.Schedule, error) {
 	// robfig/cron v3.0.1 slices at the first space after TZ= without
 	// checking for -1. Reject a missing zone or schedule before calling it.
 	if strings.HasPrefix(expr, "TZ=") || strings.HasPrefix(expr, "CRON_TZ=") {
 		if zone, _, ok := strings.Cut(expr, " "); !ok || strings.HasSuffix(zone, "=") {
-			return nil, fmt.Errorf("invalid cron expression %q: expected timezone and schedule", expr)
+			return nil, fmt.Errorf("%w %q: expected timezone and schedule", errInvalidCronExpr, expr)
 		}
 	}
 	s, err := cron.ParseStandard(expr)
 	if err != nil {
-		return nil, fmt.Errorf("invalid cron expression %q: %w", expr, err)
+		return nil, fmt.Errorf("%w %q: %w", errInvalidCronExpr, expr, err)
 	}
 	// A comma-only field parses as an empty bitmap. Avoid an expensive
 	// Next search and reject impossible dates even for exempt jobs.
 	if spec, ok := s.(*cron.SpecSchedule); ok &&
 		(spec.Minute == 0 || spec.Hour == 0 || spec.Dom == 0 || spec.Month == 0 || spec.Dow == 0) {
-		return nil, fmt.Errorf("invalid cron expression %q: empty field", expr)
+		return nil, fmt.Errorf("%w %q: empty field", errInvalidCronExpr, expr)
+	}
+	// robfig uses time.Local as a sentinel for the scheduler location.
+	// Keep any explicit TZ or CRON_TZ and never change global time.Local.
+	if spec, ok := s.(*cron.SpecSchedule); ok && spec.Location == time.Local && loc != nil {
+		spec.Location = loc
 	}
 	if s.Next(cronPolicyEpoch(s)).IsZero() {
-		return nil, fmt.Errorf("invalid cron expression %q: no matching date", expr)
+		return nil, fmt.Errorf("%w %q: no matching date", errInvalidCronExpr, expr)
 	}
 	return s, nil
 }
@@ -185,7 +225,7 @@ func (p CronPolicy) checkInterval(schedule cron.Schedule, mixedDays bool) error 
 	for prev := first; prev.Before(stop); {
 		next := schedule.Next(prev)
 		if !next.After(prev) {
-			return fmt.Errorf("invalid cron expression: no next activation")
+			return fmt.Errorf("%w: no next activation", errInvalidCronExpr)
 		}
 		if gap := next.Sub(prev); int(gap/time.Minute) < p.MinIntervalMins {
 			return p.rejection(fmt.Sprintf("interval %s is below min_interval_mins=%d", gap, p.MinIntervalMins))

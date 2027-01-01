@@ -89,13 +89,35 @@ func getCronJSON(sockPath, path string, out any) error {
 	return nil
 }
 
-func validateCronAdd(sockPath string, req core.CronAddRequest) error {
-	policy := core.DefaultCronPolicy()
-	err := getCronJSON(sockPath, "/cron/policy", &policy)
-	if err != nil {
+func getCronPolicy(sockPath string) (core.CronPolicy, error) {
+	snapshot := core.CronPolicySnapshot{CronPolicy: core.DefaultCronPolicy()}
+	if err := getCronJSON(sockPath, "/cron/policy", &snapshot); err != nil {
 		// Still give actionable validation feedback when the daemon is down.
-		policy = core.DefaultCronPolicy()
+		return core.DefaultCronPolicy(), err
 	}
+	if snapshot.TimeZone == "" { // older daemon
+		return snapshot.CronPolicy, nil
+	}
+	var err error
+	if snapshot.TimeZone == "Local" {
+		// The Unix socket connects to a daemon on this host. Its Local is
+		// /etc/localtime, even if this CLI process has a TZ override.
+		var data []byte
+		data, err = os.ReadFile("/etc/localtime")
+		if err == nil {
+			snapshot.Location, err = time.LoadLocationFromTZData("Local", data)
+		}
+	} else {
+		snapshot.Location, err = time.LoadLocation(snapshot.TimeZone)
+	}
+	if err != nil {
+		return core.DefaultCronPolicy(), fmt.Errorf("invalid /cron/policy time_zone %q: %w", snapshot.TimeZone, err)
+	}
+	return snapshot.CronPolicy, nil
+}
+
+func validateCronAdd(sockPath string, req core.CronAddRequest) error {
+	policy, err := getCronPolicy(sockPath)
 	job := &core.CronJob{
 		Project: req.Project, CronExpr: req.CronExpr, SessionMode: req.SessionMode,
 		Mode: req.Mode, Description: req.Description,
@@ -116,7 +138,8 @@ func validateCronEdit(sockPath, id, field string, value any, override bool) erro
 		if job == nil || job.ID != id {
 			return fmt.Errorf("invalid cron info for job %q", id)
 		}
-		if err := getCronJSON(sockPath, "/cron/policy", &policy); err != nil {
+		var err error
+		if policy, err = getCronPolicy(sockPath); err != nil {
 			return err
 		}
 	}
@@ -757,7 +780,7 @@ Options:
 
 Examples:
   cc-connect cron add --cron "0 6 * * *" --prompt "Collect GitHub trending data" --desc "Daily Trending" --session-mode new_per_run
-  cc-connect cron add --cron "0 */2 * * *" --exec "df -h" --desc "Disk usage check" --session-mode new_per_run
+  cc-connect cron add --cron "TZ=UTC 0 */2 * * *" --exec "df -h" --desc "Disk usage check" --session-mode new_per_run
   cc-connect cron add --cron "0 9 * * *" --prompt "Daily standup reminder" --silent --session-mode new_per_run
   cc-connect cron add --session-mode new_per_run 0 6 '*' '*' '*' Collect GitHub trending data and send me a summary`)
 }

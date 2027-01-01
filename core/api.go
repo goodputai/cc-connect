@@ -342,6 +342,12 @@ func (s *APIServer) handleSessions(w http.ResponseWriter, r *http.Request) {
 
 // ── Cron API ───────────────────────────────────────────────────
 
+// CronPolicySnapshot reports the daemon clock only on the read-only endpoint.
+type CronPolicySnapshot struct {
+	CronPolicy
+	TimeZone string `json:"time_zone"`
+}
+
 func (s *APIServer) handleCronPolicy(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "GET only", http.StatusMethodNotAllowed)
@@ -351,7 +357,7 @@ func (s *APIServer) handleCronPolicy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cron scheduler not available", http.StatusServiceUnavailable)
 		return
 	}
-	apiJSON(w, http.StatusOK, s.cron.Policy())
+	apiJSON(w, http.StatusOK, CronPolicySnapshot{CronPolicy: s.cron.Policy(), TimeZone: time.Local.String()})
 }
 
 // CronAddRequest is the JSON body for POST /cron/add.

@@ -16011,16 +16011,7 @@ func (e *Engine) cmdCronExec(p Platform, msg *Message, args []string) {
 	}
 	id := args[0]
 	if err := e.cronScheduler.runJob(id, nil, e.isAdmin(msg.UserID)); err != nil {
-		switch {
-		case errors.Is(err, errCronShellRequiresAdmin):
-			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgAdminRequired), "/cron exec"))
-		case errors.Is(err, ErrCronJobNotFound):
-			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCronNotFound), id))
-		case errors.Is(err, ErrCronProjectNotFound):
-			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCronProjectUnavailable))
-		default:
-			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
-		}
+		e.reply(p, msg.ReplyCtx, e.i18n.cronJobError(id, err))
 		return
 	}
 	e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCronTriggered), id))
@@ -16032,15 +16023,11 @@ func (e *Engine) cmdCronDel(p Platform, msg *Message, args []string) {
 		return
 	}
 	id := args[0]
-	err := e.cronScheduler.store.remove(id)
-	switch {
-	case errors.Is(err, ErrCronJobNotFound):
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgCronNotFound, id))
-	case err != nil:
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
-	default:
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgCronDeleted, id))
+	if err := e.cronScheduler.store.remove(id); err != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.cronJobError(id, err))
+		return
 	}
+	e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgCronDeleted, id))
 }
 
 func (e *Engine) cmdCronToggle(p Platform, msg *Message, args []string, enable bool) {
@@ -16056,7 +16043,7 @@ func (e *Engine) cmdCronToggle(p Platform, msg *Message, args []string, enable b
 		err = e.cronScheduler.DisableJob(id)
 	}
 	if err != nil {
-		e.reply(p, msg.ReplyCtx, e.i18n.cronError(err))
+		e.reply(p, msg.ReplyCtx, e.i18n.cronJobError(id, err))
 		return
 	}
 	if enable {
@@ -16072,8 +16059,8 @@ func (e *Engine) cmdCronMute(p Platform, msg *Message, args []string, mute bool)
 		return
 	}
 	id := args[0]
-	if !e.cronScheduler.Store().SetMute(id, mute) {
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCronNotFound), id))
+	if err := e.cronScheduler.UpdateJob(id, "mute", mute); err != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.cronJobError(id, err))
 		return
 	}
 	if mute {

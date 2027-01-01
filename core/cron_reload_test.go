@@ -568,3 +568,87 @@ func TestCronScheduledMissingProjectRecordsFailure(t *testing.T) {
 		t.Fatalf("missing project should record failure without claiming a start: %+v", got)
 	}
 }
+
+func TestCronPayloadAtomicEditAndUnrelatedReload(t *testing.T) {
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCronScheduler(store)
+	a, b := probeJob("a", "@daily"), probeJob("b", "@daily")
+	for _, job := range []*CronJob{a, b} {
+		if err := cs.AddJob(job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entry := cs.registrationForTest(a.ID)
+	if err := cs.UpdateJob(a.ID, "exec", "echo blocked"); err == nil {
+		t.Error("editing exec left a conflicting prompt in the same job")
+	}
+	if entry == nil || entry != cs.registrationForTest(a.ID) || store.Get(a.ID).Exec != "" || readCronSnapshot(t, store)[a.ID].Exec != "" {
+		t.Fatal("rejected edit changed registration, memory or disk")
+	}
+	b.Description = "edited externally"
+	writeCronSnapshot(t, store, store.Get(a.ID), b)
+	if err := cs.Reload(); err != nil {
+		t.Errorf("job A blocked a metadata edit of B: %v", err)
+	}
+	if err := store.MarkStarted(b.ID, time.Now()); err != nil {
+		t.Errorf("job A blocked a start of B: %v", err)
+	}
+	if err := cs.UpdateJob(a.ID, "prompt", ""); err == nil {
+		t.Error("editing away the only payload accepted")
+	}
+	if err := cs.updateJob(a.ID, map[string]any{"prompt": "", "exec": "echo ok"}, false); err != nil {
+		t.Errorf("atomic switch from prompt to command: %v", err)
+	}
+	if got := store.Get(a.ID); got.Prompt != "" || got.Exec != "echo ok" {
+		t.Fatalf("switch lost: %+v", got)
+	}
+	if !cs.RemoveJob(a.ID) {
+		t.Error("job A blocks deletion")
+	}
+	if got := store.Get(b.ID); got.Description != b.Description || got.LastStartedAt.IsZero() {
+		t.Errorf("job B did not persist metadata and start: %+v", got)
+	}
+}
+
+func TestCronLegacyPayloadCleanupWithoutBlockingReload(t *testing.T) {
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := probeJob("legacy", "@hourly")
+	legacy.Exec, legacy.SessionMode = "echo old", "reuse"
+	if err := store.Add(legacy); err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCronScheduler(store)
+	other := probeJob("normal", "@daily")
+	writeCronSnapshot(t, store, legacy, other)
+	if err := cs.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkStarted(other.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	store.MarkRun(other.ID, nil)
+	if readCronSnapshot(t, store)[other.ID].LastRun.IsZero() {
+		t.Fatal("legacy task blocked completion")
+	}
+	if err := cs.DisableJob(legacy.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.UpdateJob(legacy.ID, "exec", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.UpdateJob(legacy.ID, "prompt", "new prompt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.EnableJob(legacy.ID); err == nil {
+		t.Fatal("legacy policy not checked")
+	}
+	if !cs.RemoveJob(legacy.ID) || cs.Store().Get(other.ID) == nil {
+		t.Fatal("cleanup blocked")
+	}
+}

@@ -98,7 +98,7 @@ func (cs *CronScheduler) reconcile(jobs []*CronJob) {
 	}
 	for id, job := range wanted {
 		expr := job.CronExpr
-		schedule, err := parseCronSchedule(expr)
+		schedule, err := parseCronScheduleIn(expr, nil)
 		if err != nil {
 			slog.Warn("cron: cannot register persisted job", "id", id, "error", err)
 			continue

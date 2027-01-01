@@ -66,11 +66,19 @@ func TestCronCLIWritePolicy(t *testing.T) {
 		policy, job string
 		reject      string
 		override    bool
+		cliTZ       string
 	}{
 		{name: "old daemon uses strict defaults", args: []string{"add", "--cron", "0 6 * * *", "--prompt", "x"}, reject: "new_per_run"},
 		{name: "old daemon accepts compliant add", args: []string{"add", "--cron", "0 6 * * *", "--prompt", "x", "--session-mode", "new_per_run"}},
 		{name: "invalid policy response", args: []string{"add", "--cron", "0 6 * * *", "--prompt", "x", "--session-mode", "new_per_run"}, policy: "{", reject: "invalid /cron/policy"},
 		{name: "daemon minimum", args: []string{"add", "--cron", "0 */2 * * *", "--prompt", "x", "--session-mode", "new_per_run"}, policy: `{"min_interval_mins":240}`, reject: "240"},
+		{name: "UTC daemon London CLI", cliTZ: "Europe/London", args: []string{"add", "--cron", "0 */2 * * *", "--prompt", "x", "--session-mode", "new_per_run"}, policy: `{"time_zone":"UTC"}`},
+		{name: "London daemon UTC CLI", cliTZ: "UTC", args: []string{"add", "--cron", "0 */2 * * *", "--prompt", "x", "--session-mode", "new_per_run"}, policy: `{"time_zone":"Europe/London"}`, reject: "interval 1h"},
+		{name: "edit London daemon UTC CLI", cliTZ: "UTC", args: []string{"edit", "abc", "cron_expr", "0 */2 * * *"}, job: compliant, policy: `{"time_zone":"Europe/London"}`, reject: "interval 1h"},
+		{name: "edit UTC daemon London CLI", cliTZ: "Europe/London", args: []string{"edit", "abc", "cron_expr", "0 */2 * * *"}, job: compliant, policy: `{"time_zone":"UTC"}`},
+		{name: "explicit UTC", cliTZ: "Europe/London", args: []string{"edit", "abc", "cron_expr", "TZ=UTC 0 */2 * * *"}, job: compliant, policy: `{"time_zone":"Europe/London"}`},
+		{name: "explicit London", cliTZ: "UTC", args: []string{"edit", "abc", "cron_expr", "CRON_TZ=Europe/London 0 */2 * * *"}, job: compliant, policy: `{"time_zone":"UTC"}`, reject: "interval 1h"},
+		{name: "unknown daemon zone", args: []string{"edit", "abc", "cron_expr", "@daily"}, job: compliant, policy: `{"time_zone":"Invalid/Zone"}`, reject: "invalid /cron/policy time_zone"},
 		{name: "description allowed", args: []string{"add", "--cron", "*/30 * * * *", "--prompt", "x", "--desc", "approved task"}, policy: `{"allowlist_desc_tokens":["approved"]}`},
 		{name: "add override", args: []string{"add", "--cron", "*/30 * * * *", "--prompt", "x", "--override-policy"}, override: true},
 		{name: "override cannot bypass syntax", args: []string{"add", "--cron", "invalid", "--prompt", "x", "--override-policy"}, reject: "invalid cron expression"},
@@ -85,6 +93,9 @@ func TestCronCLIWritePolicy(t *testing.T) {
 		{name: "read only start", args: []string{"edit", "abc", "last_started_at", "2027-01-01T03:15:00Z", "--override-policy"}, reject: "last_started_at"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.cliTZ != "" {
+				t.Setenv("TZ", tc.cliTZ)
+			}
 			var posts atomic.Int32
 			dir := cronTestDaemon(t, func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method + " " + r.URL.Path {
@@ -107,6 +118,9 @@ func TestCronCLIWritePolicy(t *testing.T) {
 					var body map[string]any
 					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 						t.Error(err)
+					}
+					if _, ok := body["time_zone"]; ok {
+						t.Errorf("daemon clock included in a write: %v", body)
 					}
 					if flag, ok := body["override_policy"]; (ok || tc.override) && flag != tc.override {
 						t.Errorf("expected override_policy=%v, got %v", tc.override, body)
@@ -176,5 +190,18 @@ func TestCronCLILastStartedAt(t *testing.T) {
 	}
 	if out := invokeCronCLI(t, dir, 0, "info", "legacy"); !strings.Contains(out, `"last_started_at": null`) {
 		t.Errorf("legacy: %s", out)
+	}
+}
+
+func TestCronCLIDaemonLocalClock(t *testing.T) {
+	if _, err := os.Stat("/etc/localtime"); os.IsNotExist(err) {
+		t.Skip("system does not have a local zone file")
+	}
+	dir := cronTestDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"time_zone":"Local"}`)
+	})
+	policy, err := getCronPolicy(resolveSocketPath(dir))
+	if err != nil || policy.Location == nil || policy.Location == time.Local || policy.Location.String() != "Local" {
+		t.Fatalf("expected the host zone independent of process TZ, got %+v, %v", policy, err)
 	}
 }

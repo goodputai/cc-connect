@@ -288,6 +288,10 @@ const (
 	MsgCronUsage              MsgKey = "cron_usage"
 	MsgCronPolicyInterval     MsgKey = "cron_policy_interval"
 	MsgCronPolicySession      MsgKey = "cron_policy_session"
+	MsgCronInvalidSessionMode MsgKey = "cron_invalid_session_mode"
+	MsgCronInvalidMode        MsgKey = "cron_invalid_mode"
+	MsgCronInvalidExpr        MsgKey = "cron_invalid_expr"
+	MsgCronStorageError       MsgKey = "cron_storage_error"
 	MsgCronAddUsage           MsgKey = "cron_add_usage"
 	MsgCronAdded              MsgKey = "cron_added"
 	MsgCronAddedExec          MsgKey = "cron_added_exec"
@@ -1966,6 +1970,34 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "請用 --session-mode new_per_run 為每次執行建立新對話。",
 		LangJapanese:           "--session-mode new_per_run で実行ごとに新しいセッションを作成してください。",
 		LangSpanish:            "Usa --session-mode new_per_run para abrir una sesión nueva en cada ejecución.",
+	},
+	MsgCronInvalidSessionMode: {
+		LangEnglish:            "Invalid session mode. Use --session-mode new_per_run.",
+		LangChinese:            "会话模式无效。请使用 --session-mode new_per_run。",
+		LangTraditionalChinese: "對話模式無效。請使用 --session-mode new_per_run。",
+		LangJapanese:           "セッションモードが無効です。--session-mode new_per_run を指定してください。",
+		LangSpanish:            "El modo de sesión no es válido. Usa --session-mode new_per_run.",
+	},
+	MsgCronInvalidMode: {
+		LangEnglish:            "Invalid permission mode for this cron job.",
+		LangChinese:            "定时任务的权限模式无效。",
+		LangTraditionalChinese: "定時任務的權限模式無效。",
+		LangJapanese:           "スケジュールタスクの権限モードが無効です。",
+		LangSpanish:            "El modo de permisos de esta tarea programada no es válido.",
+	},
+	MsgCronInvalidExpr: {
+		LangEnglish:            "Invalid cron expression. Check the schedule.",
+		LangChinese:            "定时表达式无效，请检查执行时间。",
+		LangTraditionalChinese: "排程運算式無效，請檢查執行時間。",
+		LangJapanese:           "cron 式が無効です。実行時刻を確認してください。",
+		LangSpanish:            "La expresión cron no es válida. Revisa el horario.",
+	},
+	MsgCronStorageError: {
+		LangEnglish:            "Could not read or save scheduled tasks. Please try again later.",
+		LangChinese:            "无法读取或保存定时任务，请稍后重试。",
+		LangTraditionalChinese: "無法讀取或儲存定時任務，請稍後再試。",
+		LangJapanese:           "スケジュールタスクの読み込みまたは保存に失敗しました。しばらくしてから再試行してください。",
+		LangSpanish:            "No se pudieron leer o guardar las tareas programadas. Inténtalo de nuevo más tarde.",
 	},
 	MsgCronAddUsage: {
 		LangEnglish:            "Usage: /cron add --session-mode new_per_run <min> <hour> <day> <month> <weekday> <prompt>\nExample: /cron add --session-mode new_per_run 0 6 * * * Collect GitHub trending data and send me a summary",

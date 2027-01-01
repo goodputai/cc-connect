@@ -117,7 +117,9 @@ func (s *CronStore) refresh() error {
 				}
 			}
 			if err := s.scheduler.validateExternal(prev, job); err != nil {
-				return fmt.Errorf("external cron job %q: %w", job.ID, err)
+				// The caller did not supply this invalid field. Do not classify
+				// a broken snapshot as a bad command on an unrelated job.
+				return fmt.Errorf("external cron job %q: %v", job.ID, err)
 			}
 		}
 	}
@@ -126,16 +128,17 @@ func (s *CronStore) refresh() error {
 }
 
 func (cs *CronScheduler) validateExternal(prev, job *CronJob) error {
+	if prev == nil || prev.CronExpr != job.CronExpr || prev.SessionMode != job.SessionMode || (!prev.Enabled && job.Enabled) {
+		return cs.validateAdmission(job, false)
+	}
+	return validateCronChange(prev, job)
+}
+
+func (cs *CronScheduler) validateAdmission(job *CronJob, override bool) error {
 	if err := validateCronJob(job); err != nil {
 		return err
 	}
-	if strings.TrimSpace(job.Project) == "" || (job.Prompt == "") == (job.Exec == "") {
-		return errors.New("cron requires a project and exactly one of prompt or exec")
-	}
-	if prev == nil || prev.CronExpr != job.CronExpr || prev.SessionMode != job.SessionMode || (!prev.Enabled && job.Enabled) {
-		return cs.Policy().Validate(job, false)
-	}
-	return nil
+	return cs.Policy().Validate(job, override)
 }
 
 func (s *CronStore) publish(jobs []*CronJob, digest [sha256.Size]byte) {
@@ -205,10 +208,7 @@ func (s *CronStore) add(job *CronJob, override bool) error {
 		}
 		// Store().Add also registers live jobs. It must not bypass the gate.
 		if s.scheduler != nil {
-			if err := validateCronJob(job); err != nil {
-				return err
-			}
-			if err := s.scheduler.Policy().Validate(job, override); err != nil {
+			if err := s.scheduler.validateAdmission(job, override); err != nil {
 				return err
 			}
 			job.SessionMode = cronJobSessionMode(job.SessionMode)
@@ -319,6 +319,7 @@ func (s *CronStore) updateFields(id string, fields map[string]any, checks ...fun
 
 func (s *CronStore) editFields(id string, fields map[string]any, override bool, checks ...func(*CronJob) error) error {
 	return s.change(id, func(next *CronJob) error {
+		prev := *next
 		gate := false
 		for field, value := range fields {
 			if err := updateJobField(next, field, value); err != nil {
@@ -326,21 +327,19 @@ func (s *CronStore) editFields(id string, fields map[string]any, override bool, 
 			}
 			gate = gate || CronEditNeedsPolicy(field, value)
 		}
-		if _, ok := fields["mode"]; ok {
-			if err := validateCronModes(next); err != nil {
-				return err
-			}
-		}
-		if err := validateCronQueue(next); err != nil {
-			return err
-		}
 		for _, check := range checks {
 			if err := check(next); err != nil {
 				return err
 			}
 		}
 		if gate && s.scheduler != nil {
-			return s.scheduler.Policy().Validate(next, override)
+			return s.scheduler.validateAdmission(next, override)
+		}
+		if err := validateCronChange(&prev, next); err != nil {
+			return err
+		}
+		if override {
+			slog.Warn("cron: policy override not needed", "phase", "validation", "id", id, "project", next.Project)
 		}
 		return nil
 	})
