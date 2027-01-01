@@ -30,7 +30,8 @@ func TestCronPolicySchedule(t *testing.T) {
 		{"0 0,23 1,28 2,3 *", true}, // Feb 28 and Mar 1 are adjacent only in common years
 		{"0 0,23 28 2 MON", true},   // first overnight collision on Feb 27/28, 2034
 		{"TZ=Asia/Shanghai 0 0,23 28 2 MON", true},
-		{"TZ=America/New_York 0 1,3 * * *", true}, // one hour apart at spring-forward
+		{"TZ=America/New_York 0 1,3 14,15 3 *", true}, // first short gap on March 14, 2027
+		{"TZ=America/New_York 0 1,3 * * *", true},     // one hour apart at spring-forward
 		{"0 1,9,10 13 * *", true},
 		{"0 0,12 29 FEB *", false},
 		{"0 0 31 12 *", false},
@@ -145,5 +146,33 @@ func TestCronPolicyOverrideAuditedOnceAndNotPersisted(t *testing.T) {
 	}
 	if p.Validate(job, false) == nil {
 		t.Fatal("override escaped original validation")
+	}
+}
+
+func TestCronAgentExamplesAndLocalizedGuidance(t *testing.T) {
+	count := 0
+	p := DefaultCronPolicy()
+	for _, line := range strings.Split(AgentSystemPrompt(), "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "cc-connect cron add ") || strings.Contains(line, "<min>") {
+			continue
+		}
+		_, args, ok := strings.Cut(line, "--cron \"")
+		expr, _, quoted := strings.Cut(args, "\"")
+		if !ok || !quoted || !strings.Contains(line, "--session-mode new_per_run") || p.Validate(&CronJob{CronExpr: expr, SessionMode: "new_per_run"}, false) != nil {
+			t.Fatalf("invalid example: %s", line)
+		}
+		count++
+	}
+	if count < 3 {
+		t.Fatalf("expected three runnable examples, got %d", count)
+	}
+	err := p.Validate(&CronJob{CronExpr: "@hourly"}, false)
+	seen := map[string]bool{}
+	for _, lang := range []Language{LangEnglish, LangChinese, LangTraditionalChinese, LangJapanese, LangSpanish} {
+		msg := NewI18n(lang).cronError(err)
+		if seen[msg] || !strings.Contains(msg, "120") || !strings.Contains(msg, "new_per_run") || strings.Contains(msg, "--override-policy") {
+			t.Fatalf("wrong guidance for %v: %s", lang, msg)
+		}
+		seen[msg] = true
 	}
 }

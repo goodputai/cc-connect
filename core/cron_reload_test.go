@@ -110,11 +110,6 @@ func awaitCron(t *testing.T, label string, ready func() bool) {
 }
 
 func TestCronLiveAddPersistsStartBeforeCompletion(t *testing.T) {
-	testCronLiveAdd(t)
-}
-
-func testCronLiveAdd(t *testing.T) {
-	t.Helper()
 	cs, agent := newCronProbe(t, "live")
 	job := probeJob("live", "@every 1s")
 	before := time.Now()
@@ -399,7 +394,7 @@ func TestCronSupersededCallbacksAndRestart(t *testing.T) {
 	job.CronExpr = "@every 3h"
 	// The old callback discovers a different on-disk schedule before polling.
 	writeCronSnapshot(t, cs.store, job)
-	cs.runJob(job, original)
+	cs.runJob(job.ID, original, true)
 	if cs.registrationForTest(job.ID) == original {
 		t.Fatal("old registration survived external edit")
 	}
@@ -411,7 +406,7 @@ func TestCronSupersededCallbacksAndRestart(t *testing.T) {
 	if err := cs.Start(); err != nil {
 		t.Fatal(err)
 	}
-	cs.runJob(job, replaced)
+	cs.runJob(job.ID, replaced, true)
 	if len(agent.starts) != 0 || !cs.store.Get(job.ID).LastStartedAt.IsZero() || len(cs.cron.Entries()) != 1 {
 		t.Fatal("stale callback executed or scheduler registered twice")
 	}
@@ -421,4 +416,155 @@ func (cs *CronScheduler) registrationForTest(id string) *cronRegistration {
 	cs.mu.RLock()
 	defer cs.mu.RUnlock()
 	return cs.entries[id]
+}
+
+func TestCronManualClaimUsesCurrentDiskAndAuthorization(t *testing.T) {
+	cs, agent := newCronProbe(t)
+	job := probeJob("manual", "@daily")
+	job.Enabled = false
+	if err := cs.AddJob(job); err != nil {
+		t.Fatal(err)
+	}
+	job.Prompt = "updated on disk before the request"
+	writeCronSnapshot(t, cs.store, job)
+	if err := cs.RunJobNow(job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if readCronSnapshot(t, cs.store)[job.ID].LastStartedAt.IsZero() {
+		t.Fatal("acknowledged before recording the start")
+	}
+	select {
+	case prompt := <-agent.starts:
+		if !strings.Contains(prompt, job.Prompt) {
+			t.Fatalf("executed stale prompt %q", prompt)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no manual start")
+	}
+	close(agent.release)
+	awaitCron(t, "manual completion", func() bool { return !cs.store.Get(job.ID).LastRun.IsZero() })
+	shell := probeJob(job.ID, "@daily")
+	shell.Prompt, shell.Exec = "", "echo denied"
+	writeCronSnapshot(t, cs.store, shell)
+	e := cs.engines[job.Project]
+	p := &stubPlatformEngine{n: "test"}
+	e.cmdCronExec(p, &Message{UserID: "not-an-admin", ReplyCtx: "ctx"}, []string{job.ID})
+	if !sentContains(p.getSent(), e.i18n.Tf(MsgAdminRequired, "/cron exec")) || !cs.store.Get(job.ID).LastStartedAt.IsZero() {
+		t.Fatalf("authorization did not use current job: %v", p.getSent())
+	}
+	if err := os.WriteFile(cs.store.path, []byte("["), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.RunJobNow(job.ID); err == nil {
+		t.Fatal("acknowledged unreadable file")
+	}
+	writeCronSnapshot(t, cs.store, probeJob("other", "@daily"))
+	if err := cs.RunJobNow(job.ID); !errors.Is(err, ErrCronJobNotFound) {
+		t.Fatalf("deleted before request: %v", err)
+	}
+}
+
+func TestCronReplacementRejectsOldCallbackAndCompletion(t *testing.T) {
+	cs, agent := newCronProbe(t)
+	job := probeJob("same", "@every 2h")
+	if err := cs.AddJob(job); err != nil {
+		t.Fatal(err)
+	}
+	entry := cs.registrationForTest(job.ID)
+	done := make(chan error, 1)
+	go func() { done <- cs.runJob(job.ID, entry, true) }()
+	select {
+	case <-agent.starts:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no start")
+	}
+	replacement := probeJob(job.ID, job.CronExpr)
+	replacement.CreatedAt = job.CreatedAt.Add(time.Minute)
+	writeCronSnapshot(t, cs.store, replacement)
+	if err := cs.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.runJob(job.ID, entry, true); !errors.Is(err, errCronSuperseded) {
+		t.Fatalf("old callback accepted: %v", err)
+	}
+	// Even restoring the exact original JSON after an observed deletion
+	// cannot reattach the in-flight run to a new job.
+	if !cs.RemoveJob(job.ID) {
+		t.Fatal("delete failed")
+	}
+	writeCronSnapshot(t, cs.store, job)
+	if err := cs.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	close(agent.release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("old run stuck")
+	}
+	got := readCronSnapshot(t, cs.store)[job.ID]
+	if !got.LastStartedAt.IsZero() || !got.LastRun.IsZero() || got.LastError != "" || !got.CreatedAt.Equal(job.CreatedAt) {
+		t.Fatalf("old run wrote new task: %+v", got)
+	}
+}
+
+func TestCronReloadValidatesExternalCandidate(t *testing.T) {
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCronScheduler(store)
+	cs.RegisterEngine("self", scheduledEngineFixture(t, "self", scheduledSelfKey))
+	job := probeJob("binding", "@daily")
+	job.Project, job.SessionKey = "self", scheduledSelfKey
+	if err := cs.AddJob(job); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"mode", "timeout", "empty", "foreign", "project", "commands", "replacement"} {
+		bad := job.clone()
+		switch field {
+		case "mode":
+			bad.Mode = "invalid"
+		case "timeout":
+			n := -1
+			bad.TimeoutMins = &n
+		case "empty":
+			bad.SessionKey = ""
+		case "foreign":
+			bad.SessionKey = scheduledOtherKey
+		case "project":
+			bad.Project = "unknown"
+		case "commands":
+			bad.Exec = "echo ambiguous"
+		case "replacement":
+			bad.CreatedAt = bad.CreatedAt.Add(time.Minute)
+			bad.SessionMode = "reuse"
+		}
+		writeCronSnapshot(t, store, bad)
+		if err := cs.Reload(); err == nil {
+			t.Errorf("accepted invalid %s", field)
+		}
+	}
+	if got := store.Get(job.ID); got.SessionKey != scheduledSelfKey || got.Mode != "" || got.TimeoutMins != nil || got.Exec != "" {
+		t.Fatalf("invalid snapshot published: %+v", got)
+	}
+}
+
+func TestCronScheduledMissingProjectRecordsFailure(t *testing.T) {
+	cs, _ := newCronProbe(t)
+	job := probeJob("gone", "@daily")
+	job.Project = "removed"
+	if err := cs.AddJob(job); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.runJob(job.ID, cs.registrationForTest(job.ID), true); !errors.Is(err, ErrCronProjectNotFound) {
+		t.Fatalf("scheduled missing project: %v", err)
+	}
+	got := readCronSnapshot(t, cs.store)[job.ID]
+	if got.LastRun.IsZero() || !strings.Contains(got.LastError, job.Project) || !got.LastStartedAt.IsZero() {
+		t.Fatalf("missing project should record failure without claiming a start: %+v", got)
+	}
 }

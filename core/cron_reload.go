@@ -9,8 +9,9 @@ import (
 )
 
 type cronRegistration struct {
-	id   cron.EntryID
-	expr string
+	id         cron.EntryID
+	expr       string
+	generation uint64
 }
 
 var errCronSuperseded = errors.New("cron registration superseded")
@@ -79,14 +80,14 @@ func (cs *CronScheduler) Reload() error {
 // The writer sequence serializes registration changes. cs.mu only protects
 // publication to concurrent NextRun callers, never a blocking robfig call.
 func (cs *CronScheduler) reconcile(jobs []*CronJob) {
-	wanted := make(map[string]string, len(jobs))
+	wanted := make(map[string]*CronJob, len(jobs))
 	for _, job := range jobs {
 		if job.Enabled {
-			wanted[job.ID] = job.CronExpr
+			wanted[job.ID] = job
 		}
 	}
 	for id, entry := range cs.entries {
-		if expr, ok := wanted[id]; ok && expr == entry.expr {
+		if job := wanted[id]; job != nil && job.CronExpr == entry.expr && job.generation == entry.generation {
 			delete(wanted, id)
 			continue
 		}
@@ -95,15 +96,19 @@ func (cs *CronScheduler) reconcile(jobs []*CronJob) {
 		delete(cs.entries, id)
 		cs.mu.Unlock()
 	}
-	for id, expr := range wanted {
+	for id, job := range wanted {
+		expr := job.CronExpr
 		schedule, err := parseCronSchedule(expr)
 		if err != nil {
 			slog.Warn("cron: cannot register persisted job", "id", id, "error", err)
 			continue
 		}
-		entry := &cronRegistration{expr: expr}
+		entry := &cronRegistration{expr: expr, generation: job.generation}
 		entry.id = cs.cron.Schedule(schedule, cron.FuncJob(func() {
-			cs.runJob(&CronJob{ID: id}, entry)
+			err := cs.runJob(id, entry, true)
+			if err != nil && !errors.Is(err, errCronSuperseded) && !errors.Is(err, ErrCronJobNotFound) {
+				slog.Error("cron: cannot start job", "id", id, "error", err)
+			}
 		}))
 		cs.mu.Lock()
 		cs.entries[id] = entry

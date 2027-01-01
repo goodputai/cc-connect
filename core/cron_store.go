@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,12 +19,13 @@ import (
 // CronStore publishes immutable snapshots. The scheduler and the digest belong
 // to the writer sequence; readers only need mu to access the published jobs.
 type CronStore struct {
-	path      string
-	mu        sync.Mutex
-	jobs      []*CronJob
-	tail      chan struct{}
-	digest    [sha256.Size]byte
-	scheduler *CronScheduler
+	path           string
+	mu             sync.Mutex
+	jobs           []*CronJob
+	tail           chan struct{}
+	digest         [sha256.Size]byte
+	scheduler      *CronScheduler
+	nextGeneration uint64
 }
 
 func NewCronStore(dataDir string) (*CronStore, error) {
@@ -82,14 +84,39 @@ func (s *CronStore) refresh() error {
 	for _, job := range s.jobs {
 		old[job.ID] = job
 	}
+	var bindings scheduledSessions
 	seen := make(map[string]bool, len(jobs))
 	for _, job := range jobs {
 		if job == nil || strings.TrimSpace(job.ID) == "" || seen[job.ID] {
 			return fmt.Errorf("missing or duplicate cron job id in %s", s.path)
 		}
 		seen[job.ID] = true
+		prev := old[job.ID]
+		if prev != nil && job.CreatedAt.Equal(prev.CreatedAt) {
+			job.generation = prev.generation
+		} else {
+			prev = nil
+			s.nextGeneration++
+			job.generation = s.nextGeneration
+		}
 		if s.scheduler != nil {
-			if err := s.scheduler.validateExternal(old[job.ID], job); err != nil {
+			if prev == nil || prev.SessionKey != job.SessionKey || prev.Project != job.Project {
+				if bindings == nil {
+					s.scheduler.mu.RLock()
+					engines := maps.Clone(s.scheduler.engines)
+					s.scheduler.mu.RUnlock()
+					bindings, err = collectScheduledSessions(engines)
+					if err != nil {
+						return err
+					}
+				}
+				if len(bindings) > 0 {
+					if err := bindings.checkCronBinding(job); err != nil {
+						return err
+					}
+				}
+			}
+			if err := s.scheduler.validateExternal(prev, job); err != nil {
 				return fmt.Errorf("external cron job %q: %w", job.ID, err)
 			}
 		}
@@ -99,13 +126,16 @@ func (s *CronStore) refresh() error {
 }
 
 func (cs *CronScheduler) validateExternal(prev, job *CronJob) error {
+	if err := validateCronJob(job); err != nil {
+		return err
+	}
+	if strings.TrimSpace(job.Project) == "" || (job.Prompt == "") == (job.Exec == "") {
+		return errors.New("cron requires a project and exactly one of prompt or exec")
+	}
 	if prev == nil || prev.CronExpr != job.CronExpr || prev.SessionMode != job.SessionMode || (!prev.Enabled && job.Enabled) {
-		if err := validateCronJob(job); err != nil {
-			return err
-		}
 		return cs.Policy().Validate(job, false)
 	}
-	return validateCronQueue(job)
+	return nil
 }
 
 func (s *CronStore) publish(jobs []*CronJob, digest [sha256.Size]byte) {
@@ -181,15 +211,22 @@ func (s *CronStore) add(job *CronJob, override bool) error {
 			if err := s.scheduler.Policy().Validate(job, override); err != nil {
 				return err
 			}
-			job.SessionMode = NormalizeCronSessionMode(job.SessionMode)
+			job.SessionMode = cronJobSessionMode(job.SessionMode)
 		}
-		*jobs = append(*jobs, job.clone())
+		next := job.clone()
+		s.nextGeneration++
+		next.generation = s.nextGeneration
+		*jobs = append(*jobs, next)
 		return nil
 	})
 }
 
 func (s *CronStore) Remove(id string) bool {
-	err := s.transact(func(jobs *[]*CronJob) error {
+	return cronSaved(id, s.remove(id))
+}
+
+func (s *CronStore) remove(id string) error {
+	return s.transact(func(jobs *[]*CronJob) error {
 		for i, job := range *jobs {
 			if job.ID == id {
 				*jobs = slices.Delete(*jobs, i, i+1)
@@ -198,7 +235,6 @@ func (s *CronStore) Remove(id string) bool {
 		}
 		return ErrCronJobNotFound
 	})
-	return cronSaved(id, err)
 }
 
 func cronSaved(id string, err error) bool {
@@ -241,22 +277,29 @@ func (s *CronStore) ToggleMute(id string) (newState bool, ok bool) {
 	return newState, cronSaved(id, err)
 }
 
-func (s *CronStore) MarkStarted(id string, startedAt time.Time) error {
-	return s.markStarted(id, startedAt, nil)
-}
-
-func (s *CronStore) markStarted(id string, startedAt time.Time, claim func(*CronJob) error) error {
+// MarkStarted checks the exact snapshot being started, including on a
+// conflict retry. Callers receive a private copy, never the published job.
+func (s *CronStore) MarkStarted(id string, startedAt time.Time, checks ...func(*CronJob) error) error {
 	return s.change(id, func(job *CronJob) error {
 		job.LastStartedAt = startedAt
-		if claim != nil {
-			return claim(job)
+		for _, check := range checks {
+			if err := check(job.clone()); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
 }
 
 func (s *CronStore) MarkRun(id string, err error) {
+	s.markRun(id, err, nil)
+}
+
+func (s *CronStore) markRun(id string, err error, source *CronJob) {
 	cronSaved(id, s.change(id, func(job *CronJob) error {
+		if source != nil && source.generation != job.generation {
+			return errCronSuperseded
+		}
 		job.LastRun = time.Now()
 		job.LastError = ""
 		if err != nil {

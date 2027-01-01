@@ -394,7 +394,7 @@ func (req CronAddRequest) newJob(project, sessionKey string) *CronJob {
 		PrimaryExecutor:    req.PrimaryExecutor,
 		FallbackExecutors:  append([]CronTarget(nil), req.FallbackExecutors...),
 		FallbackKey:        strings.TrimSpace(req.FallbackKey),
-		SessionMode:        NormalizeCronSessionMode(req.SessionMode),
+		SessionMode:        cronJobSessionMode(req.SessionMode),
 		Mode:               req.Mode,
 		TimeoutMins:        req.TimeoutMins,
 		CreatedAt:          time.Now(),
@@ -489,10 +489,12 @@ func (s *APIServer) handleCronDel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.cron.RemoveJob(req.ID) {
-		apiJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-	} else {
+	if err := s.cron.store.remove(req.ID); errors.Is(err, ErrCronJobNotFound) {
 		http.Error(w, fmt.Sprintf("job %q not found", req.ID), http.StatusNotFound)
+	} else if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+	} else {
+		apiJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	}
 }
 

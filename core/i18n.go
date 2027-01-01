@@ -286,6 +286,8 @@ const (
 
 	MsgCronNotAvailable       MsgKey = "cron_not_available"
 	MsgCronUsage              MsgKey = "cron_usage"
+	MsgCronPolicyInterval     MsgKey = "cron_policy_interval"
+	MsgCronPolicySession      MsgKey = "cron_policy_session"
 	MsgCronAddUsage           MsgKey = "cron_add_usage"
 	MsgCronAdded              MsgKey = "cron_added"
 	MsgCronAddedExec          MsgKey = "cron_added_exec"
@@ -1950,6 +1952,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "用法：\n/cron add --session-mode new_per_run <分> <時> <日> <月> <週> <任務描述>\n/cron list\n/cron exec <id> 立即執行\n/cron del <id>\n/cron enable <id> · /cron disable <id>\n/cron mute <id> · /cron unmute <id> 靜音/取消靜音\n/cron setup — 將 cc-connect 指令寫入 agent 記憶檔案",
 		LangJapanese:           "使い方:\n/cron add --session-mode new_per_run <分> <時> <日> <月> <曜日> <タスク内容>\n/cron list\n/cron exec <id> 今すぐ実行\n/cron del <id>\n/cron enable <id> · /cron disable <id>\n/cron mute <id> · /cron unmute <id> ミュート/解除\n/cron setup — cc-connect の指示をエージェントのメモリファイルに書き込む",
 		LangSpanish:            "Uso:\n/cron add --session-mode new_per_run <min> <hora> <día> <mes> <día_semana> <tarea>\n/cron list\n/cron exec <id>\n/cron del <id>\n/cron enable <id> · /cron disable <id>\n/cron mute <id> · /cron unmute <id>\n/cron setup — escribir las instrucciones de cc-connect en el archivo de memoria del agente",
+	},
+	MsgCronPolicyInterval: {
+		LangEnglish:            "Cron policy requires at least %d minutes between runs unless a specific month and day are given with weekday *. Use /timer for a single run.",
+		LangChinese:            "定时任务的触发间隔至少为 %d 分钟。指定具体月日且星期为 * 时可豁免间隔。一次性任务请用 /timer。",
+		LangTraditionalChinese: "定時任務的觸發間隔至少為 %d 分鐘。指定具體月日且星期為 * 時可豁免間隔。一次性任務請用 /timer。",
+		LangJapanese:           "実行間隔は %d 分以上にしてください。月日を指定して曜日を * にした場合は間隔制限の対象外です。単発の実行には /timer を使ってください。",
+		LangSpanish:            "Deja al menos %d minutos entre ejecuciones, salvo si indicas un mes y un día concretos con * en el día de la semana. Para una sola ejecución usa /timer.",
+	},
+	MsgCronPolicySession: {
+		LangEnglish:            "Start a fresh session with --session-mode new_per_run.",
+		LangChinese:            "请用 --session-mode new_per_run 为每次运行新建会话。",
+		LangTraditionalChinese: "請用 --session-mode new_per_run 為每次執行建立新對話。",
+		LangJapanese:           "--session-mode new_per_run で実行ごとに新しいセッションを作成してください。",
+		LangSpanish:            "Usa --session-mode new_per_run para abrir una sesión nueva en cada ejecución.",
 	},
 	MsgCronAddUsage: {
 		LangEnglish:            "Usage: /cron add --session-mode new_per_run <min> <hour> <day> <month> <weekday> <prompt>\nExample: /cron add --session-mode new_per_run 0 6 * * * Collect GitHub trending data and send me a summary",

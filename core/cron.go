@@ -78,6 +78,10 @@ func validateCronTarget(t CronTarget, label string) error {
 
 // CronJob represents a persisted scheduled task.
 type CronJob struct {
+	// Copied across ordinary edits. A delete followed by a new add, even
+	// with identical on-disk fields, must retire outstanding callbacks.
+	generation uint64
+
 	ID                 string       `json:"id"`
 	Project            string       `json:"project"`
 	SessionKey         string       `json:"session_key"`
@@ -149,6 +153,17 @@ func NormalizeCronSessionMode(s string) string {
 	}
 }
 
+// Keep explicit reuse distinct from inheriting the scheduler default. Timer
+// jobs continue to use NormalizeCronSessionMode without this distinction.
+func cronJobSessionMode(mode string) string {
+	if strings.EqualFold(strings.TrimSpace(mode), "reuse") {
+		return "reuse"
+	}
+	return NormalizeCronSessionMode(mode)
+}
+
+const maxCronTimeoutMins = int64((1<<63 - 1) / time.Minute)
+
 func validateCronJob(j *CronJob) error {
 	// SessionKey anchors the cron execution to a platform (ExecuteCronJob
 	// derives platformName from the prefix before ":"). Without it the job
@@ -162,8 +177,8 @@ func validateCronJob(j *CronJob) error {
 	if err := validateCronModes(j); err != nil {
 		return err
 	}
-	if j.TimeoutMins != nil && *j.TimeoutMins < 0 {
-		return fmt.Errorf("timeout_mins must be >= 0")
+	if j.TimeoutMins != nil && (*j.TimeoutMins < 0 || int64(*j.TimeoutMins) > maxCronTimeoutMins) {
+		return fmt.Errorf("timeout_mins must be >= 0 and <= %d", maxCronTimeoutMins)
 	}
 	return validateCronQueue(j)
 }
@@ -399,7 +414,7 @@ func updateJobField(job *CronJob, field string, value any) error {
 		}
 	case "session_mode":
 		if v, ok := value.(string); ok {
-			job.SessionMode = NormalizeCronSessionMode(v)
+			job.SessionMode = cronJobSessionMode(v)
 			return nil
 		}
 	case "mode":
@@ -409,12 +424,13 @@ func updateJobField(job *CronJob, field string, value any) error {
 		}
 	case "timeout_mins":
 		if v, ok := value.(float64); ok {
-			n := int(v)
-			job.TimeoutMins = &n
-			return nil
+			if v != float64(int(v)) {
+				return errors.New("timeout_mins must be an integer")
+			}
+			value = int(v)
 		}
-		if v, ok := value.(int); ok {
-			job.TimeoutMins = &v
+		if n, ok := value.(int); ok && n >= 0 && int64(n) <= maxCronTimeoutMins {
+			job.TimeoutMins = &n
 			return nil
 		}
 	}
@@ -541,53 +557,50 @@ func (cs *CronScheduler) NextRun(jobID string) time.Time {
 // RunJobNow triggers a persisted cron job immediately in the background.
 // Disabled jobs are allowed to run manually; only scheduled executions enforce Enabled.
 func (cs *CronScheduler) RunJobNow(id string) error {
-	job := cs.store.Get(id)
-	if job == nil {
-		return fmt.Errorf("%w: %q", ErrCronJobNotFound, id)
+	return cs.runJob(id, nil, true)
+}
+
+var errCronShellRequiresAdmin = errors.New("cron shell job requires admin")
+
+// Refresh, authorize and claim one snapshot before acknowledging a manual run.
+// The scheduler passes its registration so a late callback cannot start a
+// replacement with the same ID. Neither path runs an agent under a store lock.
+func (cs *CronScheduler) runJob(id string, registration *cronRegistration, allowShell bool) error {
+	manual := registration == nil
+	triggeredAt := time.Now()
+	var job *CronJob
+	var engine *Engine
+	err := cs.store.MarkStarted(id, triggeredAt, func(current *CronJob) error {
+		if !manual && (!current.Enabled || cs.entries[id] != registration || cs.watchCancel == nil) {
+			return errCronSuperseded
+		}
+		if current.IsShellJob() && !allowShell {
+			return errCronShellRequiresAdmin
+		}
+		cs.mu.RLock()
+		engine = cs.engines[current.Project]
+		cs.mu.RUnlock()
+		job = current
+		if engine == nil {
+			return fmt.Errorf("%w: %q", ErrCronProjectNotFound, current.Project)
+		}
+		return nil
+	})
+	if err != nil {
+		if !manual && errors.Is(err, ErrCronProjectNotFound) {
+			cs.store.markRun(id, err, job)
+		}
+		return err
 	}
-	cs.mu.RLock()
-	_, ok := cs.engines[job.Project]
-	cs.mu.RUnlock()
-	if !ok {
-		return fmt.Errorf("%w: %q", ErrCronProjectNotFound, job.Project)
+	if manual {
+		go cs.executeJob(engine, job, triggeredAt, true)
+	} else {
+		cs.executeJob(engine, job, triggeredAt, false)
 	}
-	go cs.runJob(job, nil)
 	return nil
 }
 
-func (cs *CronScheduler) runJob(job *CronJob, registration *cronRegistration) {
-	manual := registration == nil
-	triggeredAt := time.Now()
-	// Claim the current scheduled version in the same transaction that records
-	// the start. A queued callback for a replaced entry must not run its successor.
-	var startErr error
-	if manual {
-		startErr = cs.store.MarkStarted(job.ID, triggeredAt)
-	} else {
-		startErr = cs.store.markStarted(job.ID, triggeredAt, func(current *CronJob) error {
-			if !current.Enabled || cs.entries[current.ID] != registration || cs.watchCancel == nil {
-				return errCronSuperseded
-			}
-			job = current.clone()
-			return nil
-		})
-	}
-	if startErr != nil {
-		if !errors.Is(startErr, errCronSuperseded) && !errors.Is(startErr, ErrCronJobNotFound) {
-			slog.Error("cron: cannot record start", "job", job.ID, "manual", manual, "error", startErr)
-		}
-		return
-	}
-
-	cs.mu.RLock()
-	engine, ok := cs.engines[job.Project]
-	cs.mu.RUnlock()
-	if !ok {
-		slog.Error("cron: project not found", "job", job.ID, "project", job.Project, "manual", manual)
-		cs.store.MarkRun(job.ID, fmt.Errorf("project %q not found", job.Project))
-		return
-	}
-
+func (cs *CronScheduler) executeJob(engine *Engine, job *CronJob, triggeredAt time.Time, manual bool) {
 	slog.Info("cron: executing job", "id", job.ID, "project", job.Project, "manual", manual, "prompt", truncateStr(job.Prompt, 60))
 
 	done := make(chan error, 1)
@@ -608,12 +621,12 @@ func (cs *CronScheduler) runJob(job *CronJob, registration *cronRegistration) {
 	}
 
 	if errors.Is(err, ErrQueuedForBusySession) {
-		cs.store.MarkRun(job.ID, nil)
+		cs.store.markRun(job.ID, nil, job)
 		slog.Info("cron: job queued", "id", job.ID, "manual", manual)
 		return
 	}
 
-	cs.store.MarkRun(job.ID, err)
+	cs.store.markRun(job.ID, err, job)
 
 	if err != nil {
 		slog.Error("cron: job failed", "id", job.ID, "manual", manual, "error", err)

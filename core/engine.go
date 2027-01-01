@@ -15930,7 +15930,7 @@ func (e *Engine) cmdCronAdd(p Platform, msg *Message, args []string, shell bool)
 	}
 	job := req.newJob(e.name, msg.SessionKey)
 	if err := e.cronScheduler.AddJob(job); err != nil {
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err)+"\n"+e.i18n.T(usage))
+		e.reply(p, msg.ReplyCtx, e.i18n.cronError(err)+"\n"+e.i18n.T(usage))
 		return
 	}
 	e.reply(p, msg.ReplyCtx, e.i18n.Tf(added, job.ID, job.CronExpr, truncateStr(payload, 60)))
@@ -16010,17 +16010,10 @@ func (e *Engine) cmdCronExec(p Platform, msg *Message, args []string) {
 		return
 	}
 	id := args[0]
-	job := e.cronScheduler.store.Get(id)
-	if job == nil {
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCronNotFound), id))
-		return
-	}
-	if job.IsShellJob() && !e.isAdmin(msg.UserID) {
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgAdminRequired), "/cron exec"))
-		return
-	}
-	if err := e.cronScheduler.RunJobNow(id); err != nil {
+	if err := e.cronScheduler.runJob(id, nil, e.isAdmin(msg.UserID)); err != nil {
 		switch {
+		case errors.Is(err, errCronShellRequiresAdmin):
+			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgAdminRequired), "/cron exec"))
 		case errors.Is(err, ErrCronJobNotFound):
 			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCronNotFound), id))
 		case errors.Is(err, ErrCronProjectNotFound):
@@ -16039,10 +16032,14 @@ func (e *Engine) cmdCronDel(p Platform, msg *Message, args []string) {
 		return
 	}
 	id := args[0]
-	if e.cronScheduler.RemoveJob(id) {
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCronDeleted), id))
-	} else {
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCronNotFound), id))
+	err := e.cronScheduler.store.remove(id)
+	switch {
+	case errors.Is(err, ErrCronJobNotFound):
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgCronNotFound, id))
+	case err != nil:
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
+	default:
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgCronDeleted, id))
 	}
 }
 
@@ -16059,7 +16056,7 @@ func (e *Engine) cmdCronToggle(p Platform, msg *Message, args []string, enable b
 		err = e.cronScheduler.DisableJob(id)
 	}
 	if err != nil {
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
+		e.reply(p, msg.ReplyCtx, e.i18n.cronError(err))
 		return
 	}
 	if enable {

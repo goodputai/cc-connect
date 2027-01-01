@@ -202,3 +202,54 @@ func TestCronAPIPolicyChat(t *testing.T) {
 		}
 	}
 }
+
+func TestCronPolicyExplicitReuseAndTimeout(t *testing.T) {
+	api, mgmt := cronPolicyHandlers(t)
+	cs := api.cron
+	cs.SetDefaultSessionMode("new_per_run")
+	p := DefaultCronPolicy()
+	p.RequireNewPerRun = false
+	cs.SetPolicy(p)
+	body := scheduledAddBody("self", scheduledSelfKey)
+	body["session_mode"] = "reuse"
+	if w := scheduledRequest(t, api.mux, http.MethodPost, "/cron/add", body); w.Code != http.StatusOK {
+		t.Fatal(w.Body)
+	}
+	job := cs.store.List()[0]
+	if cs.UsesNewSession(job) {
+		t.Fatal("explicit reuse overridden by global default")
+	}
+	path := "/api/v1/cron/" + job.ID
+	for _, v := range []any{-1, 0.5, 1e24, maxCronTimeoutMins + 1} {
+		w := scheduledRequest(t, mgmt, http.MethodPatch, path, map[string]any{"timeout_mins": v, "description": "invalid", "override_policy": true})
+		if w.Code != http.StatusBadRequest || cs.store.Get(job.ID).TimeoutMins != nil {
+			t.Fatalf("invalid timeout %v: %d %s", v, w.Code, w.Body)
+		}
+	}
+	for _, mode := range []string{"new-per-run", "reuse"} {
+		if err := cs.UpdateJob(job.ID, "session_mode", mode); err != nil {
+			t.Fatal(err)
+		}
+		if got := cs.UsesNewSession(readCronSnapshot(t, cs.store)[job.ID]); got != (mode != "reuse") {
+			t.Fatalf("mode %s new=%t", mode, got)
+		}
+	}
+}
+
+func TestCronDeleteConflictIsNotMissing(t *testing.T) {
+	api, mgmt := cronPolicyHandlers(t)
+	cs := api.cron
+	job := probeJob("keep", "@daily")
+	if err := cs.AddJob(job); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cs.store.path, []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if w := scheduledRequest(t, api.mux, http.MethodPost, "/cron/del", map[string]any{"id": job.ID}); w.Code != http.StatusConflict {
+		t.Fatal(w.Code)
+	}
+	if w := scheduledRequest(t, mgmt, http.MethodDelete, "/api/v1/cron/"+job.ID, nil); w.Code != http.StatusConflict || cs.store.Get(job.ID) == nil {
+		t.Fatal(w.Code)
+	}
+}

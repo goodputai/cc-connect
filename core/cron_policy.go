@@ -38,11 +38,15 @@ func (p CronPolicy) Validate(job *CronJob, override bool) error {
 		return err
 	}
 	if override {
-		slog.Warn("cron: policy override", "id", job.ID, "project", job.Project,
+		slog.Warn("cron: policy override", "phase", "validation", "id", job.ID, "project", job.Project,
 			"cron_expr", job.CronExpr, "session_mode", job.SessionMode)
 		return nil
 	}
-	if !p.Enforce || p.allowlisted(job) {
+	if !p.Enforce {
+		return nil
+	}
+	if p.allowlisted(job) {
+		slog.Warn("cron: policy allowlist matched", "phase", "validation", "id", job.ID, "project", job.Project)
 		return nil
 	}
 	if p.RequireNewPerRun && !job.UsesNewSessionPerRun() {
@@ -60,8 +64,28 @@ func (p CronPolicy) rejection(reason string) error {
 	if p.RequireNewPerRun {
 		mode = " and --session-mode new_per_run"
 	}
-	return fmt.Errorf("cron policy: %s. Use an interval >=%dm%s. A numeric day and month with weekday * or ? waive only the interval. For one run use timer. For exceptions use the allowlist or --override-policy",
-		reason, p.MinIntervalMins, mode)
+	return &cronPolicyError{minMins: p.MinIntervalMins, requireNew: p.RequireNewPerRun, detail: fmt.Sprintf("cron policy: %s. Use an interval >=%dm%s. A numeric day and month with weekday * or ? waive only the interval. For one run use timer. For exceptions use the allowlist or --override-policy",
+		reason, p.MinIntervalMins, mode)}
+}
+
+type cronPolicyError struct {
+	detail     string
+	minMins    int
+	requireNew bool
+}
+
+func (e *cronPolicyError) Error() string { return e.detail }
+
+// Chat commands don't expose the CLI override switch.
+func (i *I18n) cronError(err error) string {
+	if violation, ok := err.(*cronPolicyError); ok {
+		text := i.Tf(MsgCronPolicyInterval, violation.minMins)
+		if violation.requireNew {
+			text += " " + i.T(MsgCronPolicySession)
+		}
+		return text
+	}
+	return i.Tf(MsgError, err)
 }
 
 func validateCronModes(j *CronJob) error {
@@ -92,9 +116,9 @@ func (p CronPolicy) allowlisted(job *CronJob) bool {
 }
 
 // Start just before a leap year, including the first tick at midnight.
-// Use UTC unless a timezone is explicitly given, so CLI and daemon agree.
+// Match the executing clock (robfig uses time.Local unless TZ is explicit).
 func cronPolicyEpoch(schedule cron.Schedule) time.Time {
-	loc := time.UTC
+	loc := time.Local
 	if spec, ok := schedule.(*cron.SpecSchedule); ok && spec.Location != time.Local {
 		loc = spec.Location
 	}
@@ -150,13 +174,13 @@ func (p CronPolicy) checkInterval(schedule cron.Schedule, mixedDays bool) error 
 	// Include both leap and common years: February 28 to March 1
 	// is shorter in 2025 than it is in the reference year.
 	stop := first.AddDate(2, 0, 1)
-	if mixedDays {
-		// Weekday OR day-of-month collisions can take years. 2024–2051
+	_, zoneEnd := first.ZoneBounds()
+	if mixedDays || !zoneEnd.IsZero() {
+		// Weekday collisions and DST on restricted dates can take years. 2024–2051
 		// covers all weekday and leap-year combinations.
 		stop = first.AddDate(28, 0, 1)
 	}
 	_, calendar := schedule.(*cron.SpecSchedule)
-	_, zoneEnd := first.ZoneBounds()
 	daySpan := time.Duration(-1)
 	for prev := first; prev.Before(stop); {
 		next := schedule.Next(prev)

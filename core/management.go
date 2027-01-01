@@ -1580,10 +1580,12 @@ func (m *ManagementServer) handleCronByID(w http.ResponseWriter, r *http.Request
 			mgmtError(w, http.StatusNotFound, "unknown cron route")
 			return
 		}
-		if m.cronScheduler.RemoveJob(id) {
-			mgmtOK(w, "cron job deleted")
-		} else {
+		if err := m.cronScheduler.store.remove(id); errors.Is(err, ErrCronJobNotFound) {
 			mgmtError(w, http.StatusNotFound, fmt.Sprintf("cron job not found: %s", id))
+		} else if err != nil {
+			mgmtError(w, http.StatusConflict, err.Error())
+		} else {
+			mgmtOK(w, "cron job deleted")
 		}
 
 	case http.MethodPatch:

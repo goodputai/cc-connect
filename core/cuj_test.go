@@ -1559,9 +1559,33 @@ func TestCUJ_D6_InboundRateLimitDrops(t *testing.T) {
 // SPRINT 2 · E organization (scheduled tasks remaining)
 // ===========================================================================
 
-// CUJ-E1 exercises the real scheduler with an explicitly allowlisted test ID.
+// CUJ-E1 exercises the chat entry point. TestCronLiveAddPersistsStartBeforeCompletion
+// covers the real clock and the synchronous run independently.
 func TestCUJ_E1_CronFiresLinkedToSchedulerTest(t *testing.T) {
-	testCronLiveAdd(t)
+	env := newCUJEnv(t)
+	defer env.engine.cancel()
+	store, err := NewCronStore(env.tempDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCronScheduler(store)
+	env.engine.SetCronScheduler(cs)
+	if err := cs.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Stop()
+	for _, step := range []struct{ command, reply string }{
+		{"/cron add 0 7 * * * invalid", "--session-mode new_per_run"},
+		{"/cron add --session-mode new_per_run 0 7 * * * daily briefing", "Cron job created"},
+		{"/cron list", "daily briefing"},
+	} {
+		env.plat.clearSent()
+		env.userSends("ivy", step.command)
+		env.waitFor(step.command, 2*time.Second, func() bool { return env.sentContains(step.reply) })
+	}
+	if env.sentContains("invalid") {
+		t.Fatalf("rejected cron listed: %v", env.plat.getSent())
+	}
 }
 
 // CUJ-E3 · Cron jobs survive restart (store → reload → ListByProject).

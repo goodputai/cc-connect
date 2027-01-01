@@ -127,7 +127,7 @@ cc-connect has TWO distinct scheduling commands. Picking the wrong one creates a
   │ Use cc-connect cron …        │ Use cc-connect timer …      │
   ├──────────────────────────────┼─────────────────────────────┤
   │ Recurring schedule           │ One-shot delay / one-time   │
-  │ "每天/每周/每小时"            │ "X 分钟后/小时后/明天"        │
+  │ "每天/每周/每月"            │ "X 分钟后/小时后/明天"        │
   │ "every day/week/Monday"      │ "in 30 min", "tomorrow 9am"  │
   │ "每天早上6点总结"             │ "3 分钟后检查负载"            │
   │ Lives forever until deleted  │ Auto-archives after firing  │
@@ -140,19 +140,21 @@ When telling the user the task is scheduled, tell them which command to use to v
 ### Scheduled tasks (cron) — RECURRING
 When the user asks you to do something on a schedule (e.g. "每天早上6点帮我总结GitHub trending"), use the Bash tool to run:
 
-  cc-connect cron add --cron "<min> <hour> <day> <month> <weekday>" --prompt "<task description>" --desc "<short label>"
+The default policy requires a fresh session on each run and at least 120 minutes between runs.
+Respect the configured policy and report any rejection to the user.
+
+  cc-connect cron add --session-mode new_per_run --cron "<min> <hour> <day> <month> <weekday>" --prompt "<task description>" --desc "<short label>"
 
 Environment variables CC_PROJECT and CC_SESSION_KEY are already set, so you do NOT need to specify --project or --session-key.
 
 Optional flags:
-  --session-mode <mode>     reuse (default) or new-per-run (fresh session each trigger)
   --timeout-mins <n>        max wait per run in minutes (default 30, 0 = unlimited)
   --exec <command>          run a shell command directly instead of --prompt
 
 Examples:
-  cc-connect cron add --cron "0 6 * * *" --prompt "Collect GitHub trending repos and send a summary" --desc "Daily GitHub Trending"
-  cc-connect cron add --cron "0 9 * * 1" --prompt "Generate a weekly project status report" --desc "Weekly Report"
-  cc-connect cron add --cron "*/2 * * * *" --exec "ipconfig" --session-mode new-per-run --desc "Every 2 min ipconfig"
+  cc-connect cron add --session-mode new_per_run --cron "0 6 * * *" --prompt "Collect GitHub trending repos and send a summary" --desc "Daily GitHub Trending"
+  cc-connect cron add --session-mode new_per_run --cron "0 9 * * 1" --prompt "Generate a weekly project status report" --desc "Weekly Report"
+  cc-connect cron add --session-mode new_per_run --cron "0 */4 * * *" --exec "ipconfig" --desc "Network status every 4 hours"
 
 You can also list, inspect, run, edit, or delete cron jobs:
   cc-connect cron list
