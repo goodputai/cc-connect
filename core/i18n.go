@@ -421,9 +421,10 @@ const (
 	MsgCommandsTagShell     MsgKey = "commands_tag_shell"
 	MsgUpgradeTimeoutSuffix MsgKey = "upgrade_timeout_suffix"
 
-	MsgCronScheduleLabel MsgKey = "cron_schedule_label"
-	MsgCronNextRunLabel  MsgKey = "cron_next_run_label"
-	MsgCronLastRunLabel  MsgKey = "cron_last_run_label"
+	MsgCronScheduleLabel    MsgKey = "cron_schedule_label"
+	MsgCronNextRunLabel     MsgKey = "cron_next_run_label"
+	MsgCronLastStartedLabel MsgKey = "cron_last_started_label"
+	MsgCronLastRunLabel     MsgKey = "cron_last_run_label"
 
 	MsgPermBtnAllow    MsgKey = "perm_btn_allow"
 	MsgPermBtnDeny     MsgKey = "perm_btn_deny"
@@ -1944,18 +1945,18 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "El programador de tareas no está disponible.",
 	},
 	MsgCronUsage: {
-		LangEnglish:            "Usage:\n/cron add <min> <hour> <day> <month> <weekday> <prompt>\n/cron list\n/cron exec <id>\n/cron del <id>\n/cron enable <id> · /cron disable <id>\n/cron mute <id> · /cron unmute <id>\n/cron setup — write cc-connect instructions to agent memory file",
-		LangChinese:            "用法：\n/cron add <分> <时> <日> <月> <周> <任务描述>\n/cron list\n/cron exec <id> 立即执行\n/cron del <id>\n/cron enable <id> · /cron disable <id>\n/cron mute <id> · /cron unmute <id> 静音/取消静音\n/cron setup — 将 cc-connect 指令写入 agent 记忆文件",
-		LangTraditionalChinese: "用法：\n/cron add <分> <時> <日> <月> <週> <任務描述>\n/cron list\n/cron exec <id> 立即執行\n/cron del <id>\n/cron enable <id> · /cron disable <id>\n/cron mute <id> · /cron unmute <id> 靜音/取消靜音\n/cron setup — 將 cc-connect 指令寫入 agent 記憶檔案",
-		LangJapanese:           "使い方:\n/cron add <分> <時> <日> <月> <曜日> <タスク内容>\n/cron list\n/cron exec <id> 今すぐ実行\n/cron del <id>\n/cron enable <id> · /cron disable <id>\n/cron mute <id> · /cron unmute <id> ミュート/解除\n/cron setup — cc-connect の指示をエージェントのメモリファイルに書き込む",
-		LangSpanish:            "Uso:\n/cron add <min> <hora> <día> <mes> <día_semana> <tarea>\n/cron list\n/cron exec <id>\n/cron del <id>\n/cron enable <id> · /cron disable <id>\n/cron mute <id> · /cron unmute <id>\n/cron setup — escribir las instrucciones de cc-connect en el archivo de memoria del agente",
+		LangEnglish:            "Usage:\n/cron add --session-mode new_per_run <min> <hour> <day> <month> <weekday> <prompt>\n/cron list\n/cron exec <id>\n/cron del <id>\n/cron enable <id> · /cron disable <id>\n/cron mute <id> · /cron unmute <id>\n/cron setup — write cc-connect instructions to agent memory file",
+		LangChinese:            "用法：\n/cron add --session-mode new_per_run <分> <时> <日> <月> <周> <任务描述>\n/cron list\n/cron exec <id> 立即执行\n/cron del <id>\n/cron enable <id> · /cron disable <id>\n/cron mute <id> · /cron unmute <id> 静音/取消静音\n/cron setup — 将 cc-connect 指令写入 agent 记忆文件",
+		LangTraditionalChinese: "用法：\n/cron add --session-mode new_per_run <分> <時> <日> <月> <週> <任務描述>\n/cron list\n/cron exec <id> 立即執行\n/cron del <id>\n/cron enable <id> · /cron disable <id>\n/cron mute <id> · /cron unmute <id> 靜音/取消靜音\n/cron setup — 將 cc-connect 指令寫入 agent 記憶檔案",
+		LangJapanese:           "使い方:\n/cron add --session-mode new_per_run <分> <時> <日> <月> <曜日> <タスク内容>\n/cron list\n/cron exec <id> 今すぐ実行\n/cron del <id>\n/cron enable <id> · /cron disable <id>\n/cron mute <id> · /cron unmute <id> ミュート/解除\n/cron setup — cc-connect の指示をエージェントのメモリファイルに書き込む",
+		LangSpanish:            "Uso:\n/cron add --session-mode new_per_run <min> <hora> <día> <mes> <día_semana> <tarea>\n/cron list\n/cron exec <id>\n/cron del <id>\n/cron enable <id> · /cron disable <id>\n/cron mute <id> · /cron unmute <id>\n/cron setup — escribir las instrucciones de cc-connect en el archivo de memoria del agente",
 	},
 	MsgCronAddUsage: {
-		LangEnglish:            "Usage: /cron add <min> <hour> <day> <month> <weekday> <prompt>\nExample: /cron add 0 6 * * * Collect GitHub trending data and send me a summary",
-		LangChinese:            "用法：/cron add <分> <时> <日> <月> <周> <任务描述>\n示例：/cron add 0 6 * * * 收集 GitHub Trending 数据整理成简报发给我",
-		LangTraditionalChinese: "用法：/cron add <分> <時> <日> <月> <週> <任務描述>\n範例：/cron add 0 6 * * * 收集 GitHub Trending 資料整理成簡報發給我",
-		LangJapanese:           "使い方: /cron add <分> <時> <日> <月> <曜日> <タスク内容>\n例: /cron add 0 6 * * * GitHub Trending を収集してまとめを送って",
-		LangSpanish:            "Uso: /cron add <min> <hora> <día> <mes> <día_semana> <tarea>\nEjemplo: /cron add 0 6 * * * Recopilar datos de GitHub Trending y enviarme un resumen",
+		LangEnglish:            "Usage: /cron add --session-mode new_per_run <min> <hour> <day> <month> <weekday> <prompt>\nExample: /cron add --session-mode new_per_run 0 6 * * * Collect GitHub trending data and send me a summary",
+		LangChinese:            "用法：/cron add --session-mode new_per_run <分> <时> <日> <月> <周> <任务描述>\n示例：/cron add --session-mode new_per_run 0 6 * * * 收集 GitHub Trending 数据整理成简报发给我",
+		LangTraditionalChinese: "用法：/cron add --session-mode new_per_run <分> <時> <日> <月> <週> <任務描述>\n範例：/cron add --session-mode new_per_run 0 6 * * * 收集 GitHub Trending 資料整理成簡報發給我",
+		LangJapanese:           "使い方: /cron add --session-mode new_per_run <分> <時> <日> <月> <曜日> <タスク内容>\n例: /cron add --session-mode new_per_run 0 6 * * * GitHub Trending を収集してまとめを送って",
+		LangSpanish:            "Uso: /cron add --session-mode new_per_run <min> <hora> <día> <mes> <día_semana> <tarea>\nEjemplo: /cron add --session-mode new_per_run 0 6 * * * Recopilar datos de GitHub Trending y enviarme un resumen",
 	},
 	MsgCronAdded: {
 		LangEnglish:            "✅ Cron job created\nID: `%s`\nSchedule: `%s`\nPrompt: %s",
@@ -1972,11 +1973,11 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "✅ Tarea shell programada creada\nID: `%s`\nProgramación: `%s`\nComando: `%s`",
 	},
 	MsgCronAddExecUsage: {
-		LangEnglish:            "Usage: /cron addexec <min> <hour> <day> <month> <weekday> <shell command>\nExample: /cron addexec 0 6 * * * df -h",
-		LangChinese:            "用法：/cron addexec <分> <时> <日> <月> <周> <shell 命令>\n示例：/cron addexec 0 6 * * * df -h",
-		LangTraditionalChinese: "用法：/cron addexec <分> <時> <日> <月> <週> <shell 命令>\n範例：/cron addexec 0 6 * * * df -h",
-		LangJapanese:           "使い方: /cron addexec <分> <時> <日> <月> <曜日> <シェルコマンド>\n例: /cron addexec 0 6 * * * df -h",
-		LangSpanish:            "Uso: /cron addexec <min> <hora> <día> <mes> <día_semana> <comando shell>\nEjemplo: /cron addexec 0 6 * * * df -h",
+		LangEnglish:            "Usage: /cron addexec --session-mode new_per_run <min> <hour> <day> <month> <weekday> <shell command>\nExample: /cron addexec --session-mode new_per_run 0 6 * * * df -h",
+		LangChinese:            "用法：/cron addexec --session-mode new_per_run <分> <时> <日> <月> <周> <shell 命令>\n示例：/cron addexec --session-mode new_per_run 0 6 * * * df -h",
+		LangTraditionalChinese: "用法：/cron addexec --session-mode new_per_run <分> <時> <日> <月> <週> <shell 命令>\n範例：/cron addexec --session-mode new_per_run 0 6 * * * df -h",
+		LangJapanese:           "使い方: /cron addexec --session-mode new_per_run <分> <時> <日> <月> <曜日> <シェルコマンド>\n例: /cron addexec --session-mode new_per_run 0 6 * * * df -h",
+		LangSpanish:            "Uso: /cron addexec --session-mode new_per_run <min> <hora> <día> <mes> <día_semana> <comando shell>\nEjemplo: /cron addexec --session-mode new_per_run 0 6 * * * df -h",
 	},
 	MsgCronEmpty: {
 		LangEnglish:            "No recurring tasks.\n(For one-shot reminders/delays, use /timer)",
@@ -2070,11 +2071,11 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "🔔 Tarea programada `%s` reactivada.",
 	},
 	MsgCronCardHint: {
-		LangEnglish:            "💡 `/cron add` · `/cron exec <id>` · `/cron del <id>` · `/cron enable/disable <id>` · `/cron mute/unmute <id>`",
-		LangChinese:            "💡 `/cron add` 添加 · `/cron exec <id>` 触发 · `/cron del <id>` 删除 · `/cron enable/disable <id>` 启停 · `/cron mute/unmute <id>` 静音",
-		LangTraditionalChinese: "💡 `/cron add` 新增 · `/cron exec <id>` 觸發 · `/cron del <id>` 刪除 · `/cron enable/disable <id>` 啟停 · `/cron mute/unmute <id>` 靜音",
-		LangJapanese:           "💡 `/cron add` 追加 · `/cron exec <id>` 実行 · `/cron del <id>` 削除 · `/cron enable/disable <id>` 切替 · `/cron mute/unmute <id>` ミュート",
-		LangSpanish:            "💡 `/cron add` · `/cron exec <id>` · `/cron del <id>` · `/cron enable/disable <id>` · `/cron mute/unmute <id>`",
+		LangEnglish:            "💡 `/cron add --session-mode new_per_run` · `/cron exec <id>` · `/cron del <id>` · `/cron enable/disable <id>` · `/cron mute/unmute <id>`",
+		LangChinese:            "💡 `/cron add --session-mode new_per_run` 添加 · `/cron exec <id>` 触发 · `/cron del <id>` 删除 · `/cron enable/disable <id>` 启停 · `/cron mute/unmute <id>` 静音",
+		LangTraditionalChinese: "💡 `/cron add --session-mode new_per_run` 新增 · `/cron exec <id>` 觸發 · `/cron del <id>` 刪除 · `/cron enable/disable <id>` 啟停 · `/cron mute/unmute <id>` 靜音",
+		LangJapanese:           "💡 `/cron add --session-mode new_per_run` 追加 · `/cron exec <id>` 実行 · `/cron del <id>` 削除 · `/cron enable/disable <id>` 切替 · `/cron mute/unmute <id>` ミュート",
+		LangSpanish:            "💡 `/cron add --session-mode new_per_run` · `/cron exec <id>` · `/cron del <id>` · `/cron enable/disable <id>` · `/cron mute/unmute <id>`",
 	},
 	MsgCronBtnEnable: {
 		LangEnglish:            "Enable",
@@ -2796,12 +2797,19 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "次回実行: %s\n",
 		LangSpanish:            "Próxima ejecución: %s\n",
 	},
+	MsgCronLastStartedLabel: {
+		LangEnglish:            "Last started: %s\n",
+		LangChinese:            "上次开始: %s\n",
+		LangTraditionalChinese: "上次開始: %s\n",
+		LangJapanese:           "前回開始: %s\n",
+		LangSpanish:            "Último inicio: %s\n",
+	},
 	MsgCronLastRunLabel: {
-		LangEnglish:            "Last run: %s",
-		LangChinese:            "上次执行: %s",
-		LangTraditionalChinese: "上次執行: %s",
-		LangJapanese:           "前回実行: %s",
-		LangSpanish:            "Última ejecución: %s",
+		LangEnglish:            "Last finished: %s",
+		LangChinese:            "上次结束: %s",
+		LangTraditionalChinese: "上次結束: %s",
+		LangJapanese:           "前回終了: %s",
+		LangSpanish:            "Última finalización: %s",
 	},
 	MsgPermBtnAllow: {
 		LangEnglish:            "Allow",

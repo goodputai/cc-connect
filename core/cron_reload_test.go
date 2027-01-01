@@ -1,0 +1,424 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type cronProbeAgent struct {
+	stubAgent
+	starts  chan string
+	release chan struct{}
+}
+
+type cronProbeSession struct {
+	*resultAgentSession
+	probe *cronProbeAgent
+}
+
+func (a *cronProbeAgent) StartSession(context.Context, string) (AgentSession, error) {
+	return &cronProbeSession{newResultAgentSession("done"), a}, nil
+}
+
+func (s *cronProbeSession) Send(prompt, session string, images []ImageAttachment, files []FileAttachment) error {
+	s.probe.starts <- prompt
+	<-s.probe.release
+	return s.resultAgentSession.Send(prompt, session, images, files)
+}
+
+type cronProbePlatform struct{ stubPlatformEngine }
+
+func (*cronProbePlatform) ReconstructReplyCtx(key string) (any, error) { return key, nil }
+
+func newCronProbe(t *testing.T, ids ...string) (*CronScheduler, *cronProbeAgent) {
+	t.Helper()
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCronScheduler(store)
+	cs.reloadInterval = 25 * time.Millisecond
+	p := DefaultCronPolicy()
+	p.AllowlistIDs = ids // real sub-minute ticks only for these test IDs
+	cs.SetPolicy(p)
+	a := &cronProbeAgent{starts: make(chan string, 16), release: make(chan struct{})}
+	e := NewEngine("probe", a, []Platform{&cronProbePlatform{stubPlatformEngine{n: "test"}}}, "", LangEnglish)
+	e.SetCronScheduler(cs)
+	cs.RegisterEngine("probe", e)
+	if err := cs.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		select {
+		case <-a.release:
+		default:
+			close(a.release)
+		}
+		cs.Stop()
+		e.cancel()
+	})
+	return cs, a
+}
+
+func probeJob(id, expr string) *CronJob {
+	return &CronJob{ID: id, Project: "probe", SessionKey: "test:" + id, CronExpr: expr, Prompt: id, Enabled: true, SessionMode: "new_per_run", CreatedAt: time.Now()}
+}
+
+func writeCronSnapshot(t *testing.T, s *CronStore, jobs ...*CronJob) {
+	t.Helper()
+	data, err := json.Marshal(jobs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = AtomicWriteFile(s.path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readCronSnapshot(t *testing.T, s *CronStore) map[string]*CronJob {
+	t.Helper()
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jobs []*CronJob
+	if err = json.Unmarshal(data, &jobs); err != nil {
+		t.Fatal(err)
+	}
+	out := make(map[string]*CronJob)
+	for _, j := range jobs {
+		out[j.ID] = j
+	}
+	return out
+}
+
+func awaitCron(t *testing.T, label string, ready func() bool) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if ready() {
+			return
+		}
+	}
+	t.Fatalf("timeout waiting for %s", label)
+}
+
+func TestCronLiveAddPersistsStartBeforeCompletion(t *testing.T) {
+	testCronLiveAdd(t)
+}
+
+func testCronLiveAdd(t *testing.T) {
+	t.Helper()
+	cs, agent := newCronProbe(t, "live")
+	job := probeJob("live", "@every 1s")
+	before := time.Now()
+	if err := cs.AddJob(job); err != nil {
+		t.Fatal(err)
+	}
+	next := cs.NextRun(job.ID)
+	if next.IsZero() {
+		t.Fatal("online add not registered")
+	}
+	select {
+	case prompt := <-agent.starts:
+		if !strings.Contains(prompt, job.Prompt) {
+			t.Fatalf("unexpected prompt %q", prompt)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("live cron missed scheduled tick")
+	}
+	disk := readCronSnapshot(t, cs.store)[job.ID]
+	if disk.LastStartedAt.Before(before) || disk.LastStartedAt.Before(next) || !disk.LastRun.IsZero() || !cs.store.Get(job.ID).LastStartedAt.Equal(disk.LastStartedAt) {
+		t.Fatalf("during blocked agent.Send: %+v next=%v", disk, next)
+	}
+	t.Logf("agent blocked, next=%v last_started_at=%v last_run=%v", next, disk.LastStartedAt, disk.LastRun)
+	if err := cs.DisableJob(job.ID); err != nil {
+		t.Fatal(err)
+	}
+	close(agent.release)
+	awaitCron(t, "completion", func() bool { return !cs.store.Get(job.ID).LastRun.IsZero() })
+	done := readCronSnapshot(t, cs.store)[job.ID]
+	if done.LastRun.Before(disk.LastStartedAt) || !done.LastStartedAt.Equal(disk.LastStartedAt) || done.LastError != "" {
+		t.Fatalf("completion=%+v", done)
+	}
+	t.Logf("released, last_run=%v", done.LastRun)
+}
+
+func TestCronReloadExternalSchedulesAndStops(t *testing.T) {
+	cs, agent := newCronProbe(t, "edited", "added")
+	close(agent.release)
+	for _, id := range []string{"edited", "unchanged"} {
+		if err := cs.AddJob(probeJob(id, "@every 2h")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original := cs.NextRun("unchanged")
+	edited := cs.store.Get("edited")
+	edited.CronExpr = "@every 1s"
+	same := cs.store.Get("unchanged")
+	same.Description = "external metadata"
+	writeCronSnapshot(t, cs.store, same, edited, probeJob("added", "@every 1s"))
+	// No call to Reload or to a mutator. The first activation must come
+	// from the watcher registering the new and changed schedules.
+	awaitCron(t, "two automatic activations", func() bool {
+		for _, id := range []string{"edited", "added"} {
+			j := cs.store.Get(id)
+			if j == nil || j.LastRun.IsZero() || j.LastError != "" {
+				return false
+			}
+		}
+		return true
+	})
+	if len(agent.starts) != 2 || !cs.NextRun("unchanged").Equal(original) || cs.store.Get("unchanged").Description != same.Description {
+		t.Fatalf("starts=%d, expected exactly two and no reset of unrelated schedule", len(agent.starts))
+	}
+	t.Logf("external edit and add fired, calls=%d", len(agent.starts))
+	edited = cs.store.Get("edited")
+	edited.Enabled = false
+	writeCronSnapshot(t, cs.store, same, edited)
+	awaitCron(t, "automatic disable and removal", func() bool {
+		return cs.store.Get("added") == nil && cs.NextRun("edited").IsZero() && cs.NextRun("added").IsZero()
+	})
+	time.Sleep(1200 * time.Millisecond)
+	if len(agent.starts) != 2 || !cs.NextRun("unchanged").Equal(original) {
+		t.Fatal("stale callback fired after disable/delete")
+	}
+	t.Log("disabled and removed jobs stayed stopped past the next tick")
+	done := cs.watchDone
+	cs.Stop()
+	select {
+	case <-done:
+	default:
+		t.Fatal("watcher still running")
+	}
+}
+
+func TestCronMarkRunReconcilesBeforePolling(t *testing.T) {
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCronScheduler(store)
+	cs.reloadInterval = time.Hour
+	if err := cs.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Stop()
+	job := probeJob("existing", "@every 2h")
+	if err := cs.AddJob(job); err != nil {
+		t.Fatal(err)
+	}
+	external := probeJob("external", "@every 3h")
+	job.Prompt = "external edit"
+	writeCronSnapshot(t, store, job, external)
+	store.MarkRun(job.ID, errors.New("probe"))
+	saved := readCronSnapshot(t, store)
+	if len(saved) != 2 || saved[job.ID].Prompt != job.Prompt || saved[job.ID].LastError != "probe" || cs.NextRun(external.ID).IsZero() {
+		t.Fatalf("lost external edit or schedule: %+v", saved)
+	}
+	writeCronSnapshot(t, store, external)
+	store.MarkRun(job.ID, nil)
+	if store.Get(job.ID) != nil || !cs.NextRun(job.ID).IsZero() || len(readCronSnapshot(t, store)) != 1 {
+		t.Fatal("MarkRun resurrected externally removed job")
+	}
+}
+
+func TestCronStoreRetriesConflictingWrite(t *testing.T) {
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := probeJob("conflict", "@daily")
+	if err := store.Add(job); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	err = store.updateFields(job.ID, map[string]any{"mute": true}, func(*CronJob) error {
+		calls++
+		if calls == 1 {
+			job.Prompt = "committed while editing"
+			writeCronSnapshot(t, store, job)
+		}
+		return nil
+	})
+	if err != nil || calls != 2 {
+		t.Fatalf("calls=%d err=%v", calls, err)
+	}
+	saved := readCronSnapshot(t, store)[job.ID]
+	if !saved.Mute || saved.Prompt != job.Prompt {
+		t.Fatalf("lost edit: %+v", saved)
+	}
+	err = store.updateFields(job.ID, map[string]any{"description": "local"}, func(*CronJob) error {
+		calls++
+		job.Description = fmt.Sprintf("external %d", calls)
+		writeCronSnapshot(t, store, job)
+		return nil
+	})
+	if !errors.Is(err, errCronChanged) || calls != 5 || readCronSnapshot(t, store)[job.ID].Description != job.Description {
+		t.Fatalf("unbounded retry or overwrite: %d %v", calls, err)
+	}
+}
+
+func TestCronReloadRejectsBadSnapshotWithoutOverwrite(t *testing.T) {
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCronScheduler(store)
+	job := probeJob("stable", "@daily")
+	if err := cs.AddJob(job); err != nil {
+		t.Fatal(err)
+	}
+	valid, err := os.ReadFile(store.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"[", "null", "[null]", "[] []", `[{"id":"dupe","session_key":"test:x","session_mode":"new_per_run","cron_expr":"@daily"},{"id":"dupe"}]`, `[{"id":"unknown","other":3}]`, strings.Replace(string(valid), "@daily", "@hourly", 1), strings.Replace(string(valid), "new_per_run", "reuse", 1)} {
+		if err := os.WriteFile(store.path, []byte(bad), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := cs.Reload(); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+		if err := cs.UpdateJob(job.ID, "mute", true); err == nil {
+			t.Fatal("wrote over rejected external edit")
+		}
+		store.MarkRun(job.ID, nil)
+		after, err := os.ReadFile(store.path)
+		if err != nil || string(after) != bad || store.Get(job.ID).Mute || !store.Get(job.ID).LastRun.IsZero() {
+			t.Fatalf("last good snapshot changed or lost disk edits: %s", after)
+		}
+	}
+	writeCronSnapshot(t, store, probeJob("recovered", "@daily"))
+	if err := cs.Reload(); err != nil || store.Get("recovered") == nil || store.Get(job.ID) != nil {
+		t.Fatalf("recovery failed: %v", err)
+	}
+}
+
+func TestCronConcurrentReloadAndMutation(t *testing.T) {
+	cs, _ := newCronProbe(t)
+	job := probeJob("race", "@every 2h")
+	if err := cs.AddJob(job); err != nil {
+		t.Fatal(err)
+	}
+	original := cs.NextRun(job.ID)
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for n := range 12 {
+				switch i {
+				case 0:
+					if err := cs.Reload(); err != nil {
+						t.Error(err)
+					}
+				case 1:
+					cs.store.MarkRun(job.ID, nil)
+				case 2:
+					if err := cs.UpdateJob(job.ID, "mute", n%2 == 0); err != nil {
+						t.Error(err)
+					}
+				case 3:
+					if !cs.NextRun(job.ID).Equal(original) || len(cs.store.List()) != 1 {
+						t.Error("inconsistent snapshot")
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if !cs.NextRun(job.ID).Equal(original) || len(cs.cron.Entries()) != 1 || cs.store.Get(job.ID).LastRun.IsZero() {
+		t.Fatal("registrations drifted")
+	}
+}
+
+func TestCronStorePolicyAndLegacyCleanup(t *testing.T) {
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := probeJob("old", "@hourly")
+	legacy.SessionMode = "reuse"
+	if err := store.Add(legacy); err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCronScheduler(store)
+	if err := cs.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Stop()
+	if cs.NextRun("old").IsZero() {
+		t.Fatal("startup did not preserve legacy schedule")
+	}
+	if err := store.Add(probeJob("new", "@hourly")); err == nil {
+		t.Fatal("live Store.Add bypass")
+	}
+	for field, value := range map[string]any{"mute": true, "silent": true, "prompt": "fix me", "description": "paused", "enabled": false} {
+		if err := cs.UpdateJob("old", field, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cs.EnableJob("old"); err == nil || store.SetEnabled("old", true) {
+		t.Fatal("legacy task re-enabled")
+	}
+	for _, field := range []string{"last_started_at", "LastStartedAt", "last_run", "ID", "CronExpr", "SessionMode", "_session_mode"} {
+		if err := cs.UpdateJob("old", field, "bad"); err == nil {
+			t.Fatalf("accepted field %q", field)
+		}
+	}
+	if !cs.NextRun("old").IsZero() || store.Get("old").Enabled {
+		t.Fatal("cleanup undone")
+	}
+	p := DefaultCronPolicy()
+	p.AllowlistIDs = []string{"old"}
+	cs.SetPolicy(p)
+	p.AllowlistIDs[0] = "other"
+	if err := cs.EnableJob("old"); err != nil {
+		t.Fatal(err)
+	}
+	if cs.NextRun("old").IsZero() || !cs.RemoveJob("old") || !cs.NextRun("old").IsZero() {
+		t.Fatal("enable/delete failed")
+	}
+}
+
+func TestCronSupersededCallbacksAndRestart(t *testing.T) {
+	cs, agent := newCronProbe(t)
+	close(agent.release)
+	job := probeJob("obsolete", "@every 2h")
+	if err := cs.AddJob(job); err != nil {
+		t.Fatal(err)
+	}
+	original := cs.registrationForTest(job.ID)
+	job.CronExpr = "@every 3h"
+	// The old callback discovers a different on-disk schedule before polling.
+	writeCronSnapshot(t, cs.store, job)
+	cs.runJob(job, original)
+	if cs.registrationForTest(job.ID) == original {
+		t.Fatal("old registration survived external edit")
+	}
+	replaced := cs.registrationForTest(job.ID)
+	cs.Stop()
+	if err := cs.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.Start(); err != nil {
+		t.Fatal(err)
+	}
+	cs.runJob(job, replaced)
+	if len(agent.starts) != 0 || !cs.store.Get(job.ID).LastStartedAt.IsZero() || len(cs.cron.Entries()) != 1 {
+		t.Fatal("stale callback executed or scheduler registered twice")
+	}
+}
+
+func (cs *CronScheduler) registrationForTest(id string) *cronRegistration {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	return cs.entries[id]
+}

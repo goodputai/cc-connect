@@ -99,7 +99,7 @@ func TestScheduledSessionAddCLI(t *testing.T) {
 				args := []string{"-test.run=^TestScheduledSessionCLIHelper$", "--", name, "add",
 					"--data-dir", dir, "--prompt", "check status"}
 				if name == "cron" {
-					args = append(args, "--cron", "0 9 * * *")
+					args = append(args, "--cron", "0 9 * * *", "--session-mode", "new_per_run")
 				} else {
 					args = append(args, "--delay", "2h")
 				}

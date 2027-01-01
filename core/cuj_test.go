@@ -704,13 +704,14 @@ func TestCUJ_E2_AgentCreatedCronShowsInList(t *testing.T) {
 	// Simulate "agent adds a cron job" — direct store call mirrors what
 	// the agent tool would do.
 	job := &CronJob{
-		ID:         "job-load-check",
-		Project:    "test",
-		SessionKey: sessionKey,
-		CronExpr:   "*/5 * * * *",
-		Prompt:     "check system load",
-		Enabled:    true,
-		CreatedAt:  time.Now(),
+		ID:          "job-load-check",
+		Project:     "test",
+		SessionKey:  sessionKey,
+		CronExpr:    "0 */2 * * *",
+		SessionMode: "new_per_run",
+		Prompt:      "check system load",
+		Enabled:     true,
+		CreatedAt:   time.Now(),
 	}
 	if err := store.Add(job); err != nil {
 		t.Fatalf("store.Add: %v", err)
@@ -861,7 +862,7 @@ func TestCUJ_B12_RestartRestoresEverything(t *testing.T) {
 		// Add cron.
 		if err := store.Add(&CronJob{
 			ID: "ivy-cron", Project: "test", SessionKey: sessionKey,
-			CronExpr: "0 9 * * *", Prompt: "morning ping",
+			CronExpr: "0 9 * * *", SessionMode: "new_per_run", Prompt: "morning ping",
 			Enabled: true, CreatedAt: time.Now(),
 		}); err != nil {
 			t.Fatalf("store.Add: %v", err)
@@ -1558,11 +1559,9 @@ func TestCUJ_D6_InboundRateLimitDrops(t *testing.T) {
 // SPRINT 2 · E organization (scheduled tasks remaining)
 // ===========================================================================
 
-// CUJ-E1 · /cron sets a recurring task and it fires at the scheduled time.
-// True scheduling assertion requires either ≥1-minute wait or a clock mock;
-// covered by core/cron_test.go's scheduler timing tests.
+// CUJ-E1 exercises the real scheduler with an explicitly allowlisted test ID.
 func TestCUJ_E1_CronFiresLinkedToSchedulerTest(t *testing.T) {
-	t.Log("CUJ-E1: real-time firing covered by core/cron_test.go scheduler tests (uses cron.New()). Engine-level wiring covered by CUJ-E2.")
+	testCronLiveAdd(t)
 }
 
 // CUJ-E3 · Cron jobs survive restart (store → reload → ListByProject).

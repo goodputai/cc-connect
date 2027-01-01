@@ -995,6 +995,7 @@ func main() {
 	var cronSched *core.CronScheduler
 	if cronStore != nil {
 		cronSched = core.NewCronScheduler(cronStore)
+		cronSched.SetPolicy(resolveCronPolicy(cfg.Cron))
 		if cfg.Cron.Silent != nil && *cfg.Cron.Silent {
 			cronSched.SetDefaultSilent(true)
 		}
@@ -1405,6 +1406,22 @@ func main() {
 	}
 
 	slog.Info("bye")
+}
+
+func resolveCronPolicy(c config.CronConfig) core.CronPolicy {
+	p := core.DefaultCronPolicy()
+	if c.Enforce != nil {
+		p.Enforce = *c.Enforce
+	}
+	if c.MinIntervalMins != nil {
+		p.MinIntervalMins = *c.MinIntervalMins
+	}
+	if c.RequireNewPerRun != nil {
+		p.RequireNewPerRun = *c.RequireNewPerRun
+	}
+	p.AllowlistIDs = c.AllowlistIDs
+	p.AllowlistDescTokens = c.AllowlistDescTokens
+	return p
 }
 
 func startQueueHTTP(api *core.APIServer, cfg *config.Config) error {

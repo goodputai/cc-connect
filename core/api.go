@@ -108,6 +108,7 @@ func NewAPIServer(dataDir string) (*APIServer, error) {
 	s.mux.HandleFunc("/batch/status", s.handleBatch)
 	s.mux.HandleFunc("/batch/enqueue", s.handleBatch)
 	s.mux.HandleFunc("/batch/retry", s.handleBatch)
+	s.mux.HandleFunc("/cron/policy", s.handleCronPolicy)
 	s.mux.HandleFunc("/cron/add", s.handleCronAdd)
 	s.mux.HandleFunc("/cron/list", s.handleCronList)
 	s.mux.HandleFunc("/cron/info", s.handleCronInfo)
@@ -341,8 +342,21 @@ func (s *APIServer) handleSessions(w http.ResponseWriter, r *http.Request) {
 
 // ── Cron API ───────────────────────────────────────────────────
 
+func (s *APIServer) handleCronPolicy(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.cron == nil {
+		http.Error(w, "cron scheduler not available", http.StatusServiceUnavailable)
+		return
+	}
+	apiJSON(w, http.StatusOK, s.cron.Policy())
+}
+
 // CronAddRequest is the JSON body for POST /cron/add.
 type CronAddRequest struct {
+	OverridePolicy     bool         `json:"override_policy,omitempty"`
 	Project            string       `json:"project"`
 	SessionKey         string       `json:"session_key"`
 	CronExpr           string       `json:"cron_expr"`
@@ -428,7 +442,7 @@ func (s *APIServer) handleCronAdd(w http.ResponseWriter, r *http.Request) {
 
 	job := req.newJob(project, sessionKey)
 
-	if err := s.cron.AddJob(job); err != nil {
+	if err := s.cron.addJob(job, req.OverridePolicy); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -555,9 +569,10 @@ func (s *APIServer) handleCronEdit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		ID    string `json:"id"`
-		Field string `json:"field"`
-		Value any    `json:"value"`
+		ID             string `json:"id"`
+		Field          string `json:"field"`
+		Value          any    `json:"value"`
+		OverridePolicy bool   `json:"override_policy,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
@@ -576,19 +591,16 @@ func (s *APIServer) handleCronEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var err error
+	var checks []func(*CronJob) error
 	if req.Field == "project" || req.Field == "session_key" {
-		var registrations scheduledSessions
-		registrations, err = s.scheduledSessions()
+		registrations, err := s.scheduledSessions()
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		err = s.cron.Store().updateFields(req.ID, map[string]any{req.Field: req.Value}, registrations.checkCronBinding)
-	} else {
-		err = s.cron.UpdateJob(req.ID, req.Field, req.Value)
+		checks = append(checks, registrations.checkCronBinding)
 	}
-	if err != nil {
+	if err := s.cron.updateJob(req.ID, map[string]any{req.Field: req.Value}, req.OverridePolicy, checks...); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}

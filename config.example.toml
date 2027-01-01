@@ -353,6 +353,16 @@ level = "info" # debug, info, warn, error
 #                            # 静默模式：不发送定时任务开始执行的通知消息（默认 false）
 # session_mode = "reuse"     # Default session mode for all cron jobs: "reuse" (default) or "new_per_run"
 #                            # 定时任务默认会话模式："reuse"（复用活跃会话）或 "new_per_run"（每次新建会话）
+#
+# Policy for new, rescheduled and re-enabled cron jobs. Existing jobs keep running.
+# 新增、调整调度或重新启用任务时检查以下策略，存量任务继续运行。
+# enforce = true
+# min_interval_mins = 120     # Positive minutes between consecutive runs. A single numeric month and day with weekday * or ? is exempt.
+#                             # 相邻触发的最短间隔，必须为正整数。月、日均为单个数字值且星期为 * 或 ? 时仅豁免间隔。
+# require_new_per_run = true  # Each job must explicitly set session_mode = "new_per_run".
+#                             # 任务自身须显式指定每次运行新建会话。
+# allowlist_ids = []          # Exact job IDs exempt from both rules. / 按任务 ID 精确匹配，豁免两项策略。
+# allowlist_desc_tokens = []  # Case-sensitive description substrings. / 按描述中的非空子串匹配，区分大小写。
 
 # =============================================================================
 # Webhook / 外部 Webhook 端点

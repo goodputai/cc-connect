@@ -10,9 +10,7 @@ import (
 // TestParseCronEditValue covers the value-coercion that runCronEdit applies
 // before sending the JSON body to the management API. The server's
 // updateJobField type-switch (core/cron.go) requires bools as JSON booleans
-// and timeout_mins as a JSON number — sending a string falls through to a
-// reflection-based string-field setter that doesn't apply to *bool / *int,
-// and the user gets back "unknown or invalid field: <field>".
+// and timeout_mins as a JSON number.
 //
 // Pre-fix bug: `silent` was missing from the bool case, so
 // `cc-connect cron edit <id> silent true` shipped {"value": "true"} and the
@@ -101,6 +99,9 @@ func TestCronEditUsageListsBoardSnapshotAsString(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, fields, found := strings.Cut(string(raw), "Editable Fields (string):")
+	if !strings.Contains(string(raw), "--override-policy") || !strings.Contains(string(raw), "last_started_at") {
+		t.Errorf("missing override option or read-only start field:\n%s", raw)
+	}
 	textFields, _, _ := strings.Cut(fields, "Editable Fields (bool:")
 	if !found || !strings.Contains(textFields, "queue_board_snapshot") || strings.Contains(textFields, "queue_dispatch") {
 		t.Fatalf("snapshot is not listed as a string field:\n%s", raw)

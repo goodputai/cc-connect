@@ -15497,19 +15497,7 @@ func (e *Engine) renderCronCard(sessionKey string, userID string) *Card {
 		sb.WriteString(fmt.Sprintf("%s %s\n", status, desc))
 		sb.WriteString(e.i18n.Tf(MsgCronIDLabel, j.ID))
 		sb.WriteString(e.i18n.Tf(MsgCronScheduleLabel, human, j.CronExpr))
-		nextRun := e.cronScheduler.NextRun(j.ID)
-		if !nextRun.IsZero() {
-			fmtStr := cronTimeFormat(nextRun, now)
-			sb.WriteString(e.i18n.Tf(MsgCronNextRunLabel, nextRun.Format(fmtStr)))
-		}
-		if !j.LastRun.IsZero() {
-			fmtStr := cronTimeFormat(j.LastRun, now)
-			sb.WriteString(e.i18n.Tf(MsgCronLastRunLabel, j.LastRun.Format(fmtStr)))
-			if j.LastError != "" {
-				sb.WriteString(e.i18n.Tf(MsgCronFailedSuffix, truncateStr(j.LastError, 40)))
-			}
-			sb.WriteString("\n")
-		}
+		e.writeCronTimes(&sb, j, now)
 		cb.Markdown(sb.String())
 
 		var btns []CardButton
@@ -15886,10 +15874,8 @@ func (e *Engine) cmdCron(p Platform, msg *Message, args []string) {
 		"add", "addexec", "list", "exec", "run", "trigger", "del", "delete", "rm", "remove", "enable", "disable", "mute", "unmute", "setup",
 	})
 	switch sub {
-	case "add":
-		e.cmdCronAdd(p, msg, args[1:])
-	case "addexec":
-		e.cmdCronAddExec(p, msg, args[1:])
+	case "add", "addexec":
+		e.cmdCronAdd(p, msg, args[1:], sub == "addexec")
 	case "list":
 		e.cmdCronList(p, msg)
 	case "exec", "run", "trigger":
@@ -15911,65 +15897,63 @@ func (e *Engine) cmdCron(p Platform, msg *Message, args []string) {
 	}
 }
 
-func (e *Engine) cmdCronAdd(p Platform, msg *Message, args []string) {
-	// /cron add <min> <hour> <day> <month> <weekday> <prompt...>
+// /cron add[exec] [--session-mode new_per_run] <five cron fields> <payload...>
+func (e *Engine) cmdCronAdd(p Platform, msg *Message, args []string, shell bool) {
+	usage, added := MsgCronAddUsage, MsgCronAdded
+	if shell {
+		if !e.isAdmin(msg.UserID) {
+			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgAdminRequired), "/cron addexec"))
+			return
+		}
+		usage, added = MsgCronAddExecUsage, MsgCronAddedExec
+	}
+
+	var sessionMode string
+	if len(args) > 0 && args[0] == "--session-mode" {
+		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(usage))
+			return
+		}
+		sessionMode, args = args[1], args[2:]
+	}
 	if len(args) < 6 {
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCronAddUsage))
+		e.reply(p, msg.ReplyCtx, e.i18n.T(usage))
 		return
 	}
 
-	cronExpr := strings.Join(args[:5], " ")
-	prompt := strings.Join(args[5:], " ")
-
-	job := &CronJob{
-		ID:         GenerateCronID(),
-		Project:    e.name,
-		SessionKey: msg.SessionKey,
-		CronExpr:   cronExpr,
-		Prompt:     prompt,
-		Enabled:    true,
-		CreatedAt:  time.Now(),
+	payload := strings.Join(args[5:], " ")
+	req := CronAddRequest{CronExpr: strings.Join(args[:5], " "), SessionMode: sessionMode}
+	if shell {
+		req.Exec = payload
+	} else {
+		req.Prompt = payload
 	}
-
+	job := req.newJob(e.name, msg.SessionKey)
 	if err := e.cronScheduler.AddJob(job); err != nil {
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err)+"\n"+e.i18n.T(usage))
 		return
 	}
-
-	e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCronAdded), job.ID, cronExpr, truncateStr(prompt, 60)))
+	e.reply(p, msg.ReplyCtx, e.i18n.Tf(added, job.ID, job.CronExpr, truncateStr(payload, 60)))
 }
 
-func (e *Engine) cmdCronAddExec(p Platform, msg *Message, args []string) {
-	if !e.isAdmin(msg.UserID) {
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgAdminRequired), "/cron addexec"))
-		return
+func (e *Engine) writeCronTimes(sb *strings.Builder, j *CronJob, now time.Time) {
+	nextRun := e.cronScheduler.NextRun(j.ID)
+	if !nextRun.IsZero() {
+		fmtStr := cronTimeFormat(nextRun, now)
+		sb.WriteString(e.i18n.Tf(MsgCronNextRunLabel, nextRun.Format(fmtStr)))
 	}
-
-	// /cron addexec <min> <hour> <day> <month> <weekday> <shell command...>
-	if len(args) < 6 {
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCronAddExecUsage))
-		return
+	if !j.LastStartedAt.IsZero() {
+		fmtStr := cronTimeFormat(j.LastStartedAt, now)
+		sb.WriteString(e.i18n.Tf(MsgCronLastStartedLabel, j.LastStartedAt.Format(fmtStr)))
 	}
-
-	cronExpr := strings.Join(args[:5], " ")
-	shellCmd := strings.Join(args[5:], " ")
-
-	job := &CronJob{
-		ID:         GenerateCronID(),
-		Project:    e.name,
-		SessionKey: msg.SessionKey,
-		CronExpr:   cronExpr,
-		Exec:       shellCmd,
-		Enabled:    true,
-		CreatedAt:  time.Now(),
+	if !j.LastRun.IsZero() {
+		fmtStr := cronTimeFormat(j.LastRun, now)
+		sb.WriteString(e.i18n.Tf(MsgCronLastRunLabel, j.LastRun.Format(fmtStr)))
+		if j.LastError != "" {
+			sb.WriteString(e.i18n.Tf(MsgCronFailedSuffix, truncateStr(j.LastError, 40)))
+		}
+		sb.WriteString("\n")
 	}
-
-	if err := e.cronScheduler.AddJob(job); err != nil {
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
-		return
-	}
-
-	e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCronAddedExec), job.ID, cronExpr, truncateStr(shellCmd, 60)))
 }
 
 func (e *Engine) cmdCronList(p Platform, msg *Message) {
@@ -16013,20 +15997,7 @@ func (e *Engine) cmdCronList(p Platform, msg *Message) {
 		human := CronExprToHuman(j.CronExpr, lang)
 		sb.WriteString(e.i18n.Tf(MsgCronScheduleLabel, human, j.CronExpr))
 
-		nextRun := e.cronScheduler.NextRun(j.ID)
-		if !nextRun.IsZero() {
-			fmtStr := cronTimeFormat(nextRun, now)
-			sb.WriteString(e.i18n.Tf(MsgCronNextRunLabel, nextRun.Format(fmtStr)))
-		}
-
-		if !j.LastRun.IsZero() {
-			fmtStr := cronTimeFormat(j.LastRun, now)
-			sb.WriteString(e.i18n.Tf(MsgCronLastRunLabel, j.LastRun.Format(fmtStr)))
-			if j.LastError != "" {
-				sb.WriteString(fmt.Sprintf(" (failed: %s)", truncateStr(j.LastError, 40)))
-			}
-			sb.WriteString("\n")
-		}
+		e.writeCronTimes(&sb, j, now)
 	}
 
 	sb.WriteString(fmt.Sprintf("\n%s", e.i18n.T(MsgCronListFooter)))

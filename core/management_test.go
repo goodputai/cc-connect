@@ -537,11 +537,12 @@ func TestMgmt_CronWithScheduler(t *testing.T) {
 
 	// Add
 	r = mgmtPost(t, ts.URL+"/api/v1/cron", "tok", map[string]any{
-		"project":     "test-project",
-		"session_key": "user1",
-		"cron_expr":   "0 9 * * *",
-		"prompt":      "hello",
-		"description": "test cron",
+		"project":      "test-project",
+		"session_key":  "user1",
+		"cron_expr":    "0 9 * * *",
+		"session_mode": "new_per_run",
+		"prompt":       "hello",
+		"description":  "test cron",
 	})
 	if !r.OK {
 		t.Fatalf("cron add failed: %s", r.Error)
@@ -581,6 +582,7 @@ func TestMgmt_CronExecByID(t *testing.T) {
 		t.Fatal(err)
 	}
 	cs := NewCronScheduler(store)
+	cs.SetPolicy(CronPolicy{Enforce: false}) // existing job fixture
 	mgmt.SetCronScheduler(cs)
 
 	platform := &stubCronReplyTargetPlatform{
@@ -624,12 +626,12 @@ func TestMgmt_CronExecByID(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if len(platform.getSent()) >= 2 {
+		if len(platform.getSent()) >= 2 && !store.Get(job.ID).LastRun.IsZero() {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if len(platform.getSent()) < 2 {
+	if len(platform.getSent()) < 2 || store.Get(job.ID).LastRun.IsZero() {
 		t.Fatalf("timed out waiting for triggered cron exec, sent=%v", platform.getSent())
 	}
 
@@ -655,7 +657,7 @@ func TestMgmt_CronExecByID(t *testing.T) {
 
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if len(platform.getSent()) >= 4 {
+		if len(platform.getSent()) >= 4 && !store.Get(aliasJob.ID).LastRun.IsZero() {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -670,6 +672,7 @@ func TestMgmt_CronExecByID_RejectsExtraPathSegments(t *testing.T) {
 		t.Fatal(err)
 	}
 	cs := NewCronScheduler(store)
+	cs.SetPolicy(CronPolicy{Enforce: false}) // existing job fixture
 	mgmt.SetCronScheduler(cs)
 	cs.RegisterEngine("test-project", e)
 
@@ -702,6 +705,7 @@ func TestMgmt_CronExecByID_ProjectMissingIsBadRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	cs := NewCronScheduler(store)
+	cs.SetPolicy(CronPolicy{Enforce: false}) // existing job fixture
 	mgmt.SetCronScheduler(cs)
 	cs.RegisterEngine("test-project", e)
 
@@ -1843,10 +1847,11 @@ func TestMgmt_CronPatch(t *testing.T) {
 
 	// Add a job
 	r := mgmtPost(t, ts.URL+"/api/v1/cron", "tok", map[string]any{
-		"project":     "test-project",
-		"session_key": "test:chan:user",
-		"cron_expr":   "0 9 * * *",
-		"prompt":      "hello",
+		"project":      "test-project",
+		"session_key":  "test:chan:user",
+		"cron_expr":    "0 9 * * *",
+		"session_mode": "new_per_run",
+		"prompt":       "hello",
 	})
 	if !r.OK {
 		t.Fatalf("cron add failed: %s", r.Error)
@@ -3024,7 +3029,7 @@ func TestMgmt_CronQueueOptionsRoundTrip(t *testing.T) {
 	endpoint := ts.URL + "/api/v1/cron"
 	result := mgmtPost(t, endpoint, "tok", map[string]any{
 		"project": "test-project", "session_key": "test:chan:user", "cron_expr": "0 9 * * *", "prompt": "patrol",
-		"queue_dispatch": true, "queue_board_snapshot": "A",
+		"session_mode": "new_per_run", "queue_dispatch": true, "queue_board_snapshot": "A",
 	})
 	var job CronJob
 	if !result.OK || json.Unmarshal(result.Data, &job) != nil || !job.QueueDispatch || job.QueueBoardSnapshot != "A" {

@@ -114,7 +114,6 @@ func TestMutePlatform_DiscardMessages(t *testing.T) {
 	}
 }
 
-
 func TestCronJob_MuteField(t *testing.T) {
 	job := &CronJob{ID: "m1", Mute: false}
 	if job.Mute {
@@ -262,7 +261,7 @@ func TestExecuteCardAction_CronActions(t *testing.T) {
 	}
 
 	if err := store.Add(&CronJob{
-		ID: "act1", Project: "test", SessionKey: "test:ch1",
+		SessionMode: "new_per_run", ID: "act1", Project: "test", SessionKey: "test:ch1",
 		CronExpr: "0 6 * * *", Prompt: "task", Enabled: true,
 		CreatedAt: time.Now(),
 	}); err != nil {
@@ -375,6 +374,7 @@ func TestCronScheduler_RunJobNow_DisabledJobStillRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	scheduler := NewCronScheduler(store)
+	scheduler.SetPolicy(CronPolicy{Enforce: false}) // existing job fixture
 
 	platform := &stubCronReplyTargetPlatform{
 		stubPlatformEngine: stubPlatformEngine{n: "discord"},
@@ -453,6 +453,7 @@ func TestCronScheduler_RunJobNow_ProjectMissingFailsSynchronously(t *testing.T) 
 		t.Fatal(err)
 	}
 	scheduler := NewCronScheduler(store)
+	scheduler.SetPolicy(CronPolicy{Enforce: false}) // existing job fixture
 
 	job := &CronJob{
 		ID:         "missing-project",
@@ -480,6 +481,7 @@ func TestCronScheduler_RunJobNow_UsesSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	scheduler := NewCronScheduler(store)
+	scheduler.SetPolicy(CronPolicy{Enforce: false}) // existing job fixture
 
 	platform := &stubCronReplyTargetPlatform{
 		stubPlatformEngine: stubPlatformEngine{n: "discord"},
@@ -807,7 +809,7 @@ func TestCronScheduler_UpdateJob_EnabledNonBoolPreservesSchedule(t *testing.T) {
 	cs := NewCronScheduler(store)
 
 	job := &CronJob{
-		ID: "e1", Project: "p", SessionKey: "test:1:1",
+		SessionMode: "new_per_run", ID: "e1", Project: "p", SessionKey: "test:1:1",
 		CronExpr: "0 6 * * *", Prompt: "hi", Enabled: true,
 	}
 	if err := cs.AddJob(job); err != nil {

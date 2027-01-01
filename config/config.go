@@ -142,6 +142,13 @@ type Config struct {
 type CronConfig struct {
 	Silent      *bool  `toml:"silent"`       // suppress cron start notification; default false
 	SessionMode string `toml:"session_mode"` // default session mode: "" or "reuse" (default) or "new_per_run"
+
+	// Omitted policy settings inherit the scheduler defaults.
+	Enforce             *bool    `toml:"enforce,omitempty"`
+	MinIntervalMins     *int     `toml:"min_interval_mins,omitempty"`
+	RequireNewPerRun    *bool    `toml:"require_new_per_run,omitempty"`
+	AllowlistIDs        []string `toml:"allowlist_ids,omitempty"`
+	AllowlistDescTokens []string `toml:"allowlist_desc_tokens,omitempty"`
 }
 
 // QueueConfig controls the per-session message queue.
@@ -1067,6 +1074,9 @@ func (c *Config) validate() error {
 }
 
 func (c *Config) validateInternal(permissive bool) error {
+	if c.Cron.MinIntervalMins != nil && *c.Cron.MinIntervalMins <= 0 {
+		return fmt.Errorf("config: cron.min_interval_mins must be positive")
+	}
 	if c.QueueCenter.Address != "" && c.QueueExecutor.Address != "" {
 		return fmt.Errorf("config: queue_center and queue_executor cannot both listen")
 	}
