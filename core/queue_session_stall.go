@@ -228,7 +228,7 @@ func (x *queueExecutor) stopSession(ctx context.Context, req queueSessionStopReq
 		if backendClosed != nil {
 			close(backendClosed)
 		}
-	}, true)
+	}, true, "")
 	if !stopped {
 		return http.StatusConflict, errQueueTurnChanged
 	}

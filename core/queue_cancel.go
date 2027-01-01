@@ -23,11 +23,19 @@ func (c *queueCenter) markCancelled(it *queueItem, reason string) string {
 // prepareCancelledStop retains the exact attempt for the forced stop RPC.
 // A preempted completion can still have its original turn running.
 func (c *queueCenter) prepareCancelledStop(it, previous *queueItem) {
+	if it.OrphanStop != nil {
+		// The durable conditional stop owns this lane. Never upgrade to takeover.
+		return
+	}
 	if previous.PreemptStopAttempt != "" {
 		it.Attempt, it.TurnID = previous.PreemptStopAttempt, previous.PreemptStopTurnID
 	} else if !previous.hasDispatchedTurn() || previous.Attempt == "" {
 		it.DispatchedAt, it.ExecutionStartedAt = nil, nil
-		it.TurnID, it.Attempt = "", ""
+		// Detached timeout records still identify the old turn even when
+		// cancellation races an offline or temporarily incomplete fleet view.
+		if previous.Status != queueStatusQueued || previous.Executor != nil || previous.Attempt == "" || previous.TurnID == "" {
+			it.TurnID, it.Attempt = "", ""
+		}
 		return
 	}
 	it.CancelStopPending = true

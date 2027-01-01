@@ -57,6 +57,12 @@ type queueTurnObservation struct {
 
 func (o *queueTurnObservation) recordEvent(at time.Time) {
 	o.mu.Lock()
+	// Stops compare the wire timestamp. A late event or a clock rollback
+	// must invalidate the previous snapshot even at the same clock tick.
+	at = at.Round(0)
+	if !at.After(o.lastEventAt) {
+		at = o.lastEventAt.Round(0).Add(time.Nanosecond)
+	}
 	o.lastEventAt = at
 	o.mu.Unlock()
 }
@@ -223,6 +229,8 @@ func (x *queueExecutor) applySessions(instance string, rows []queueSession) []qu
 		startedAt := active.start.StartedAt
 		active.observation.mu.Lock()
 		lastEvent := active.observation.lastEventAt
+		row.StopStarted = active.observation.stopStarted
+		row.Attempt, row.Finished = active.request.Attempt, active.observation.finished
 		active.observation.mu.Unlock()
 		row.ItemID, row.TurnStartedAt = active.request.ItemID, &startedAt
 		row.LastEventAt, row.TurnID = &lastEvent, active.start.TurnID
@@ -376,15 +384,14 @@ func (x *queueExecutor) reportTurn(entry *queueExecution) {
 		entry.observation.mu.Lock()
 		stopStarted := entry.observation.stopStarted
 		entry.observation.mu.Unlock()
-		if stopStarted && result.Status == queueReportFailed {
-			ctx, cancel := context.WithTimeout(x.ctx, queueStopWait)
-			defer cancel()
-			select {
-			case <-ctx.Done():
-			case <-entry.stopDone:
+		if stopStarted {
+			// A result can race a matched stop, even on success. Keep the
+			// lane visible until both Close and the turn actually return.
+			for _, done := range []<-chan struct{}{entry.stopDone, entry.runDone} {
 				select {
-				case <-ctx.Done():
-				case <-entry.runDone:
+				case <-x.ctx.Done():
+					return
+				case <-done:
 				}
 			}
 		}
@@ -437,9 +444,22 @@ func (x *queueExecutor) stop(ctx context.Context, req queueStopRequest) (int, er
 		req.TurnID == "" || entry.start.TurnID != req.TurnID {
 		return http.StatusConflict, errQueueTurnChanged
 	}
+	halted := func() bool {
+		if req.Takeover {
+			return false
+		}
+		if x.halt == nil {
+			return true
+		}
+		stopped, err := x.halt(entry.request.SessionKey)
+		return err != nil || stopped
+	}
 	o := entry.observation
+	matchesLocked := func() bool {
+		return !o.finished && (req.Takeover || (!req.LastEventAt.IsZero() && o.lastEventAt.Equal(req.LastEventAt)))
+	}
 	o.mu.Lock()
-	if o.finished || (!req.Takeover && o.lastEventAt.After(req.LastEventAt)) {
+	if !matchesLocked() {
 		o.mu.Unlock()
 		return http.StatusConflict, errQueueTurnChanged
 	}
@@ -449,33 +469,55 @@ func (x *queueExecutor) stop(ctx context.Context, req queueStopRequest) (int, er
 	}
 	key := entry.key
 	o.mu.Unlock()
-	if key == "" {
+	if key == "" || halted() {
 		return http.StatusConflict, errQueueTurnChanged
 	}
 
 	decision := make(chan error, 1)
 	go func() {
-		ready := false
+		// Reserve the known route before the final marker check. No file
+		// I/O under interactiveMu and no blocking lock between check and match.
+		route := ""
+		if !req.Takeover {
+			route = entry.request.SessionKey
+			if route == "" {
+				decision <- errQueueTurnChanged
+				return
+			}
+			release := entry.engine.reserveRotationLifecycle(route)
+			defer release()
+			if halted() {
+				decision <- errQueueTurnChanged
+				return
+			}
+		}
+		checked := false
 		entry.engine.stopMatchedInteractiveSession(key, true, func(state *interactiveState) bool {
+			checked = true
 			o.mu.Lock()
 			defer o.mu.Unlock()
-			if ctx.Err() != nil || state.queueTurn != o || o.finished || (!req.Takeover && o.lastEventAt.After(req.LastEventAt)) {
+			if state == nil || ctx.Err() != nil || state.queueTurn != o || state.stopped || !matchesLocked() {
+				decision <- errQueueTurnChanged
 				return false
 			}
-			ready = true
 			if o.stopStarted {
 				decision <- errQueueStopPending
 				return false
 			}
 			o.stopStarted = true
-			if req.Takeover {
-				state.markStoppedLocked()
-			}
+			// Seal and close this backend. CancelTurn could target the next
+			// turn after the engine releases the match lock.
+			state.markStoppedLocked()
 			decision <- nil
 			return true
-		}, func() { close(entry.stopDone) }, req.Takeover)
-		if !ready {
-			decision <- errQueueTurnChanged
+		}, func() { close(entry.stopDone) }, true, route)
+		if !checked {
+			// Only the nonblocking route can skip the check on contention.
+			if route != "" {
+				decision <- errQueueSessionBusy
+			} else {
+				decision <- errQueueTurnChanged
+			}
 		}
 	}()
 	select {
@@ -499,9 +541,14 @@ func (p *queueRemote) stopTurn(ctx context.Context, req queueStopRequest) error 
 	case http.StatusAccepted:
 		return nil
 	case http.StatusConflict:
-		var conflict struct{ Error string }
-		if err := json.NewDecoder(res.Body).Decode(&conflict); err == nil && conflict.Error == errQueueStopPending.Error() {
-			return errQueueStopPending
+		var conflict struct{ Code, Error string }
+		if err := json.NewDecoder(res.Body).Decode(&conflict); err == nil {
+			switch {
+			case conflict.Code == queueCodeSessionBusy:
+				return errQueueSessionBusy
+			case conflict.Error == errQueueStopPending.Error():
+				return errQueueStopPending
+			}
 		}
 		return errQueueTurnChanged
 	default:

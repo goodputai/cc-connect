@@ -135,7 +135,15 @@ func (c *queueCenter) updateStallLocked(it *queueItem, views map[string]queueVie
 	if quiet > c.stopAfter && c.stopTurn != nil && it.TurnID != "" && !it.StopFailed &&
 		(it.StopRecheckAfter == nil || lastEvent.After(*it.LastEventAt)) {
 		next.StopRequestedAt = &now
-		return c.saveStallLocked(next, "requested automatic stop", queuePendingWake{})
+		// This step sends the stop itself. Do not kick another step on
+		// each request: contention must retry at the normal cadence.
+		const note = "requested automatic stop"
+		next.note(now, next.Status, note)
+		if err := c.commitLocked(note, next); err != nil {
+			slog.Error("queue stop request not persisted", "item_id", next.ID, "error", err)
+			return false
+		}
+		return true
 	}
 	return false
 }
@@ -165,11 +173,16 @@ func (c *queueCenter) requestAutoStop(ctx context.Context, item *queueItem) {
 	if it == nil || it.Status != queueStatusRunning || it.Attempt != item.Attempt || it.StopRequestedAt == nil || it.StopFailed {
 		return
 	}
-	if errors.Is(err, errQueueTurnChanged) {
+	if errors.Is(err, errQueueTurnChanged) || errors.Is(err, errQueueSessionBusy) {
 		next := it.clone()
 		next.StopRequestedAt = nil
+		note := "executor declined stale stop request"
 		next.StopRecheckAfter = it.StopRequestedAt
-		if err := c.commitLocked("executor declined stale stop request", next); err != nil {
+		if errors.Is(err, errQueueSessionBusy) {
+			next.StopRecheckAfter = nil
+			note = "executor busy during stop check"
+		}
+		if err := c.commitLocked(note, next); err != nil {
 			slog.Error("queue stop rejection not persisted", "item_id", next.ID, "error", err)
 		}
 		return

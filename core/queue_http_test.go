@@ -58,6 +58,78 @@ func TestQueueHTTPListenerAddress(t *testing.T) {
 	}
 }
 
+func TestQueueOrphanFleetPublishesWhilePeerBlocked(t *testing.T) {
+	var slowCalls, healthyCalls atomic.Int32
+	blocked := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if slowCalls.Add(1) == 1 {
+			close(blocked)
+		}
+		<-r.Context().Done()
+	}))
+	defer slow.Close()
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-blocked:
+			fmt.Fprintf(w, `[{"state":"busy","turn_id":"t%d"}]`, healthyCalls.Add(1))
+		case <-r.Context().Done():
+		}
+	}))
+	defer healthy.Close()
+
+	fleet := queueFleet{
+		kick: make(chan struct{}, 1), nodes: make(map[string]queueFleetNode),
+		peers: []*queueRemote{
+			{name: "slow", url: slow.URL, client: slow.Client()},
+			{name: "healthy", url: healthy.URL, client: healthy.Client()},
+		},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	published := make(chan queueFleetNode, 2)
+	go func() {
+		defer close(done)
+		fleet.run(ctx, func() {
+			select {
+			case published <- fleet.snapshot()[1]:
+			case <-ctx.Done():
+			}
+		})
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("fleet failed to stop with a pending poll")
+		}
+	}()
+
+	// Both the initial poll and a subsequent kick must beat the next tick.
+	deadline := time.After(time.Second)
+	for _, turn := range []string{"t1", "t2"} {
+		if turn == "t2" {
+			fleet.kick <- struct{}{}
+		}
+		select {
+		case node := <-published:
+			if !freshOrphanView(node.view(), time.Now()) || len(node.Sessions) != 1 || node.Sessions[0].TurnID != turn {
+				t.Fatalf("expected fresh %s at signal, got %+v", turn, node)
+			}
+		case <-deadline:
+			t.Fatalf("blocked peer delayed healthy %s", turn)
+		}
+	}
+	if got := slowCalls.Load(); got != 1 {
+		t.Fatalf("overlapping slow polls: %d", got)
+	}
+}
+
+// Tests can synchronously issue a complete probe without a periodic loop.
+func (f *queueFleet) poll(ctx context.Context) {
+	f.refresh(ctx, f.peers)
+}
+
 func TestQueueFleetDropsStaleSessions(t *testing.T) {
 	var reachable atomic.Bool
 	reachable.Store(true)

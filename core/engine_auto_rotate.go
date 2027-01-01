@@ -106,10 +106,14 @@ func (e *Engine) dispatchMidTurnSoftBrake(ctx context.Context, state *interactiv
 			}
 			state.mu.Lock()
 			ready := !state.stopped && !state.rotationFinalizing && state.agentSession == backend && (state.midTurnReady || agentTurnRunning(backend))
+			// The RPC may return after the reader has advanced to another turn.
+			queueTurn := state.queueTurn
 			state.mu.Unlock()
 			if ready && ctx.Err() == nil {
 				if err := sender.SendMidTurn(text, "", nil, nil); err != nil {
 					slog.Debug("context reminder rejected", "error", err)
+				} else if queueTurn != nil {
+					queueTurn.recordEvent(time.Now())
 				}
 			}
 		}()

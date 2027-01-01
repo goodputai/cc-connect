@@ -292,3 +292,49 @@ func TestQueueResumeAfterFailedStopStartsNewEpisode(t *testing.T) {
 		t.Fatalf("second stall not stopped: %+v stops=%d", got, requests)
 	}
 }
+
+func TestQueueAutoStopRetriesBusyExecutor(t *testing.T) {
+	e := newQCEnv(t, t.TempDir())
+	id := e.mustEnqueue("stuck")
+	e.c.step(t.Context())
+	e.activityAt(e.clock)
+	item := e.c.lookup(id)
+	x, state, req := orphanExecutorFixture(t, &stubAgentSession{})
+	entry := x.items[req.ItemID]
+	entry.request.ItemID, entry.request.Attempt = id, item.Attempt
+	entry.start.TurnID, entry.observation.lastEventAt = item.TurnID, e.clock
+	x.items = map[string]*queueExecution{id: entry}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var stop queueStopRequest
+		if !decodeQueueJSON(w, r, &stop) {
+			return
+		}
+		stop.ItemID = id
+		code, err := x.stop(r.Context(), stop)
+		if err != nil {
+			queueHTTPError(w, code, err)
+			return
+		}
+		w.WriteHeader(code)
+	}))
+	defer srv.Close()
+	remote := queueRemote{url: srv.URL, client: srv.Client()}
+	var stops []queueStopRequest
+	e.c.stopTurn = func(ctx context.Context, _ string, stop queueStopRequest) error {
+		stops = append(stops, stop)
+		return remote.stopTurn(ctx, stop)
+	}
+
+	e.advance(31 * time.Minute)
+	entry.engine.interactiveMu.Lock()
+	e.c.step(t.Context())
+	entry.engine.interactiveMu.Unlock()
+	if got := e.c.lookup(id); len(stops) != 1 || got.StopRequestedAt != nil || got.StopRecheckAfter != nil || got.StopFailed || state.isStopped() {
+		t.Fatalf("transient contention lost stop eligibility: %+v, stops=%v", got, stops)
+	}
+	e.advance(queueStopWait)
+	e.c.step(t.Context())
+	if got := e.c.lookup(id); len(stops) != 2 || stops[0] != stops[1] || got.StopRequestedAt == nil || got.StopFailed || !state.isStopped() {
+		t.Fatalf("no matching retry after contention: %+v, stops=%v", got, stops)
+	}
+}

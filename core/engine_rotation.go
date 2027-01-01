@@ -495,22 +495,30 @@ func (e *Engine) publishRotationState(key string, state, newState *interactiveSt
 
 // cancelScheduledRotation is the lifecycle gate shared with commit/publication.
 func (e *Engine) cancelScheduledRotation(key, reason string) {
+	e.cancelRotationForRoute(key, reason, "")
+}
+
+// A caller that has already detached its matched state supplies its route.
+// Never rediscover the state by key: that could cancel a successor's timer.
+func (e *Engine) cancelRotationForRoute(key, reason, route string) {
 	e.rotationMu.Lock()
 	if e.rotationGeneration == nil {
 		e.rotationGeneration = make(map[string]uint64)
 	}
 	e.rotationGeneration[key]++
-	route := rotationSessionKey(key)
-	e.interactiveMu.Lock()
-	if state := e.interactiveStates[key]; state != nil {
-		state.mu.Lock()
-		state.cancelAutoRotateLocked()
-		if state.rotationRouteKey != "" {
-			route = state.rotationRouteKey
+	if route == "" {
+		route = rotationSessionKey(key)
+		e.interactiveMu.Lock()
+		if state := e.interactiveStates[key]; state != nil {
+			state.mu.Lock()
+			state.cancelAutoRotateLocked()
+			if state.rotationRouteKey != "" {
+				route = state.rotationRouteKey
+			}
+			state.mu.Unlock()
 		}
-		state.mu.Unlock()
+		e.interactiveMu.Unlock()
 	}
-	e.interactiveMu.Unlock()
 	e.rotationMu.Unlock()
 	_, sm := e.sessionContextForKey(route)
 	if err := sm.CancelRotations(route, reason); err != nil {

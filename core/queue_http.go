@@ -65,6 +65,9 @@ type queueSession struct {
 	TurnSource    string     `json:"turn_source"`
 	QueueDepth    int        `json:"queue_depth"`
 	Halted        bool       `json:"halted"`
+	Attempt       string     `json:"attempt,omitempty"`
+	StopStarted   bool       `json:"stop_started,omitempty"`
+	Finished      bool       `json:"finished,omitempty"`
 	ItemID        string     `json:"item_id,omitempty"`
 	LastEventAt   *time.Time `json:"last_event_at,omitempty"`
 	TurnID        string     `json:"turn_id,omitempty"`
@@ -234,10 +237,6 @@ type queueFleet struct {
 	nodes map[string]queueFleetNode
 }
 
-func (f *queueFleet) poll(ctx context.Context) {
-	f.refresh(ctx, f.peers)
-}
-
 func (node queueFleetNode) view() queueView {
 	return queueView{Known: true, Reachable: node.Reachable, FetchedAt: node.FetchedAt, Sessions: node.Sessions,
 		UnreachableSince: node.unreachableSince, ProcessStartedAt: node.processStartedAt, probeRejected: node.probeRejected}
@@ -315,11 +314,40 @@ func (f *queueFleet) refresh(ctx context.Context, peers []*queueRemote) []queueF
 }
 
 func (f *queueFleet) run(ctx context.Context, onPoll func()) {
+	// A sibling can take the entire freshness window. Publish and signal
+	// independently, coalescing ticks and kicks behind each in-flight poll.
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	wake := make([]chan struct{}, len(f.peers))
+	for i, peer := range f.peers {
+		poll := make(chan struct{}, 1)
+		wake[i] = poll
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-poll:
+					f.refresh(ctx, []*queueRemote{peer})
+					if ctx.Err() == nil {
+						onPoll()
+					}
+				}
+			}
+		})
+	}
 	ticker := time.NewTicker(queuePollInterval)
 	defer ticker.Stop()
 	for {
-		f.poll(ctx)
-		onPoll()
+		if len(wake) == 0 {
+			onPoll()
+		}
+		for _, poll := range wake {
+			select {
+			case poll <- struct{}{}:
+			default:
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -817,6 +845,18 @@ func (c *queueCenter) register(mux *http.ServeMux) {
 			return
 		}
 		apiJSON(w, status, record)
+	})
+	mux.HandleFunc("POST /v1/queue/items/{id}/orphan-stop", func(w http.ResponseWriter, r *http.Request) {
+		var req queueStopRequest
+		if !decodeQueueJSON(w, r, &req) {
+			return
+		}
+		it, status, err := c.orphanStop(r.PathValue("id"), req)
+		if err != nil {
+			fail(w, status, err)
+			return
+		}
+		apiJSON(w, status, it)
 	})
 	mux.HandleFunc("POST /v1/queue/items/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

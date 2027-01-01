@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 )
@@ -670,6 +671,48 @@ func TestAutoRotate_CodexPreWrittenAgentIDAndCrashRecovery(t *testing.T) {
 					t.Fatal("dirty history", h)
 				}
 			}
+		})
+	}
+}
+
+func TestQueueOrphanMidTurnReminder(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"accepted", nil},
+		{"rejected", errors.New("turn ended")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				at := time.Now().UTC()
+				original := &queueTurnObservation{lastEventAt: at}
+				next := &queueTurnObservation{lastEventAt: at}
+				started, release := make(chan struct{}), make(chan struct{})
+				backend := &dietRPC{&dietSteer{steer: func(string) error {
+					close(started)
+					<-release
+					return tc.err
+				}}}
+				state := &interactiveState{agentSession: backend, queueTurn: original}
+				e := &Engine{}
+				e.dispatchMidTurnSoftBrake(t.Context(), state, backend, backend, "context warning")
+				<-started
+				if !state.mu.TryLock() {
+					close(release)
+					t.Fatal("reminder RPC held the reader lock")
+				}
+				state.queueTurn = next
+				state.mu.Unlock()
+				if !original.lastEventAt.Equal(at) {
+					t.Error("pending reminder already counted as activity")
+				}
+				close(release)
+				synctest.Wait()
+				if original.lastEventAt.After(at) != (tc.err == nil) || !next.lastEventAt.Equal(at) {
+					t.Fatalf("reminder activity: original=%v next=%v, initial=%v", original.lastEventAt, next.lastEventAt, at)
+				}
+			})
 		})
 	}
 }

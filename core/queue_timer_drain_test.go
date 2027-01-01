@@ -327,7 +327,11 @@ func TestQueueMinNewSessionStop(t *testing.T) {
 	if err := e.ExecuteTimerJob(&TimerJob{ID: "t_stop", SessionKey: key, Prompt: "SLOW-TIMER"}); !errors.Is(err, ErrQueuedForBusySession) {
 		t.Fatalf("timer during side turn = %v, want ErrQueuedForBusySession", err)
 	}
-	stop := queueStopRequest{ItemID: req.ItemID, Attempt: req.Attempt, TurnID: start.TurnID, LastEventAt: time.Now()}
+	rows := x.applySessions("test", nil)
+	if len(rows) != 1 || rows[0].TurnID != start.TurnID || rows[0].LastEventAt == nil {
+		t.Fatalf("side turn snapshot = %+v", rows)
+	}
+	stop := queueStopRequest{ItemID: req.ItemID, Attempt: req.Attempt, TurnID: start.TurnID, LastEventAt: *rows[0].LastEventAt}
 	if code, err := x.stop(t.Context(), stop); code != http.StatusAccepted || err != nil {
 		t.Fatalf("stop = HTTP %d %v", code, err)
 	}
