@@ -158,6 +158,8 @@ type QueueCenterConfig struct {
 	CronRetryWindow      string            `toml:"cron_retry_window,omitempty"`
 	StallAfter           string            `toml:"stall_after,omitempty"`
 	StopAfter            string            `toml:"stop_after,omitempty"`
+	IdleSilenceThreshold string            `toml:"idle_silence_threshold,omitempty"`
+	HardTurnTimeout      string            `toml:"hard_turn_timeout,omitempty"`
 	StallNotifySession   string            `toml:"stall_notify_session,omitempty"`
 	DisableRestartResume bool              `toml:"disable_restart_resume,omitempty"`
 	DisableAppend        bool              `toml:"disable_append,omitempty"`

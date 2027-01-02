@@ -437,6 +437,10 @@ level = "info" # debug, info, warn, error
 # stall_notify_session = "" # local session key used when a stalled turn has no recent dispatch source
 # stall_after = "10m"
 # stop_after = "30m"
+# After 1h, keep a busy turn while its latest event is within this interval.
+# idle_silence_threshold = "15m"
+# Total time from the original start. Set to "1h" to disable extensions.
+# hard_turn_timeout = "4h"
 # address = "10.126.126.2:9830"
 # instance = "vps"
 # [[queue_center.peers]]

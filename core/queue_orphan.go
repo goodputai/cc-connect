@@ -92,6 +92,17 @@ func (c *queueCenter) observeDetachedExitLocked(it *queueItem, v queueView, now 
 }
 
 func (c *queueCenter) orphanCandidate(it *queueItem, v queueView, now time.Time) (queueSession, bool) {
+	row, ok := c.conditionalStopCandidate(it, v, now)
+	// Committed intents retain their original watermark and retry rules.
+	if ok && it.Status == queueStatusRunning && it.OrphanStop == nil && !c.turnTimedOut(it, v, now) {
+		return queueSession{}, false
+	}
+	return row, ok
+}
+
+// Explicit cancellation still needs a verified conditional stop even when
+// a heartbeat rules out automatic recovery.
+func (c *queueCenter) conditionalStopCandidate(it *queueItem, v queueView, now time.Time) (queueSession, bool) {
 	if it == nil || !freshOrphanView(v, now) || it.CancelStopPending || it.SupersededBy != "" || it.PreemptStopAttempt != "" {
 		return queueSession{}, false
 	}
@@ -124,6 +135,9 @@ func (it *queueItem) withOrphanStop(row queueSession, now time.Time) *queueItem 
 	// decision and must not trigger the old auto-retry path.
 	next.clearStall()
 	next.OrphanStop = &queueOrphanStop{*row.LastEventAt, now}
+	if it.hasDispatchedTurn() {
+		next.LastError = it.timeoutReason(now)
+	}
 	const note = "conditional orphan stop requested"
 	next.note(now, next.Status, note)
 	return next
@@ -182,7 +196,7 @@ func (c *queueCenter) reconcileOrphanLocked(it *queueItem, v queueView, views ma
 		if next.hasDispatchedTurn() && c.resumeAfterRestart && queueExecutionRestarted(next, v) {
 			c.resumeRestartLocked(next)
 		} else if next.hasDispatchedTurn() {
-			c.failRunningLocked(next, views, "timed_out: no finished report within "+c.turnTimeout.String())
+			c.failRunningLocked(next, views, next.timeoutReason(it.OrphanStop.RequestedAt))
 		} else if err := c.commitLocked(queueTurnAbsent, next); err != nil {
 			slog.Warn("orphan release not persisted", "error", err)
 		}
