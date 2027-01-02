@@ -3,6 +3,8 @@ package core
 import (
 	"context"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -209,10 +211,29 @@ func TestQueueHeartbeatConfig(t *testing.T) {
 			IdleSilenceThreshold: tc.silence, HardTurnTimeout: tc.hard}
 		api := &APIServer{}
 		t.Cleanup(api.Stop)
-		err := api.StartQueueCenter(cfg, t.TempDir())
+		dir := t.TempDir()
+		store := filepath.Join(dir, "queue")
+		if tc.invalid != "" {
+			// Opening a legacy store migrates it, even on a failed startup.
+			if err := os.Mkdir(store, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(store, "state.json"), []byte(`{"items":[]}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			const archived = `{"id":"q_old","seq":1,"status":"done","kind":"order","tail":"old"}`
+			if err := os.WriteFile(filepath.Join(store, "archive-1.jsonl"), []byte(archived+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := api.StartQueueCenter(cfg, dir)
 		if tc.invalid != "" {
 			if err == nil || !strings.Contains(err.Error(), tc.invalid) {
 				t.Fatalf("invalid setting %s: %v", tc.invalid, err)
+			}
+			files, err := os.ReadDir(store)
+			if err != nil || len(files) != 2 || files[0].Name() != "archive-1.jsonl" || files[1].Name() != "state.json" {
+				t.Errorf("invalid %s changed legacy store: %v %v", tc.invalid, files, err)
 			}
 			continue
 		}

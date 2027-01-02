@@ -20,6 +20,8 @@ const (
 	queueLaneReservedHigh = 4
 	queueLaneNormalLimit  = queueLaneLimit - queueLaneReservedHigh
 	queueTurnTimeout      = time.Hour
+	queueIdleSilence      = 15 * time.Minute
+	queueHardTurnTimeout  = 4 * time.Hour
 	queueDispatchTimeout  = 5 * time.Minute
 	queueWakeLimit        = 12
 	queueWakeWindow       = time.Hour
@@ -336,8 +338,8 @@ func newQueueCenter(dir string) (*queueCenter, error) {
 		cronProbes:      make(map[string]context.CancelFunc),
 		now:             func() time.Time { return time.Now().In(queueZone) },
 		turnTimeout:     queueTurnTimeout,
-		idleSilence:     15 * time.Minute,
-		hardTurnTimeout: 4 * time.Hour,
+		idleSilence:     queueIdleSilence,
+		hardTurnTimeout: queueHardTurnTimeout,
 		stallAfter:      queueDefaultStallAfter,
 		stopAfter:       queueDefaultStopAfter,
 		dispatchTimeout: queueDispatchTimeout,
