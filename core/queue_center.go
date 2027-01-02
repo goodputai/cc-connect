@@ -285,6 +285,8 @@ type queueCenter struct {
 	dir                                               string
 	now                                               func() time.Time
 	turnTimeout                                       time.Duration
+	idleSilence                                       time.Duration
+	hardTurnTimeout                                   time.Duration
 	dispatchTimeout                                   time.Duration
 	tick                                              time.Duration
 	views                                             func() map[string]queueView
@@ -334,6 +336,8 @@ func newQueueCenter(dir string) (*queueCenter, error) {
 		cronProbes:      make(map[string]context.CancelFunc),
 		now:             func() time.Time { return time.Now().In(queueZone) },
 		turnTimeout:     queueTurnTimeout,
+		idleSilence:     15 * time.Minute,
+		hardTurnTimeout: 4 * time.Hour,
 		stallAfter:      queueDefaultStallAfter,
 		stopAfter:       queueDefaultStopAfter,
 		dispatchTimeout: queueDispatchTimeout,
@@ -1541,10 +1545,44 @@ func (c *queueCenter) staleDispatchedTurnReasonLocked(it *queueItem, view queueV
 	if reason := disconnectedTurnReason(it, view, now); reason != "" {
 		return reason
 	}
-	if now.Sub(*it.StartedAt) >= c.turnTimeout {
-		return "timed_out: no finished report within " + c.turnTimeout.String()
+	if c.turnTimedOut(it, view, now) {
+		return it.timeoutReason(now)
 	}
 	return ""
+}
+
+// turnTimedOut is shared by the scheduler and admission paths that can
+// initiate recovery before the next tick. Never slide StartedAt on renewal.
+func (c *queueCenter) turnTimedOut(it *queueItem, v queueView, now time.Time) bool {
+	age := now.Sub(*it.StartedAt)
+	if age < c.turnTimeout {
+		return false
+	}
+	if age >= c.hardTurnTimeout {
+		return true
+	}
+	// Avoid dropping a replayed turn before the first poll or on one
+	// transient poll failure. disconnectedTurnReason handles grace expiry.
+	if v.uninitialized() || (!v.Reachable && v.UnreachableSince != nil && now.Sub(*v.UnreachableSince) < queueExecutorGrace) {
+		return false
+	}
+	if !freshOrphanView(v, now) || !v.FetchedAt.After(*it.StartedAt) {
+		return true
+	}
+	row, ok := v.session(it.Project, it.SessionKey)
+	// Older executors omit attempt. An exact item and turn may still keep
+	// work alive, but conditional stops always require both identifiers.
+	if !ok || row.State != "busy" || row.Halted || row.Finished || row.StopStarted ||
+		row.ItemID != it.ID || row.TurnID == "" || row.TurnID != it.TurnID ||
+		(row.Attempt != "" && row.Attempt != it.Attempt) || row.LastEventAt == nil || row.LastEventAt.IsZero() {
+		return true
+	}
+	quiet := now.Sub(*row.LastEventAt)
+	return quiet < 0 || quiet > c.idleSilence
+}
+
+func (it *queueItem) timeoutReason(at time.Time) string {
+	return "timed_out: no finished report within " + at.Sub(*it.StartedAt).Truncate(time.Second).String()
 }
 
 // Both manual reconciliation and the scheduler honor the same grace period.

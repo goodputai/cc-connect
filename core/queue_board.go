@@ -359,7 +359,7 @@ func (c *queueCenter) patch(id string, req queuePatchRequest) (*queueItem, int, 
 	}
 	var conditional *queueOrphanStop
 	if cancelling && it.OrphanStop == nil {
-		if row, ok := c.orphanCandidate(it, views[it.Instance], now); ok {
+		if row, ok := c.conditionalStopCandidate(it, views[it.Instance], now); ok {
 			conditional = &queueOrphanStop{*row.LastEventAt, now}
 		}
 	}

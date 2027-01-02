@@ -41,6 +41,7 @@ type QueueCenterConfig struct {
 	Peers                                             []QueuePeerConfig
 	CronRetryBackoff, CronRetryWindow                 string
 	StallAfter, StopAfter                             string
+	IdleSilenceThreshold, HardTurnTimeout             string
 	StallNotifySession                                string
 	DisableRestartResume                              bool
 	DisableAppend, DisableQueueBrief, DisableTakeover bool
@@ -416,6 +417,18 @@ func (s *APIServer) StartQueueCenter(cfg QueueCenterConfig, dataDir string) erro
 	center, err := newQueueCenter(filepath.Join(dataDir, "queue"))
 	if err != nil {
 		return err
+	}
+	if cfg.IdleSilenceThreshold != "" {
+		center.idleSilence, err = time.ParseDuration(cfg.IdleSilenceThreshold)
+		if err != nil || center.idleSilence <= 0 {
+			return errors.New("queue_center.idle_silence_threshold must be a positive duration")
+		}
+	}
+	if cfg.HardTurnTimeout != "" {
+		center.hardTurnTimeout, err = time.ParseDuration(cfg.HardTurnTimeout)
+		if err != nil || center.hardTurnTimeout < center.turnTimeout {
+			return fmt.Errorf("queue_center.hard_turn_timeout must be at least %s", center.turnTimeout)
+		}
 	}
 	center.cronRetry, center.probeCron = retry, fleet.probeCron
 	center.stallAfter, center.stopAfter = stallAfter, stopAfter

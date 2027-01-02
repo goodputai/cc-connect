@@ -118,6 +118,11 @@ func (c *queueCenter) updateStallLocked(it *queueItem, views map[string]queueVie
 		}
 		return false
 	}
+	// After the initial deadline a live heartbeat has already passed the
+	// center's silence check. Do not issue a competing stall wake or stop.
+	if now.Sub(*it.StartedAt) >= c.turnTimeout {
+		return false
+	}
 	// The current timestamp stays with its stall episode. A later event starts
 	// a new episode, even when the center was offline during the recovery.
 	if !it.Stalled || it.LastEventAt == nil || lastEvent.After(*it.LastEventAt) {

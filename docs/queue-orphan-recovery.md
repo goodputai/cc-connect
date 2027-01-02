@@ -5,6 +5,35 @@ the original busy turn at the deadline, it keeps the owner and journals a
 conditional stop. A regular busy session still rejects a new interactive
 side order. Scheduled side orders retain normal queue and deduplication rules.
 
+## Activity after one hour
+
+At one hour the center checks the same snapshot used for `/v1/fleet` on
+each scheduling pass and before admitting a side order or a first orphan
+stop. A fresh busy observation for the same item and turn keeps it running
+when the last event is at most 15 minutes old. The original start and
+receipt identity stay fixed. A legacy executor that omits the attempt can
+show activity but cannot authorize a stop. A conflicting attempt, a future
+event or a stale snapshot cannot renew the turn.
+
+Two optional `[queue_center]` settings accept Go durations:
+
+- `idle_silence_threshold = "15m"` must be positive. Before one hour the
+  existing stall warning and automatic stop policies still apply. While
+  extended, a turn does not start a competing stall warning or stop.
+- `hard_turn_timeout = "4h"` caps extensions from the original start.
+  Set it to `"1h"` to disable extensions. Shorter limits are rejected.
+
+A fresh idle snapshot with the turn gone still means `lost-finish`.
+While waiting for the first poll or within the existing disconnect grace
+period, the center defers the one-hour decision up to the hard limit.
+Silence beyond the threshold or reaching the cap ends eligibility for
+renewal. For a verified busy owner the center records `timed_out` and
+a conditional stop together. The cap does not authorize an unconditional
+kill or release. A pending stop keeps its original authorization and
+retry rules even if new events arrive. Explicit cancellation remains
+possible. The one-hour restrictions on takeover, injection and offline
+reassignment stay in effect during extensions.
+
 ## Identity and confirmation
 
 Compare the original instance, project, session key and item with the current
